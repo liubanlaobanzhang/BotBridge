@@ -1,0 +1,2817 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { Worker, parentPort, threadId, workerData } from 'node:worker_threads';
+import { fileURLToPath } from 'node:url';
+import { AgyClient, ContextLimitError, QuotaExhaustedError, type AgyPromptResult } from './agyClient.js';
+import { AiStudioClient, type AiStudioImageAttachment } from './aiStudioClient.js';
+import { ConfigManager } from './config.js';
+import {
+  GeminiDecisionClient,
+  type DecisionEvalRequest,
+  type DecisionEvalResult,
+} from './decisionClient.js';
+import { DshClient } from './dshClient.js';
+import { BotLogger } from './logger.js';
+import { IdentityStore } from './identityStore.js';
+import { DiaryMemoryStore } from './memoryStore.js';
+import type {
+  BackendKind,
+  ChatSessionState,
+  EffortLevel,
+  HistoryRecord,
+  LogLevel,
+  MemoryTier,
+  SecurityAlertKind,
+  WatchChatConfig,
+  WxMe,
+  WxMessage,
+} from './types.js';
+
+interface WorkerInitData {
+  rootDir: string;
+  chatCfg: WatchChatConfig;
+  initialSession: ChatSessionState;
+  activeBackend: BackendKind;
+  me: WxMe | null;
+}
+
+interface PendingBatchItem {
+  message: WxMessage;
+  senderName: string;
+  formattedText: string;
+  timestamp: number;
+  mediaKind?: 'sticker' | 'image' | 'voice' | 'file';
+  mediaRelativePath?: string;
+  mediaAbsolutePath?: string;
+  mediaMimeType?: string;
+  mediaFilename?: string;
+  quotedMediaKind?: 'sticker' | 'image' | 'voice' | 'file';
+  quotedMediaRelativePath?: string;
+  quotedMediaAbsolutePath?: string;
+  quotedMediaMimeType?: string;
+  quotedMediaFilename?: string;
+  quotedMediaTranscript?: string;
+  quotedMediaBlockedExecutable?: boolean;
+}
+
+const OUTGOING_EXECUTABLE_EXTENSIONS = new Set([
+  '.exe', '.bat', '.cmd', '.ps1', '.psm1', '.psd1', '.msi', '.msp',
+  '.vbs', '.vbe', '.js', '.jse', '.wsf', '.wsh', '.scr', '.com', '.pif',
+  '.sh', '.bash', '.zsh', '.dll', '.sys', '.drv', '.ocx', '.cpl',
+  '.reg', '.hta', '.jar', '.lnk', '.apk', '.ipa', '.appimage', '.elf', '.bin', '.run',
+]);
+
+const INCOMING_MEDIA_NAME_RE =
+  /^media\/(sticker|image|voice|file)_\d{13}_[a-z0-9]{6}\.[a-z0-9]+$/i;
+
+const MAX_SANDBOX_RETURN_FILES = 5;
+const MAX_SANDBOX_RETURN_BYTES = 100 * 1024 * 1024;
+
+function shouldSkipSandboxEntry(name: string): boolean {
+  if (!name) return true;
+  if (name === '.git' || name === 'node_modules' || name === '_outbox') return true;
+  if (name.startsWith('.') || name.startsWith('~$')) return true;
+  const lower = name.toLowerCase();
+  if (lower.endsWith('.raw') || lower.endsWith('.tmp') || lower.endsWith('.swp')) return true;
+  return false;
+}
+
+function snapshotSandboxFiles(sandboxDir: string): Map<string, { mtimeMs: number; size: number }> {
+  const result = new Map<string, { mtimeMs: number; size: number }>();
+  if (!sandboxDir || !fs.existsSync(sandboxDir)) return result;
+
+  const walk = (dir: string) => {
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const ent of entries) {
+      if (shouldSkipSandboxEntry(ent.name)) continue;
+      const full = path.join(dir, ent.name);
+      if (ent.isDirectory()) {
+        walk(full);
+      } else if (ent.isFile()) {
+        try {
+          const st = fs.statSync(full);
+          result.set(full, { mtimeMs: st.mtimeMs, size: st.size });
+        } catch {
+          // ignore transient file
+        }
+      }
+    }
+  };
+
+  walk(sandboxDir);
+  return result;
+}
+
+function diffModifiedSandboxFiles(
+  sandboxDir: string,
+  before: Map<string, { mtimeMs: number; size: number }>,
+  batch: PendingBatchItem[],
+): Array<{ absolutePath: string; relativePath: string; displayName: string; mtimeMs: number }> {
+  const after = snapshotSandboxFiles(sandboxDir);
+  const nameMap = new Map<string, string>();
+  for (const item of batch) {
+    if (item.mediaAbsolutePath && item.mediaFilename) {
+      nameMap.set(path.resolve(item.mediaAbsolutePath), item.mediaFilename);
+    }
+    if (item.quotedMediaAbsolutePath && item.quotedMediaFilename) {
+      nameMap.set(path.resolve(item.quotedMediaAbsolutePath), item.quotedMediaFilename);
+    }
+  }
+
+  const changed: Array<{
+    absolutePath: string;
+    relativePath: string;
+    displayName: string;
+    mtimeMs: number;
+  }> = [];
+
+  for (const [absPath, info] of after.entries()) {
+    if (info.size <= 0 || info.size > MAX_SANDBOX_RETURN_BYTES) continue;
+    const ext = path.extname(absPath).toLowerCase();
+    if (ext && OUTGOING_EXECUTABLE_EXTENSIONS.has(ext)) continue;
+
+    const relPath = path.relative(sandboxDir, absPath).replace(/\\/g, '/');
+    const prev = before.get(absPath);
+    if (prev) {
+      if (prev.mtimeMs === info.mtimeMs && prev.size === info.size) continue;
+    } else {
+      // 跳过其他会话并发下载进来的原始媒体文件
+      if (INCOMING_MEDIA_NAME_RE.test(relPath)) continue;
+    }
+
+    const mapped = nameMap.get(path.resolve(absPath));
+    const displayName = (mapped || path.basename(absPath)).replace(/[<>:"/\\|?*]/g, '_');
+    changed.push({ absolutePath: absPath, relativePath: relPath, displayName, mtimeMs: info.mtimeMs });
+  }
+
+  changed.sort((a, b) => b.mtimeMs - a.mtimeMs);
+  return changed.slice(0, MAX_SANDBOX_RETURN_FILES);
+}
+
+interface IncomingPayload {
+  message: WxMessage;
+  senderName: string;
+  formattedText: string;
+  timestamp: number;
+  isMention: boolean;
+}
+
+const CHIME_IN_SCHEMA: Record<string, unknown> = {
+  type: 'object',
+  properties: {
+    should_reply: { type: 'boolean', description: '是否适合在此时自然插话回复' },
+    reason: { type: 'string', description: '用简短中文说明决定插话或保持沉默的理由' },
+  },
+  required: ['should_reply', 'reason'],
+  additionalProperties: false,
+};
+
+function parseHmMinutes(hhmm: string, fallbackMinutes: number): number {
+  const m = /^(\d{1,2}):(\d{2})$/.exec((hhmm || '').trim());
+  if (!m) return fallbackMinutes;
+  const h = Number(m[1]);
+  const min = Number(m[2]);
+  if (h < 0 || h > 23 || min < 0 || min > 59) return fallbackMinutes;
+  return h * 60 + min;
+}
+
+if (!parentPort) {
+  throw new Error('chatWorker.ts 必须在 Worker 线程中运行');
+}
+
+const port = parentPort;
+const init = workerData as WorkerInitData;
+
+class ChatWorkerRunner {
+  private readonly rootDir = init.rootDir;
+  private readonly config: ConfigManager;
+  private readonly logger: BotLogger;
+  private readonly agy: AgyClient;
+  private readonly dsh: DshClient;
+  private readonly aiStudio: AiStudioClient;
+  private readonly decision: GeminiDecisionClient;
+  private readonly memoryStore: DiaryMemoryStore;
+  private readonly identityStore: IdentityStore;
+
+  private decisionWorker: Worker | null = null;
+  private decisionThreadId: number | null = null;
+  private decisionRpcSeq = 0;
+  private pendingDecisionRpcs = new Map<
+    string,
+    { resolve: (val: unknown) => void; reject: (err: Error) => void }
+  >();
+
+  private chatCfg: WatchChatConfig = init.chatCfg;
+  private session: ChatSessionState = {
+    ...init.initialSession,
+    workerThreadId: threadId,
+    decisionThreadId: null,
+    agyHotMounted: false,
+    queuedChimeIns: 0,
+    busy: false,
+  };
+  private activeBackend: BackendKind = init.activeBackend;
+  private me: WxMe | null = init.me;
+  private running = true;
+
+  private taskQueue: Promise<void> = Promise.resolve();
+  private generationBusy = false;
+  private incomingSeq = 0;
+  private queuedChimeIn: {
+    batch: PendingBatchItem[];
+    enqueuedAt: number;
+    enqueuedIncomingSeq: number;
+    needWebSearch?: boolean;
+    countForActiveWindow: boolean;
+  } | null = null;
+  private queuedChimeInScheduled = false;
+  private queuedDirectBatch: PendingBatchItem[] = [];
+  private queuedDirectScheduled = false;
+  private fastReplySyncNotes: string[] = [];
+
+  private pendingBatch: PendingBatchItem[] = [];
+  private debounceTimer: NodeJS.Timeout | null = null;
+  private periodicBuffer: PendingBatchItem[] = [];
+  private periodicTimer: NodeJS.Timeout | null = null;
+  private activeWindowTimer: NodeJS.Timeout | null = null;
+  private idleCheckTimer: NodeJS.Timeout | null = null;
+
+  private historyCache: HistoryRecord[] | null = null;
+  private rpcSeq = 0;
+  private pendingRpcs = new Map<
+    string,
+    { resolve: (val: unknown) => void; reject: (err: Error) => void }
+  >();
+
+  constructor() {
+    this.config = new ConfigManager(this.rootDir);
+    this.logger = new BotLogger(50);
+    // 转发 worker 内 logger 到主线程
+    this.logger.on('log', (entry) => {
+      this.emitLog(entry.level, entry.summary, entry.detail);
+    });
+    this.agy = new AgyClient(this.config, this.logger);
+    this.dsh = new DshClient(this.config, this.logger);
+    this.aiStudio = new AiStudioClient(this.config);
+    this.decision = new GeminiDecisionClient(this.config);
+    this.memoryStore = new DiaryMemoryStore(this.rootDir);
+    this.identityStore = new IdentityStore(this.rootDir);
+
+    if (this.session.activeUntil && this.session.activeUntil <= Date.now()) {
+      this.session.activeUntil = null;
+    }
+
+    this.spawnDecisionWorker();
+    this.scheduleActiveWindowExpiry();
+    this.startPeriodicTimer();
+    this.startIdleCheckTimer();
+    this.emitState();
+    this.emitLog(
+      'info',
+      `独立聊天线程 #${threadId} 已就绪 (${this.chatCfg.type === 'group' ? '群聊' : '私聊'})`,
+    );
+
+    if (this.activeBackend === 'agy' && this.chatCfg.enabled) {
+      void this.warmupAgyHotSession();
+    }
+  }
+
+  private spawnDecisionWorker(): void {
+    const workerScript = path.join(path.dirname(fileURLToPath(import.meta.url)), 'decisionWorker.js');
+    if (!fs.existsSync(workerScript)) {
+      this.emitLog('warn', `未找到 decisionWorker.js，将在当前线程内回退执行 Decision`);
+      return;
+    }
+    const w = new Worker(workerScript, {
+      workerData: {
+        rootDir: this.rootDir,
+        chatId: this.chatCfg.chatId,
+        chatName: this.chatCfg.name,
+      },
+    });
+    this.decisionWorker = w;
+    w.on('message', (msg: Record<string, unknown>) => {
+      if (msg.type === 'ready') {
+        this.decisionThreadId = typeof msg.threadId === 'number' ? msg.threadId : null;
+        this.session.decisionThreadId = this.decisionThreadId;
+        this.emitState();
+        this.emitLog('info', `独立 Decision 子线程 #${this.decisionThreadId} 已就绪`);
+        return;
+      }
+      if (msg.type === 'reply') {
+        const reqId = String(msg.reqId || '');
+        const pending = this.pendingDecisionRpcs.get(reqId);
+        if (!pending) return;
+        this.pendingDecisionRpcs.delete(reqId);
+        if (msg.ok) pending.resolve(msg.result);
+        else pending.reject(new Error(String(msg.error || 'Decision 子线程执行失败')));
+      }
+    });
+    w.on('error', (err) => {
+      this.emitLog('warn', `Decision 子线程异常: ${err.message}`);
+    });
+    w.on('exit', (code) => {
+      for (const [, p] of this.pendingDecisionRpcs) {
+        p.reject(new Error(`Decision 子线程退出 (code=${code})`));
+      }
+      this.pendingDecisionRpcs.clear();
+      if (this.decisionWorker === w) {
+        this.decisionWorker = null;
+        this.decisionThreadId = null;
+        this.session.decisionThreadId = null;
+        this.emitState();
+        if (this.running) {
+          setTimeout(() => {
+            if (this.running && !this.decisionWorker) this.spawnDecisionWorker();
+          }, 1500);
+        }
+      }
+    });
+  }
+
+  private callDecisionEvaluate(req: DecisionEvalRequest): Promise<DecisionEvalResult> {
+    if (!this.decisionWorker) {
+      return this.decision.evaluate(req);
+    }
+    const reqId = `d${threadId}-${++this.decisionRpcSeq}`;
+    return new Promise<DecisionEvalResult>((resolve, reject) => {
+      this.pendingDecisionRpcs.set(reqId, {
+        resolve: (v) => resolve(v as DecisionEvalResult),
+        reject,
+      });
+      this.decisionWorker!.postMessage({ type: 'evaluate', reqId, req });
+    });
+  }
+
+  private async warmupAgyHotSession(): Promise<void> {
+    if (!this.running || !this.chatCfg.enabled || this.activeBackend !== 'agy') return;
+    if (this.config.getSettings().agy.hotMount === false) {
+      this.session.agyHotMounted = false;
+      this.emitState();
+      return;
+    }
+    const replyStartedAt = Date.now();
+    const { modelOverride, effortOverride } = this.getEffectiveModelAndEffort();
+    const ok = await this.agy.warmupSession({
+      conversationId: this.session.backend === 'agy' ? this.session.conversationId : null,
+      overrideModel: modelOverride,
+      overrideEffort: effortOverride,
+    });
+    this.session.agyHotMounted = ok;
+    this.emitState();
+    if (ok) {
+      this.emitLog('info', `AGY 热挂载子进程已预热就绪 (线程 #${threadId})`);
+    }
+  }
+
+  private emitLog(level: LogLevel, summary: string, detail?: unknown): void {
+    port.postMessage({
+      type: 'log',
+      chatId: this.chatCfg.chatId,
+      chatName: this.chatCfg.name,
+      level,
+      summary,
+      detail,
+    });
+  }
+
+  private emitState(): void {
+    port.postMessage({
+      type: 'state_update',
+      chatId: this.chatCfg.chatId,
+      session: {
+        ...this.session,
+        workerThreadId: threadId,
+        decisionThreadId: this.decisionThreadId,
+        agyHotMounted: this.agy.isHotMounted(),
+        queuedChimeIns: (this.queuedChimeIn ? 1 : 0) + (this.queuedDirectBatch.length > 0 ? 1 : 0),
+      },
+    });
+  }
+
+  private emitUsage(
+    kind: 'agy' | 'dsh' | 'aistudio' | 'decision',
+    data: {
+      inputTokens?: number;
+      outputTokens?: number;
+      totalTokens?: number;
+      credits?: number;
+      durationMs?: number;
+    },
+  ): void {
+    port.postMessage({ type: 'usage_delta', kind, data });
+  }
+
+  private recordSessionReplyDuration(backend: BackendKind, durationMs: number): void {
+    if (!Number.isFinite(durationMs) || durationMs <= 0) return;
+    const ms = Math.round(durationMs);
+    const prevTotal = this.session.totalReplyDurationMs ?? 0;
+    const prevCount = this.session.replyDurationCount ?? 0;
+    const nextTotal = prevTotal + ms;
+    const nextCount = prevCount + 1;
+    this.session.totalReplyDurationMs = nextTotal;
+    this.session.replyDurationCount = nextCount;
+    this.session.avgReplyDurationMs = Math.round(nextTotal / nextCount);
+    this.session.lastReplyDurationMs = ms;
+    port.postMessage({ type: 'reply_latency', backend, durationMs: ms });
+  }
+
+  private emitSecurityAlert(
+    kind: SecurityAlertKind,
+    message: string,
+    extra?: { senderName?: string; detail?: string },
+  ): void {
+    port.postMessage({
+      type: 'security_alert',
+      alert: {
+        kind,
+        chatId: this.chatCfg.chatId,
+        chatName: this.chatCfg.name,
+        senderName: extra?.senderName,
+        message,
+        detail: extra?.detail,
+      },
+    });
+  }
+
+  private getEffectiveModelAndEffort(): { modelOverride?: string; effortOverride?: EffortLevel } {
+    return {
+      modelOverride: this.chatCfg.modelOverride?.trim() || undefined,
+      effortOverride: (this.chatCfg.effortOverride || undefined) as EffortLevel | undefined,
+    };
+  }
+
+  private callHost<T>(method: string, payload: Record<string, unknown>): Promise<T> {
+    const reqId = `w${threadId}-${++this.rpcSeq}`;
+    return new Promise<T>((resolve, reject) => {
+      this.pendingRpcs.set(reqId, {
+        resolve: (v) => resolve(v as T),
+        reject,
+      });
+      port.postMessage({ type: 'host_rpc', reqId, method, payload });
+    });
+  }
+
+  handleHostRpcReply(reqId: string, ok: boolean, result: unknown, error?: string): void {
+    const pending = this.pendingRpcs.get(reqId);
+    if (!pending) return;
+    this.pendingRpcs.delete(reqId);
+    if (ok) pending.resolve(result);
+    else pending.reject(new Error(error || '主线程 RPC 失败'));
+  }
+
+  // --- 本地历史读写（每个会话独立文件，无跨线程锁竞争） ---
+
+  private getHistoryFilePath(): string {
+    const safe = this.chatCfg.chatId.replace(/[^a-zA-Z0-9_-]/g, '_');
+    return path.join(this.rootDir, 'data', 'history', `${safe}.json`);
+  }
+
+  private loadHistory(): HistoryRecord[] {
+    if (this.historyCache) return this.historyCache;
+    const filePath = this.getHistoryFilePath();
+    if (!fs.existsSync(filePath)) {
+      this.historyCache = [];
+      return [];
+    }
+    try {
+      const raw = fs.readFileSync(filePath, 'utf-8');
+      const parsed = JSON.parse(raw) as HistoryRecord[];
+      this.historyCache = Array.isArray(parsed) ? parsed : [];
+      return this.historyCache;
+    } catch {
+      this.historyCache = [];
+      return [];
+    }
+  }
+
+  private appendHistory(record: HistoryRecord): void {
+    const list = this.loadHistory();
+    if (list.some((r) => r.id === record.id)) return;
+    list.push(record);
+    const retentionHours = this.config.getSettings().context.historyRetentionHours || 24;
+    const cutoff = Date.now() - retentionHours * 3600 * 1000;
+    const pruned = list.filter((r) => r.timestamp >= cutoff);
+    this.historyCache = pruned;
+    const filePath = this.getHistoryFilePath();
+    fs.mkdirSync(path.dirname(filePath), { recursive: true });
+    fs.writeFileSync(filePath, JSON.stringify(pruned, null, 2), 'utf-8');
+  }
+
+  private getRecentHistory(limit = 15): HistoryRecord[] {
+    return this.loadHistory().slice(-limit);
+  }
+
+  private getHistoryWithinHours(hours = 6): HistoryRecord[] {
+    const cutoff = Date.now() - hours * 3600 * 1000;
+    return this.loadHistory().filter((r) => r.timestamp >= cutoff);
+  }
+
+  // --- 独立定时巡检周期（每个群聊线程互不影响，白天与深夜自动切换巡逻间隔与阈值） ---
+
+  private isPatrolEnabled(): boolean {
+    if (this.chatCfg.type !== 'group') return false;
+    if (this.isLateNightNow()) return true;
+    const globalCfg = this.config.getSettings().periodicChimeIn;
+    return this.chatCfg.periodicChimeInEnabled ?? globalCfg?.enabled ?? true;
+  }
+
+  private getCurrentPatrolIntervalSeconds(): number {
+    const settings = this.config.getSettings();
+    if (this.isLateNightNow()) {
+      const lnInterval =
+        settings.lateNight?.intervalSeconds ??
+        this.chatCfg.periodicChimeInIntervalSeconds ??
+        settings.periodicChimeIn?.intervalSeconds ??
+        30;
+      return Math.max(5, Number(lnInterval) || 30);
+    }
+    const dayInterval =
+      this.chatCfg.periodicChimeInIntervalSeconds ??
+      settings.periodicChimeIn?.intervalSeconds ??
+      30;
+    return Math.max(5, Number(dayInterval) || 30);
+  }
+
+  private isInActiveWindow(now = Date.now()): boolean {
+    return (
+      this.chatCfg.type === 'group' &&
+      Boolean(this.session.activeUntil && now < this.session.activeUntil)
+    );
+  }
+
+  private stopPeriodicTimer(): void {
+    if (this.periodicTimer) {
+      clearTimeout(this.periodicTimer);
+      this.periodicTimer = null;
+    }
+  }
+
+  private clearActiveWindowTimer(): void {
+    if (this.activeWindowTimer) {
+      clearTimeout(this.activeWindowTimer);
+      this.activeWindowTimer = null;
+    }
+  }
+
+  private scheduleActiveWindowExpiry(): void {
+    this.clearActiveWindowTimer();
+    if (this.chatCfg.type !== 'group' || !this.session.activeUntil) return;
+
+    const remainingMs = this.session.activeUntil - Date.now();
+    if (remainingMs <= 0) {
+      this.session.activeUntil = null;
+      this.emitState();
+      if (this.running) {
+        this.startPeriodicTimer();
+      }
+      return;
+    }
+
+    this.stopPeriodicTimer();
+    this.periodicBuffer = [];
+
+    this.activeWindowTimer = setTimeout(() => {
+      this.activeWindowTimer = null;
+      if (this.session.activeUntil && Date.now() < this.session.activeUntil) {
+        this.scheduleActiveWindowExpiry();
+        return;
+      }
+      this.session.activeUntil = null;
+      this.periodicBuffer = [];
+      this.emitState();
+      if (this.running) {
+        this.startPeriodicTimer();
+        if (this.isPatrolEnabled()) {
+          this.emitLog('decision', '活跃互动窗口结束，已恢复休眠巡检');
+        }
+      }
+    }, remainingMs + 50);
+  }
+
+  private startPeriodicTimer(): void {
+    this.stopPeriodicTimer();
+    if (!this.running || this.chatCfg.type !== 'group' || this.isInActiveWindow()) return;
+    const settings = this.config.getSettings();
+    const dayEnabled = this.chatCfg.periodicChimeInEnabled ?? settings.periodicChimeIn?.enabled ?? true;
+    const nightEnabled = settings.lateNight?.enabled !== false;
+    if (!dayEnabled && !nightEnabled) return;
+
+    const scheduleNext = () => {
+      if (!this.running || this.isInActiveWindow()) {
+        this.periodicBuffer = [];
+        return;
+      }
+      const delaySec = this.isPatrolEnabled() ? this.getCurrentPatrolIntervalSeconds() : 30;
+      this.periodicTimer = setTimeout(() => {
+        this.periodicTimer = null;
+        if (!this.running || this.isInActiveWindow()) {
+          this.periodicBuffer = [];
+          return;
+        }
+        if (this.isPatrolEnabled()) {
+          this.flushPeriodicBuffer();
+        } else if (this.periodicBuffer.length > 0) {
+          this.periodicBuffer = [];
+        }
+        scheduleNext();
+      }, delaySec * 1000);
+    };
+
+    scheduleNext();
+  }
+
+  private getIdleResetMinutes(): number {
+    const val = this.chatCfg.idleResetMinutes ?? this.config.getSettings().context.idleResetMinutes ?? 0;
+    return Number.isFinite(val) && val > 0 ? val : 0;
+  }
+
+  private getIdleResetMinInputTokens(): number {
+    const val =
+      this.chatCfg.idleResetMinInputTokens ??
+      this.config.getSettings().context.idleResetMinInputTokens ??
+      122918;
+    return Number.isFinite(val) && val >= 0 ? val : 122918;
+  }
+
+  private hasActiveSessionId(): boolean {
+    return Boolean(
+      this.session.conversationId ||
+        this.session.dshSessionId ||
+        this.session.aiStudioInteractionId,
+    );
+  }
+
+  private startIdleCheckTimer(): void {
+    if (this.idleCheckTimer) {
+      clearInterval(this.idleCheckTimer);
+      this.idleCheckTimer = null;
+    }
+    const idleMin = this.getIdleResetMinutes();
+    if (idleMin <= 0) return;
+
+    this.idleCheckTimer = setInterval(() => {
+      this.checkIdleAutoReset();
+    }, 30 * 1000);
+  }
+
+  private checkIdleAutoReset(): void {
+    if (!this.running || this.session.busy) return;
+    const idleMin = this.getIdleResetMinutes();
+    if (idleMin <= 0) return;
+    if (!this.hasActiveSessionId() || !this.session.lastReplyAt) return;
+
+    const minTokens = this.getIdleResetMinInputTokens();
+    if ((this.session.lastInputTokens || 0) <= minTokens) return;
+
+    const elapsedMs = Date.now() - this.session.lastReplyAt;
+    if (elapsedMs < idleMin * 60 * 1000) return;
+
+    void this.enqueueTask(async () => {
+      // 队列内二次确认，避免刚巧有新回复触发
+      const currentIdleMin = this.getIdleResetMinutes();
+      const currentMinTokens = this.getIdleResetMinInputTokens();
+      if (currentIdleMin <= 0 || !this.hasActiveSessionId() || !this.session.lastReplyAt) return;
+      if ((this.session.lastInputTokens || 0) <= currentMinTokens) return;
+      if (Date.now() - this.session.lastReplyAt < currentIdleMin * 60 * 1000) return;
+
+      this.emitLog(
+        'compaction',
+        `已超过 ${currentIdleMin} 分钟未被触发回答且上次输入 Token (${this.session.lastInputTokens}) > ${currentMinTokens}，自动总结并换新会话`,
+      );
+      await this.rotateSessionWithSixHourSummary();
+    });
+  }
+
+  private isMemoryEnabled(): boolean {
+    return this.config.getSettings().memory?.enabled === true;
+  }
+
+  private getConcurrencySettings() {
+    const c = this.config.getSettings().concurrency;
+    return {
+      enabled: c?.enabled !== false,
+      staleQueueTimeoutSeconds: Math.max(0, Number(c?.staleQueueTimeoutSeconds ?? 20)),
+      staleQueueMinNewMessages: Math.max(0, Number(c?.staleQueueMinNewMessages ?? 5)),
+      quoteWhenBusy: c?.quoteWhenBusy !== false,
+      syncFastReplyToMain: c?.syncFastReplyToMain !== false,
+    };
+  }
+
+  private flushPeriodicBuffer(): void {
+    if (!this.running || !this.isPatrolEnabled() || this.isInActiveWindow()) {
+      if (this.isInActiveWindow()) {
+        this.periodicBuffer = [];
+      }
+      return;
+    }
+    if (this.periodicBuffer.length === 0) return;
+    if (!this.decision.isReady()) {
+      this.periodicBuffer = [];
+      return;
+    }
+
+    const batch = this.periodicBuffer;
+    this.periodicBuffer = [];
+    const patrolMode: 'late_night_patrol' | 'periodic' = this.isLateNightNow()
+      ? 'late_night_patrol'
+      : 'periodic';
+
+    // 巡检 Decision 在独立 Decision 子线程中立即执行，完全不被主 AGY 生成阻塞
+    void this.runPeriodicDecisionFlow(batch, patrolMode);
+  }
+
+  private async runPeriodicDecisionFlow(
+    batch: PendingBatchItem[],
+    patrolMode: 'late_night_patrol' | 'periodic',
+  ): Promise<void> {
+    if (!this.running || this.isInActiveWindow()) return;
+    try {
+      // 巡检阶段仅预先转写语音（供 Decision 文本判断）；图片/表情包/引用媒体推迟到决定接话后再下载
+      for (const item of batch) {
+        if (!item.mediaRelativePath && item.message.type === 34) {
+          const mediaInfo = await this.prepareIncomingMedia(item.message, item.senderName);
+          if (mediaInfo && !mediaInfo.blockedExecutable) {
+            item.mediaKind = mediaInfo.kind;
+            item.mediaRelativePath = mediaInfo.relativePath;
+            item.mediaAbsolutePath = mediaInfo.absolutePath;
+            item.mediaMimeType = mediaInfo.contentType;
+            if (mediaInfo.transcript) {
+              item.formattedText = `[语音识别: ${mediaInfo.transcript}]`;
+            }
+          }
+        }
+      }
+      if (!this.running || this.isInActiveWindow()) return;
+
+      const evalRes = await this.evaluateTurnDecisions(batch, true, patrolMode);
+      if (!this.running || this.isInActiveWindow()) return;
+      if (!evalRes.shouldReply) return;
+
+      for (const item of batch) {
+        if (
+          !item.mediaRelativePath &&
+          (item.message.type === 47 || item.message.type === 3)
+        ) {
+          const mediaInfo = await this.prepareIncomingMedia(item.message, item.senderName);
+          if (mediaInfo && !mediaInfo.blockedExecutable) {
+            item.mediaKind = mediaInfo.kind;
+            item.mediaRelativePath = mediaInfo.relativePath;
+            item.mediaAbsolutePath = mediaInfo.absolutePath;
+            item.mediaMimeType = mediaInfo.contentType;
+          }
+        }
+        if (
+          item.message.quote &&
+          !item.quotedMediaRelativePath &&
+          !item.quotedMediaTranscript &&
+          !item.quotedMediaBlockedExecutable
+        ) {
+          const quotedInfo = await this.prepareQuotedMedia(item.message, item.senderName);
+          if (quotedInfo) {
+            item.quotedMediaKind = quotedInfo.kind;
+            item.quotedMediaRelativePath = quotedInfo.relativePath || undefined;
+            item.quotedMediaAbsolutePath = quotedInfo.absolutePath || undefined;
+            item.quotedMediaMimeType = quotedInfo.contentType;
+            item.quotedMediaFilename = quotedInfo.filename;
+            item.quotedMediaTranscript = quotedInfo.transcript;
+            item.quotedMediaBlockedExecutable = quotedInfo.blockedExecutable;
+          }
+        }
+      }
+      if (!this.running || this.isInActiveWindow()) return;
+
+      this.dispatchChimeInReply(batch, evalRes.needWebSearch, false);
+    } catch (err) {
+      this.emitLog('warn', `巡检判定流程异常: ${(err as Error).message}`);
+    }
+  }
+
+  private dispatchChimeInReply(
+    batch: PendingBatchItem[],
+    needWebSearch: boolean | undefined,
+    countForActiveWindow: boolean,
+  ): void {
+    const conc = this.getConcurrencySettings();
+    const busyNow = this.generationBusy;
+
+    if (!busyNow || !conc.enabled) {
+      const quoteId =
+        busyNow && conc.quoteWhenBusy ? batch[batch.length - 1]?.message.id : undefined;
+      void this.enqueueTask(async () => {
+        const sent = await this.generateAndSendReply(batch, {
+          mode: 'chime_in',
+          quoteMessageId: quoteId,
+          needWebSearch,
+        });
+        if (sent && countForActiveWindow) {
+          this.session.chimeInCount += 1;
+          this.emitState();
+        }
+      });
+      return;
+    }
+
+    // 主 AGY 正在生成时：普通群聊插话进入可合并队列，待主槽位空闲后带引用回复（若超时翻篇则放弃）
+    if (this.queuedChimeIn) {
+      const mergeMax = Math.max(1, Number(this.config.getSettings().context.queuedMergeMaxMessages ?? 12));
+      const merged = [...this.queuedChimeIn.batch, ...batch].slice(-mergeMax);
+      this.queuedChimeIn = {
+        batch: merged,
+        enqueuedAt: this.queuedChimeIn.enqueuedAt,
+        enqueuedIncomingSeq: this.queuedChimeIn.enqueuedIncomingSeq,
+        needWebSearch: this.queuedChimeIn.needWebSearch || needWebSearch,
+        countForActiveWindow: this.queuedChimeIn.countForActiveWindow || countForActiveWindow,
+      };
+      this.emitLog('decision', `[并发排队] 主 AGY 正在生成，已合并新的普通插话批次（当前共 ${merged.length} 条）`);
+    } else {
+      this.queuedChimeIn = {
+        batch: [...batch],
+        enqueuedAt: Date.now(),
+        enqueuedIncomingSeq: this.incomingSeq,
+        needWebSearch,
+        countForActiveWindow,
+      };
+      this.emitLog('decision', `[并发排队] 主 AGY 正在生成，普通插话已入队等待并将在发送时挂载引用`);
+    }
+    this.emitState();
+
+    if (!this.queuedChimeInScheduled) {
+      this.queuedChimeInScheduled = true;
+      void this.enqueueTask(async () => {
+        this.queuedChimeInScheduled = false;
+        const queued = this.queuedChimeIn;
+        this.queuedChimeIn = null;
+        this.emitState();
+        if (!queued || !this.running) return;
+
+        const curConc = this.getConcurrencySettings();
+        const waitedSec = (Date.now() - queued.enqueuedAt) / 1000;
+        const newMsgCount = Math.max(0, this.incomingSeq - queued.enqueuedIncomingSeq);
+
+        if (
+          curConc.staleQueueTimeoutSeconds > 0 &&
+          waitedSec > curConc.staleQueueTimeoutSeconds &&
+          newMsgCount >= curConc.staleQueueMinNewMessages
+        ) {
+          this.emitLog(
+            'decision',
+            `[并发排队] 等待 ${waitedSec.toFixed(1)}s (> ${curConc.staleQueueTimeoutSeconds}s) 且期间群聊新增 ${newMsgCount} 条消息 (>= ${curConc.staleQueueMinNewMessages})，判定话题已翻篇，自动放弃过时插话`,
+          );
+          return;
+        }
+
+        const quoteId = curConc.quoteWhenBusy
+          ? queued.batch[queued.batch.length - 1]?.message.id
+          : undefined;
+        const sent = await this.generateAndSendReply(queued.batch, {
+          mode: 'chime_in',
+          quoteMessageId: quoteId,
+          needWebSearch: queued.needWebSearch,
+        });
+        if (sent && queued.countForActiveWindow) {
+          this.session.chimeInCount += 1;
+          this.emitState();
+        }
+      });
+    }
+  }
+
+  private enqueueDirectWhileBusy(items: PendingBatchItem[]): void {
+    if (items.length === 0) return;
+    const mergeMax = Math.max(12, Number(this.config.getSettings().context.queuedMergeMaxMessages ?? 12));
+    this.queuedDirectBatch = [...this.queuedDirectBatch, ...items].slice(-mergeMax);
+    this.emitLog(
+      'info',
+      `[私聊追加] 主会话正在生成，已将新消息打包附加到当前会话队列（当前累计 ${this.queuedDirectBatch.length} 条）`,
+    );
+    this.emitState();
+
+    if (!this.queuedDirectScheduled) {
+      this.queuedDirectScheduled = true;
+      void this.enqueueTask(async () => {
+        const batch = this.queuedDirectBatch;
+        this.queuedDirectBatch = [];
+        this.queuedDirectScheduled = false;
+        this.emitState();
+        if (!this.running || batch.length === 0) return;
+
+        const { needWebSearch } = await this.evaluateTurnDecisions(batch, false, 'normal');
+        const quoteId = this.getConcurrencySettings().quoteWhenBusy
+          ? batch[batch.length - 1]?.message.id
+          : undefined;
+        await this.generateAndSendReply(batch, {
+          mode: 'direct',
+          quoteMessageId: quoteId,
+          needWebSearch,
+          appendedWhileGenerating: true,
+        });
+      });
+    }
+  }
+
+  private dispatchHighPriorityReply(
+    batch: PendingBatchItem[],
+    mode: 'mention' | 'direct',
+    needWebSearch: boolean | undefined,
+    preferredQuoteId?: string,
+  ): void {
+    const conc = this.getConcurrencySettings();
+    const busyNow = this.generationBusy;
+    const latestMsgId = batch[batch.length - 1]?.message.id;
+    const quoteId = busyNow && conc.quoteWhenBusy ? (preferredQuoteId || latestMsgId) : preferredQuoteId;
+
+    // 私聊生成中收到新消息时，打包附加到当前主会话队列继续处理
+    if (mode === 'direct' && busyNow) {
+      this.enqueueDirectWhileBusy(batch);
+      return;
+    }
+
+    // 智能混合：主 AGY 正在生成时，群聊 @ 消息立即派发至全局预热「快反副槽位」并发回复并强制引用
+    if (mode === 'mention' && busyNow && conc.enabled && this.activeBackend === 'agy') {
+      void this.runFastReplyParallel(batch, {
+        mode,
+        quoteMessageId: quoteId,
+        needWebSearch,
+      });
+      return;
+    }
+
+    void this.enqueueTask(async () => {
+      await this.generateAndSendReply(batch, {
+        mode,
+        quoteMessageId: quoteId,
+        needWebSearch,
+      });
+    });
+  }
+
+  private async runFastReplyParallel(
+    batch: PendingBatchItem[],
+    options: { mode: 'direct' | 'mention'; quoteMessageId?: string; needWebSearch?: boolean },
+  ): Promise<void> {
+    const replyStartedAt = Date.now();
+    const { modelOverride, effortOverride } = this.getEffectiveModelAndEffort();
+    const prompt = this.buildMainPrompt(batch, options.mode, options.needWebSearch, true);
+    const sandboxDir = this.agy.ensureSandboxDir();
+    const sandboxBefore = snapshotSandboxFiles(sandboxDir);
+    this.emitLog(
+      'info',
+      `[并发快反] 主 AGY 正在生成，高优消息已派发至全局预热副槽位并发回复并挂载引用`,
+    );
+
+    try {
+      const res = await this.callHost<AgyPromptResult>('fast_reply_agy', {
+        prompt,
+        overrideModel: modelOverride,
+        overrideEffort: effortOverride,
+        timeoutSeconds: this.config.getSettings().agy.printTimeoutSeconds ?? 90,
+      });
+
+      this.emitUsage('agy', {
+        inputTokens: res.usage.input_tokens ?? 0,
+        outputTokens: res.usage.output_tokens ?? 0,
+        totalTokens: res.usage.total_tokens ?? 0,
+      });
+      if (res.permissionWallNotice) {
+        this.emitSecurityAlert(
+          'permission_wall',
+          `agy 并发副槽位触碰权限墙: ${res.permissionWallNotice}`,
+          { detail: res.response.slice(0, 240) },
+        );
+      }
+
+      const replyText = (res.response || '').trim();
+      if (!replyText) {
+        this.emitLog('warn', '并发快反副槽位返回空回复，已跳过发送');
+        return;
+      }
+
+      await this.callHost('send_wx_text', {
+        threadId: this.chatCfg.chatId,
+        text: replyText,
+        quoteMessageId: options.quoteMessageId,
+      });
+
+      this.appendHistory({
+        id: `out-fast-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+        chatId: this.chatCfg.chatId,
+        senderId: this.me?.username || 'self',
+        senderName: this.me?.nickname || '猫猫',
+        direction: 'outgoing',
+        text: replyText,
+        timestamp: Date.now(),
+      });
+
+      if (this.getConcurrencySettings().syncFastReplyToMain) {
+        const userSummary = batch.map((b) => `${b.senderName}: ${b.formattedText}`).join(' / ').slice(0, 260);
+        this.fastReplySyncNotes.push(`对方(${userSummary}) -> 你已并发回复: ${replyText.slice(0, 320)}`);
+        if (this.fastReplySyncNotes.length > 6) this.fastReplySyncNotes.shift();
+      }
+
+      this.session.totalReplies += 1;
+      this.session.lastReplyAt = Date.now();
+      this.recordSessionReplyDuration('agy', Date.now() - replyStartedAt);
+      this.emitState();
+
+      this.emitLog('message', `猫猫回复 (agy并发副槽): ${replyText}`, {
+        backend: 'agy-fast-slot',
+        mode: options.mode,
+        quoted: Boolean(options.quoteMessageId),
+        durationSec: Number((res.durationSeconds || 0).toFixed(2)),
+        inputTokens: res.usage.input_tokens || null,
+        threadId,
+      });
+
+      const modifiedFiles = diffModifiedSandboxFiles(sandboxDir, sandboxBefore, batch);
+      if (modifiedFiles.length > 0) {
+        await this.sendModifiedSandboxAttachments(sandboxDir, modifiedFiles);
+      }
+    } catch (err) {
+      this.emitLog('warn', `并发快反副槽位失败，回退主队列重试: ${(err as Error).message}`);
+      void this.enqueueTask(async () => {
+        await this.generateAndSendReply(batch, {
+          mode: options.mode,
+          quoteMessageId: options.quoteMessageId,
+          needWebSearch: options.needWebSearch,
+        });
+      });
+    }
+  }
+
+  private enqueueTask(task: () => Promise<void>): Promise<void> {
+    const next = this.taskQueue
+      .catch(() => undefined)
+      .then(async () => {
+        this.generationBusy = true;
+        this.session.busy = true;
+        this.emitState();
+        try {
+          await task();
+        } finally {
+          this.generationBusy = false;
+          this.session.busy = false;
+          this.emitState();
+        }
+      });
+    this.taskQueue = next;
+    return next;
+  }
+
+  private isLateNightNow(): boolean {
+    const cfg = this.config.getSettings().lateNight;
+    if (!cfg || cfg.enabled === false) return false;
+    const now = new Date();
+    const cur = now.getHours() * 60 + now.getMinutes();
+    const start = parseHmMinutes(cfg.startTime || '00:15', 15);
+    const end = parseHmMinutes(cfg.endTime || '06:00', 360);
+    return start <= end ? cur >= start && cur < end : cur >= start || cur < end;
+  }
+
+  private getActiveModelLabel(backend?: BackendKind): string {
+    const b = backend ?? this.activeBackend;
+    const s = this.config.getSettings();
+    if (b === 'dsh') {
+      return (
+        s.dshFallback?.displayName ||
+        `${s.dshFallback?.model || 'deepseek-v4.1-flash'} (${s.dshFallback?.provider || 'workbuddy'})`
+      );
+    }
+    if (b === 'aistudio') {
+      return s.aiStudio?.displayName || `${s.aiStudio?.model || 'gemini-4-hydrogen'} (AI Studio)`;
+    }
+    return `Gemini Helium (${s.agy.effort || 'low'}) [${s.agy.model}]`;
+  }
+
+  private clearDebounce(): void {
+    if (this.debounceTimer) {
+      clearTimeout(this.debounceTimer);
+      this.debounceTimer = null;
+    }
+    this.pendingBatch = [];
+  }
+
+  // --- 主线程发来的消息入口 ---
+
+  async onIncomingMessage(payload: IncomingPayload): Promise<void> {
+    if (!this.running || !this.chatCfg.enabled) return;
+
+    this.incomingSeq += 1;
+    const { message: msg, senderName, timestamp: ts, isMention } = payload;
+    let formattedText = payload.formattedText;
+
+    const now = Date.now();
+    const maxChimeIns = this.chatCfg.maxChimeInsPerWindow ?? 3;
+    const inActiveWindow = this.isInActiveWindow(now);
+    const isGroupActive = inActiveWindow && this.session.chimeInCount < maxChimeIns;
+    const shouldInspectMedia = this.chatCfg.type === 'direct' || isMention || isGroupActive;
+
+    let mediaKind: 'sticker' | 'image' | 'voice' | 'file' | undefined;
+    let mediaRelativePath: string | undefined;
+    let mediaAbsolutePath: string | undefined;
+    let mediaMimeType: string | undefined;
+    let mediaFilename: string | undefined;
+    let quotedMediaKind: 'sticker' | 'image' | 'voice' | 'file' | undefined;
+    let quotedMediaRelativePath: string | undefined;
+    let quotedMediaAbsolutePath: string | undefined;
+    let quotedMediaMimeType: string | undefined;
+    let quotedMediaFilename: string | undefined;
+    let quotedMediaTranscript: string | undefined;
+    let quotedMediaBlockedExecutable: boolean | undefined;
+
+    if (shouldInspectMedia) {
+      const mediaInfo = await this.prepareIncomingMedia(msg, senderName);
+      if (mediaInfo) {
+        if (mediaInfo.blockedExecutable) {
+          formattedText = `[已拦截可执行文件附件${mediaInfo.filename ? `: ${mediaInfo.filename}` : ''}，严禁运行]`;
+        } else {
+          mediaKind = mediaInfo.kind;
+          mediaRelativePath = mediaInfo.relativePath;
+          mediaAbsolutePath = mediaInfo.absolutePath;
+          mediaMimeType = mediaInfo.contentType;
+          mediaFilename = mediaInfo.filename;
+          if (mediaInfo.transcript) {
+            formattedText = `[语音识别: ${mediaInfo.transcript}]`;
+          } else if (mediaInfo.kind === 'file' && mediaInfo.filename) {
+            formattedText = `${formattedText} [附件: ${mediaInfo.filename}]`.trim();
+          }
+        }
+      }
+
+      if (msg.quote) {
+        const quotedInfo = await this.prepareQuotedMedia(msg, senderName);
+        if (quotedInfo) {
+          quotedMediaKind = quotedInfo.kind;
+          quotedMediaRelativePath = quotedInfo.relativePath || undefined;
+          quotedMediaAbsolutePath = quotedInfo.absolutePath || undefined;
+          quotedMediaMimeType = quotedInfo.contentType;
+          quotedMediaFilename = quotedInfo.filename;
+          quotedMediaTranscript = quotedInfo.transcript;
+          quotedMediaBlockedExecutable = quotedInfo.blockedExecutable;
+        }
+      }
+    }
+
+    const idRes = this.identityStore.record(msg.senderId, senderName);
+    if (idRes.changed) {
+      this.emitLog(
+        'info',
+        `[身份追踪] 检测到改名: ${idRes.prevName} → ${senderName} (${msg.senderId})`,
+        { senderName, detail: idRes.record },
+      );
+    }
+
+    this.appendHistory({
+      id: msg.id,
+      serverId: msg.serverId,
+      msgType: msg.type,
+      chatId: this.chatCfg.chatId,
+      senderId: msg.senderId,
+      senderName,
+      direction: 'incoming',
+      text: formattedText,
+      timestamp: ts,
+      isMentionSelf: isMention,
+    });
+
+    this.emitLog(
+      'message',
+      `${senderName}${isMention ? ' [@我]' : ''}: ${formattedText}`,
+      { messageId: msg.id, type: msg.type, isMention, mediaKind, quotedMediaKind, threadId },
+    );
+
+    const batchItem: PendingBatchItem = {
+      message: msg,
+      senderName,
+      formattedText,
+      timestamp: ts,
+      mediaKind,
+      mediaRelativePath,
+      mediaAbsolutePath,
+      mediaMimeType,
+      mediaFilename,
+      quotedMediaKind,
+      quotedMediaRelativePath,
+      quotedMediaAbsolutePath,
+      quotedMediaMimeType,
+      quotedMediaFilename,
+      quotedMediaTranscript,
+      quotedMediaBlockedExecutable,
+    };
+
+    if (this.chatCfg.type === 'direct') {
+      if (this.generationBusy) {
+        this.enqueueDirectWhileBusy([batchItem]);
+      } else {
+        this.scheduleDebouncedReply(batchItem, 'direct');
+      }
+      return;
+    }
+
+    // 群聊被 @
+    if (isMention) {
+      const windowSec = Math.max(0, Number(this.chatCfg.activeWindowSeconds ?? 60));
+      this.clearDebounce();
+      this.periodicBuffer = [];
+      if (windowSec > 0) {
+        this.session.activeUntil = Date.now() + windowSec * 1000;
+        this.session.chimeInCount = 0;
+        this.scheduleActiveWindowExpiry();
+      } else {
+        this.session.activeUntil = null;
+        this.session.chimeInCount = 0;
+        this.clearActiveWindowTimer();
+        this.startPeriodicTimer();
+      }
+      this.emitState();
+
+      const quoteId = this.chatCfg.replyQuoteOnMention !== false ? msg.id : undefined;
+
+      // 在独立 Decision 线程完成联网/记忆判定（@ 触发保留即时长期记忆判断），不被主 AGY 生成阻塞
+      void (async () => {
+        const { needWebSearch } = await this.evaluateTurnDecisions([batchItem], false, 'normal', true);
+        this.dispatchHighPriorityReply([batchItem], 'mention', needWebSearch, quoteId);
+      })();
+      return;
+    }
+
+    // 被 @ 后的活跃窗口：期间彻底暂停巡检，不再推入巡检缓冲
+    if (this.isInActiveWindow()) {
+      this.periodicBuffer = [];
+      if (this.session.chimeInCount < maxChimeIns) {
+        this.scheduleDebouncedReply(batchItem, 'chime_in');
+      }
+      return;
+    }
+
+    // 定时巡检缓冲（白天与深夜均走巡检周期，深夜自动应用独立的巡逻间隔与 Decision 阈值）
+    if (this.isPatrolEnabled()) {
+      const bufMax = Math.max(1, Number(this.config.getSettings().context.periodicBufferMaxMessages ?? 30));
+      this.periodicBuffer.push(batchItem);
+      while (this.periodicBuffer.length > bufMax) this.periodicBuffer.shift();
+    }
+  }
+
+  private async prepareIncomingMedia(
+    msg: WxMessage,
+    senderName?: string,
+  ): Promise<{
+    kind: 'sticker' | 'image' | 'voice' | 'file';
+    relativePath: string;
+    absolutePath: string;
+    contentType: string;
+    filename?: string;
+    transcript?: string;
+    blockedExecutable?: boolean;
+  } | null> {
+    const mediaCfg = this.config.getSettings().media;
+    if (mediaCfg && mediaCfg.enabled === false) return null;
+
+    let kind: 'sticker' | 'image' | 'voice' | 'file' | null = null;
+    if (msg.type === 47 && mediaCfg?.enableStickers !== false) kind = 'sticker';
+    else if (msg.type === 3 && mediaCfg?.enableImages !== false) kind = 'image';
+    else if (msg.type === 34 && mediaCfg?.enableVoice !== false) kind = 'voice';
+    else if (
+      mediaCfg?.enableFiles !== false &&
+      ((msg.type === 49 && msg.appMessageType === 6) ||
+        (msg.type === 49 && !msg.link?.url && !msg.quote && (!msg.body || !msg.body.trim())) ||
+        (Array.isArray(msg.media) && msg.media.length > 0 && msg.type !== 47 && msg.type !== 3 && msg.type !== 34))
+    ) {
+      kind = 'file';
+    }
+    if (!kind) return null;
+
+    const downloaded = await this.callHost<{
+      kind: 'sticker' | 'image' | 'voice' | 'file';
+      absolutePath: string;
+      relativePath: string;
+      contentType: string;
+      filename?: string;
+      blockedExecutable?: boolean;
+      blockedReason?: string;
+    } | null>('download_media', {
+      threadId: this.chatCfg.chatId,
+      messageId: msg.id,
+      kind,
+    });
+    if (!downloaded) return null;
+
+    if (downloaded.blockedExecutable) {
+      this.emitSecurityAlert(
+        'executable_blocked',
+        `已拦截可执行文件附件${downloaded.filename ? ` (${downloaded.filename})` : ''}：${downloaded.blockedReason || '严禁运行可执行文件'}`,
+        { senderName, detail: downloaded.blockedReason },
+      );
+      return {
+        kind: 'file',
+        relativePath: '',
+        absolutePath: '',
+        contentType: downloaded.contentType,
+        filename: downloaded.filename,
+        blockedExecutable: true,
+      };
+    }
+
+    if (kind === 'voice') {
+      const transcript = await this.transcribeVoice(downloaded.relativePath);
+      return { ...downloaded, transcript };
+    }
+    return downloaded;
+  }
+
+  private async prepareQuotedMedia(
+    msg: WxMessage,
+    senderName?: string,
+  ): Promise<{
+    kind: 'sticker' | 'image' | 'voice' | 'file';
+    relativePath: string;
+    absolutePath: string;
+    contentType: string;
+    filename?: string;
+    transcript?: string;
+    blockedExecutable?: boolean;
+  } | null> {
+    const q = msg.quote;
+    if (!q) return null;
+    const mediaCfg = this.config.getSettings().media;
+    if (mediaCfg && mediaCfg.enabled === false) return null;
+
+    let targetMsgId = q.id || '';
+    let resolvedType: number | undefined = typeof q.type === 'number' ? q.type : undefined;
+    let resolvedAppMessageType: number | null | undefined;
+    let resolvedMsg: WxMessage | null = null;
+
+    // 1. 先查本地历史记录，补齐 messageId 和 msgType
+    const history = this.loadHistory();
+    const matchedHistory = history.find(
+      (r) => (q.id && r.id === q.id) || (q.serverId && (r.serverId === q.serverId || r.id === q.serverId)),
+    );
+    if (matchedHistory) {
+      if (!targetMsgId) targetMsgId = matchedHistory.id;
+      if (resolvedType === undefined && typeof matchedHistory.msgType === 'number') {
+        resolvedType = matchedHistory.msgType;
+      }
+    }
+
+    // 2. 若缺少真实消息 ID 或类型（或为 type=49 需判断是否为附件），通过宿主 wx RPC 追溯原消息
+    if (
+      (q.id || q.serverId) &&
+      (!targetMsgId || resolvedType === undefined || resolvedType === 49)
+    ) {
+      try {
+        resolvedMsg = await this.callHost<WxMessage | null>('resolve_quoted_message', {
+          threadId: this.chatCfg.chatId,
+          quoteId: q.id,
+          quoteServerId: q.serverId,
+        });
+        if (resolvedMsg) {
+          if (resolvedMsg.id) targetMsgId = resolvedMsg.id;
+          if (typeof resolvedMsg.type === 'number') resolvedType = resolvedMsg.type;
+          resolvedAppMessageType = resolvedMsg.appMessageType;
+        }
+      } catch (err) {
+        this.emitLog('warn', `[引用媒体追溯] 查询被引用原消息失败: ${(err as Error).message}`);
+      }
+    }
+
+    if (!targetMsgId) return null;
+
+    let kind: 'sticker' | 'image' | 'voice' | 'file' | null = null;
+    if (resolvedType === 47 && mediaCfg?.enableStickers !== false) {
+      kind = 'sticker';
+    } else if (resolvedType === 3 && mediaCfg?.enableImages !== false) {
+      kind = 'image';
+    } else if (resolvedType === 34 && mediaCfg?.enableVoice !== false) {
+      kind = 'voice';
+    } else if (
+      mediaCfg?.enableFiles !== false &&
+      resolvedMsg &&
+      ((resolvedType === 49 && resolvedAppMessageType === 6) ||
+        (resolvedType === 49 && !resolvedMsg.link?.url && !resolvedMsg.quote && (!resolvedMsg.body || !resolvedMsg.body.trim())) ||
+        (Array.isArray(resolvedMsg.media) &&
+          resolvedMsg.media.length > 0 &&
+          resolvedType !== 47 &&
+          resolvedType !== 3 &&
+          resolvedType !== 34))
+    ) {
+      kind = 'file';
+    } else if (resolvedType === undefined || resolvedType === 49) {
+      // 兜底：若 wx quote 未携带 type，根据占位文本判断是否为非文本消息
+      const hint = String(q.body || q.text || q.embeddedText || '').trim();
+      if (/^\[(图片|Image)\]/i.test(hint) && mediaCfg?.enableImages !== false) {
+        kind = 'image';
+      } else if (/^\[(动画表情|表情|表情包|Sticker)\]/i.test(hint) && mediaCfg?.enableStickers !== false) {
+        kind = 'sticker';
+      } else if (/^\[(语音|Voice)\]/i.test(hint) && mediaCfg?.enableVoice !== false) {
+        kind = 'voice';
+      } else if (/^\[(文件|File|附件)\]/i.test(hint) && mediaCfg?.enableFiles !== false) {
+        kind = 'file';
+      }
+    }
+
+    if (!kind) return null;
+
+    const downloaded = await this.callHost<{
+      kind: 'sticker' | 'image' | 'voice' | 'file';
+      absolutePath: string;
+      relativePath: string;
+      contentType: string;
+      filename?: string;
+      blockedExecutable?: boolean;
+      blockedReason?: string;
+    } | null>('download_media', {
+      threadId: this.chatCfg.chatId,
+      messageId: targetMsgId,
+      kind,
+    });
+    if (!downloaded) return null;
+
+    if (downloaded.blockedExecutable) {
+      this.emitSecurityAlert(
+        'executable_blocked',
+        `已拦截被引用消息中的可执行文件附件${downloaded.filename ? ` (${downloaded.filename})` : ''}：${downloaded.blockedReason || '严禁运行可执行文件'}`,
+        { senderName, detail: downloaded.blockedReason },
+      );
+      return {
+        kind: 'file',
+        relativePath: '',
+        absolutePath: '',
+        contentType: downloaded.contentType,
+        filename: downloaded.filename,
+        blockedExecutable: true,
+      };
+    }
+
+    const kindLabel =
+      kind === 'image' ? '图片' : kind === 'sticker' ? '表情包' : kind === 'voice' ? '语音' : '附件';
+    if (kind === 'voice') {
+      const transcript = await this.transcribeVoice(downloaded.relativePath);
+      this.emitLog('info', `[引用媒体追溯] 已追溯引用${kindLabel}并转写: ${transcript}`);
+      return { ...downloaded, transcript };
+    }
+
+    this.emitLog(
+      'info',
+      `[引用媒体追溯] 已追溯引用${kindLabel} (${downloaded.relativePath})`,
+    );
+    return downloaded;
+  }
+
+  private async transcribeVoice(relativePath: string): Promise<string> {
+    const prompt = [
+      `请直接读取并收听当前沙箱工作目录下的音频文件 ${relativePath}，将其中的人声准确转写为中文文字（保留原本语气词）。`,
+      '如果音频里没有清晰人声，请用简短括号说明你听到的声音（例如：（背景杂音）或（笑声））。',
+      '只输出转写后的纯文本，不要输出文件名、链接、前缀或任何解释。',
+    ].join('\n');
+
+    try {
+      if (this.activeBackend === 'agy') {
+        const res = await this.agy.runPrompt({
+          prompt,
+          conversationId: null,
+          timeoutSeconds: 45,
+          ephemeral: true,
+        });
+        this.emitUsage('agy', {
+          inputTokens: res.usage.input_tokens,
+          outputTokens: res.usage.output_tokens,
+          totalTokens: res.usage.total_tokens,
+        });
+        const text = res.response.trim();
+        if (text) {
+          this.emitLog('info', `语音识别完成: ${text}`);
+          return text;
+        }
+      }
+    } catch (err) {
+      this.emitLog('warn', `语音识别失败: ${(err as Error).message}`);
+    }
+    return '（语音内容暂未识别）';
+  }
+
+  private scheduleDebouncedReply(
+    item: PendingBatchItem,
+    mode: 'direct' | 'chime_in',
+  ): void {
+    this.pendingBatch.push(item);
+    if (this.debounceTimer) clearTimeout(this.debounceTimer);
+
+    const delay = this.chatCfg.debounceMs ?? (mode === 'direct' ? 2000 : 5000);
+
+    this.debounceTimer = setTimeout(() => {
+      this.debounceTimer = null;
+      const batch = this.pendingBatch;
+      this.pendingBatch = [];
+      if (batch.length === 0 || !this.running) return;
+
+      // 在独立 Decision 线程中立即完成判定，不被主 AGY 生成阻塞
+      void (async () => {
+        if (mode === 'direct') {
+          if (this.generationBusy) {
+            this.enqueueDirectWhileBusy(batch);
+            return;
+          }
+          const { needWebSearch } = await this.evaluateTurnDecisions(batch, false, 'normal');
+          this.dispatchHighPriorityReply(batch, 'direct', needWebSearch);
+          return;
+        }
+
+        const maxChimeIns = this.chatCfg.maxChimeInsPerWindow ?? 3;
+        if (this.session.chimeInCount >= maxChimeIns) {
+          this.emitLog('decision', `已达到本轮活跃窗口最大插话次数 (${maxChimeIns})，跳过`);
+          return;
+        }
+
+        const evalRes = await this.evaluateTurnDecisions(batch, true, 'normal');
+        if (!evalRes.shouldReply) return;
+
+        this.dispatchChimeInReply(batch, evalRes.needWebSearch, true);
+      })();
+    }, delay);
+  }
+
+  private async evaluateTurnDecisions(
+    newItems: PendingBatchItem[],
+    askChimeIn: boolean,
+    decisionMode: 'normal' | 'late_night_patrol' | 'periodic',
+    allowInlineMemorize = false,
+  ): Promise<{ shouldReply: boolean; needWebSearch?: boolean }> {
+    const settings = this.config.getSettings();
+    const dCfg = settings.decision;
+    const askWebSearch = dCfg?.enableWebSearchDecision !== false;
+    const askMemorize = allowInlineMemorize && this.isMemoryEnabled();
+    const isStrictDecisionOnly = decisionMode === 'late_night_patrol' || decisionMode === 'periodic';
+    const overrideChimeInThreshold =
+      decisionMode === 'late_night_patrol'
+        ? settings.lateNight?.chimeInThreshold ?? dCfg?.chimeInThreshold ?? 0.55
+        : decisionMode === 'periodic'
+          ? this.chatCfg.periodicChimeInThreshold ?? settings.periodicChimeIn?.threshold
+          : undefined;
+
+    if (this.decision.isReady() && (askChimeIn || askWebSearch || askMemorize)) {
+      const recentLimit = this.chatCfg.recentContextMessages ?? 10;
+      const recent = this.getRecentHistory(recentLimit);
+      const recentLines = recent
+        .map((r) => `${r.direction === 'outgoing' ? '我(猫猫)' : r.senderName}: ${r.text}`)
+        .join('\n');
+      const newLines = newItems
+        .map((i) => {
+          let line = `${i.senderName}: ${i.formattedText}`;
+          if (i.quotedMediaTranscript) {
+            line += `（引用语音识别: ${i.quotedMediaTranscript}）`;
+          } else if (i.quotedMediaBlockedExecutable) {
+            line += '（引用附件为可执行文件，已拦截）';
+          } else if (i.quotedMediaKind === 'file' && i.quotedMediaFilename) {
+            line += `（引用附件: ${i.quotedMediaFilename}）`;
+          }
+          return line;
+        })
+        .join('\n');
+
+      const sceneHeader =
+        this.chatCfg.type === 'group'
+          ? decisionMode === 'late_night_patrol'
+            ? `微信群「${this.chatCfg.name}」（深夜定时巡检时段，可按深夜轻松陪伴风格判断是否适合自然接话）`
+            : decisionMode === 'periodic'
+              ? `微信群「${this.chatCfg.name}」（平时群聊新消息定时巡检，仅在话题非常自然、有梗可接或适合搭话时才接话，避免刷屏打扰）`
+              : `微信群「${this.chatCfg.name}」（被 @ 后的 1 分钟活跃窗口，本轮已插话 ${this.session.chimeInCount} 次）`
+          : `私聊「${this.chatCfg.name}」`;
+
+      const contextText = [
+        `会话类型：${sceneHeader}`,
+        '',
+        '【近期聊天记录】',
+        recentLines || '（暂无）',
+        '',
+        '【刚刚收到的新消息】',
+        newLines,
+      ].join('\n');
+
+      try {
+        // Decision 仅发送文本上下文，不上传任何图片；非 @ 消息由独立 memoryWorker 定时扫描，@ 触发保留即时记忆判断
+        const res = await this.callDecisionEvaluate({
+          contextText,
+          askChimeIn,
+          askWebSearch,
+          askMemorize,
+          overrideChimeInThreshold,
+          overrideMemorizeThreshold: askMemorize ? settings.memory?.memorizeThreshold : undefined,
+          overrideSecondaryMemorizeThreshold: askMemorize
+            ? settings.memory?.secondaryMemorizeThreshold
+            : undefined,
+        });
+        this.emitUsage('decision', {
+          inputTokens: res.inputTokens ?? 0,
+          durationMs: res.durationMs,
+        });
+
+        const parts: string[] = [];
+        if (askChimeIn && res.chimeInProb !== undefined) {
+          parts.push(
+            `插话概率 ${(res.chimeInProb * 100).toFixed(1)}% → ${res.shouldReply ? '决定接话' : '保持沉默'}`,
+          );
+        }
+        if (askWebSearch && res.webSearchProb !== undefined) {
+          parts.push(
+            `联网概率 ${(res.webSearchProb * 100).toFixed(1)}% → ${res.needWebSearch ? '开启联网搜索' : '无需联网'}`,
+          );
+        }
+        if (askMemorize && res.memorizeProb !== undefined) {
+          const actionLabel =
+            res.memoryTier === 'long_term'
+              ? '后台归档长期记忆(diary.md)'
+              : res.memoryTier === 'secondary'
+                ? '后台归档二级记忆'
+                : '忽略';
+          parts.push(`记忆概率 ${(res.memorizeProb * 100).toFixed(1)}% → ${actionLabel}`);
+        }
+        const tag =
+          decisionMode === 'late_night_patrol'
+            ? '深夜巡检 | '
+            : decisionMode === 'periodic'
+              ? '巡检 | '
+              : '';
+        this.emitLog('decision', `[${tag}${res.model} | ${res.durationMs}ms] ${parts.join(' | ')}`, res);
+
+        // @ 触发的记忆达标时，异步提炼写入 diary.md（分长期/二级），不阻塞回复
+        if (
+          askMemorize &&
+          res.shouldMemorize &&
+          (res.memoryTier === 'long_term' || res.memoryTier === 'secondary')
+        ) {
+          void this.extractAndSaveMemoryAsync(newItems, res.memoryTier);
+        }
+
+        return {
+          shouldReply: askChimeIn ? Boolean(res.shouldReply) : true,
+          needWebSearch: askWebSearch ? Boolean(res.needWebSearch) : undefined,
+        };
+      } catch (err) {
+        this.emitLog('warn', `Gemini Decision 调用失败: ${(err as Error).message}`);
+        if (!askChimeIn) return { shouldReply: true, needWebSearch: undefined };
+        if (isStrictDecisionOnly || dCfg?.fallbackToAgy === false) {
+          return { shouldReply: false, needWebSearch: undefined };
+        }
+      }
+    }
+
+    if (!askChimeIn) return { shouldReply: true, needWebSearch: undefined };
+    if (isStrictDecisionOnly) {
+      this.emitLog(
+        'warn',
+        `${decisionMode === 'late_night_patrol' ? '深夜巡检' : '定时接话巡检'}需要 Gemini Decision API Key，当前未配置故保持沉默`,
+      );
+      return { shouldReply: false, needWebSearch: undefined };
+    }
+
+    const agyDecision = await this.evaluateShouldChimeInWithAgy(newItems);
+    this.emitLog(
+      'decision',
+      `[agy 兜底] ${agyDecision.should_reply ? '决定插话' : '保持沉默'} — ${agyDecision.reason}`,
+      agyDecision,
+    );
+    return { shouldReply: agyDecision.should_reply, needWebSearch: undefined };
+  }
+
+  private async evaluateShouldChimeInWithAgy(
+    newItems: PendingBatchItem[],
+  ): Promise<{ should_reply: boolean; reason: string }> {
+    const recentLimit = this.chatCfg.recentContextMessages ?? 10;
+    const recent = this.getRecentHistory(recentLimit);
+    const recentLines = recent
+      .map((r) => `${r.direction === 'outgoing' ? '我(猫猫)' : r.senderName}: ${r.text}`)
+      .join('\n');
+    const newLines = newItems
+      .map((i) => {
+        const notes: string[] = [];
+        if (i.mediaRelativePath && (i.mediaKind === 'sticker' || i.mediaKind === 'image')) {
+          const label = i.mediaKind === 'sticker' ? '表情包' : '图片';
+          notes.push(`附件已保存到当前沙箱目录 ${i.mediaRelativePath}，请先查看该${label}内容`);
+        }
+        if (i.quotedMediaRelativePath && (i.quotedMediaKind === 'sticker' || i.quotedMediaKind === 'image')) {
+          const label = i.quotedMediaKind === 'sticker' ? '表情包' : '图片';
+          notes.push(`引用的${label}已追溯下载至当前沙箱目录 ${i.quotedMediaRelativePath}，请先查看`);
+        } else if (i.quotedMediaTranscript) {
+          notes.push(`引用的语音识别内容：${i.quotedMediaTranscript}`);
+        }
+        return notes.length > 0
+          ? `${i.senderName}: ${i.formattedText}（${notes.join('；')}）`
+          : `${i.senderName}: ${i.formattedText}`;
+      })
+      .join('\n');
+
+    const prompt = [
+      '你是微信群互动判断器。你扮演的群友角色是「Gemini 哈基米猫猫」，刚刚在群里被人 @ 并回复过，现在正处于 1 分钟的适度互动窗口内。',
+      `当前群聊：「${this.chatCfg.name}」，本活跃窗口已插话 ${this.session.chimeInCount} 次。`,
+      '',
+      '【近期群聊记录】',
+      recentLines || '（暂无）',
+      '',
+      '【刚刚收到的新消息】',
+      newLines,
+      '',
+      '请判断现在是否适合由猫猫自然插话接一句，严格按 JSON Schema 输出结果。',
+    ].join('\n');
+
+    try {
+      const timeoutSec = this.config.getSettings().agy.decisionTimeoutSeconds ?? 30;
+      const res = await this.agy.runPrompt({
+        prompt,
+        conversationId: null,
+        jsonSchema: CHIME_IN_SCHEMA,
+        timeoutSeconds: timeoutSec,
+        ephemeral: true,
+      });
+      this.emitUsage('agy', {
+        inputTokens: res.usage.input_tokens,
+        outputTokens: res.usage.output_tokens,
+        totalTokens: res.usage.total_tokens,
+      });
+      const parsed = JSON.parse(res.response) as { should_reply?: boolean; reason?: string };
+      return { should_reply: Boolean(parsed.should_reply), reason: String(parsed.reason || '无说明') };
+    } catch (err) {
+      this.emitLog('warn', `插话判断调用失败，默认保持沉默: ${(err as Error).message}`);
+      return { should_reply: false, reason: '判断接口异常，保守沉默' };
+    }
+  }
+
+  private async extractAndSaveMemoryAsync(
+    newItems: PendingBatchItem[],
+    tier: MemoryTier = 'long_term',
+  ): Promise<void> {
+    if (!this.isMemoryEnabled() || newItems.length === 0) return;
+    const memCfg = this.config.getSettings().memory!;
+    const isSecondary = tier === 'secondary';
+    const defaultTtlHours = Math.max(1, Number(memCfg.secondaryTtlHours ?? 72));
+    const newLines = newItems
+      .map((i) => `${this.identityStore.formatDisplayName(i.message.senderId, i.senderName)}: ${i.formattedText}`)
+      .join('\n');
+    const existingChatLt = this.memoryStore.getCoreMemories(this.chatCfg.chatId, 10, 'long_term');
+    const existingChatSec = this.memoryStore.getCoreMemories(this.chatCfg.chatId, 6, 'secondary');
+    const existingGlobal = this.memoryStore.getCoreMemories('global', 8, 'long_term');
+
+    const existingBlock = [
+      ...existingGlobal.map(
+        (e) => `[global | 长期 | ${e.id}] ${e.subject ? `(${e.subject}) ` : ''}${e.content}`,
+      ),
+      ...existingChatLt.map(
+        (e) => `[chat | 长期 | ${e.id}] ${e.subject ? `(${e.subject}) ` : ''}${e.content}`,
+      ),
+      ...existingChatSec.map(
+        (e) =>
+          `[chat | 二级 | ${e.id}${e.expiresAt ? ` | exp=${e.expiresAt}` : ''}] ${e.subject ? `(${e.subject}) ` : ''}${e.content}`,
+      ),
+    ].join('\n');
+
+    const prompt = [
+      isSecondary
+        ? '你是二级记忆提炼器，请分析以下微信消息，提炼出最多 1 条值得限时保存的近期上下文/计划/临时状态/阶段性话题背景，写入 diary.md 的二级记忆。'
+        : '你是长期记忆提炼器，请分析以下微信消息，提炼出最多 1 条值得长期写入 diary.md 的稳定事实/偏好/关系/约定。',
+      `当前会话：「${this.chatCfg.name}」（${this.chatCfg.type === 'group' ? '群聊' : '私聊'}）`,
+      '',
+      '【已有记忆（用于去重或覆盖更新冲突事实）】',
+      existingBlock || '（暂无）',
+      '',
+      '【待分析的新消息】',
+      newLines,
+      '',
+      '严格只输出一行合法 JSON（不要 markdown 代码块或多余文字），格式：',
+      `{"save":true,"scope":"chat","content":"简短完整的一句话事实","subject":"相关人名或留空","tags":["标签1","标签2"],"weight":${isSecondary ? 2 : 3},"replaceId":null}`,
+      '规则：',
+      isSecondary
+        ? '- 若无实质近期记忆价值或与已有记忆完全重复，输出 {"save":false}'
+        : '- 若无实质长期价值或与已有记忆完全重复，输出 {"save":false}',
+      isSecondary
+        ? '- 二级记忆一律使用 scope: "chat"；weight 建议 1~3'
+        : '- 仅当涉及管理员/老班长明确交代的跨会话通用偏好或机器人自身长期设定时 scope 才用 "global"，其余一律用 "chat"；weight 为 1~5（5 最高）',
+      '- 如果新事实更新或升级了某条已有记忆，把那条的 mem_xxx 填入 replaceId',
+    ].join('\n');
+
+    try {
+      let rawText = '';
+      if (memCfg.autoExtractProvider !== 'agy_only' && this.aiStudio.isReady()) {
+        const res = await this.aiStudio.runPrompt({ prompt, timeoutSeconds: 30 });
+        this.emitUsage('aistudio', res.usage);
+        rawText = res.response.trim();
+      } else {
+        const res = await this.callHost<AgyPromptResult>('fast_reply_agy', {
+          prompt,
+          timeoutSeconds: 45,
+        });
+        this.emitUsage('agy', {
+          inputTokens: res.usage.input_tokens ?? 0,
+          outputTokens: res.usage.output_tokens ?? 0,
+          totalTokens: res.usage.total_tokens ?? 0,
+        });
+        rawText = (res.response || '').trim();
+      }
+
+      const jsonMatch = rawText.match(/\{[\s\S]*\}/);
+      if (!jsonMatch) return;
+      const parsed = JSON.parse(jsonMatch[0]) as {
+        save?: boolean;
+        scope?: string;
+        content?: string;
+        subject?: string;
+        tags?: string[];
+        weight?: number;
+        replaceId?: string | null;
+      };
+      if (!parsed.save || !parsed.content?.trim()) return;
+
+      const isGlobal = !isSecondary && parsed.scope === 'global';
+      const targetScope = isGlobal ? 'global' : this.chatCfg.chatId;
+      const scopeLabel = isGlobal ? '全局核心记忆' : this.chatCfg.name;
+      const maxEntries = isGlobal ? memCfg.maxGlobalEntries ?? 100 : memCfg.maxEntriesPerChat ?? 100;
+
+      const subjectId = this.identityStore.resolveIdByName(
+        parsed.subject,
+        newItems.map((i) => ({ senderId: i.message.senderId, senderName: i.senderName })),
+      );
+
+      let entryTtlHours = defaultTtlHours;
+      if (isSecondary && this.decision.isReady()) {
+        const content = parsed.content.trim();
+        const ttlContextLines = [
+          `会话类型：${this.chatCfg.type === 'group' ? `微信群「${this.chatCfg.name}」` : `私聊「${this.chatCfg.name}」`}`,
+          `已总结的二级记忆内容：${content}`,
+        ];
+        if (parsed.subject?.trim()) {
+          ttlContextLines.push(`相关人物：${parsed.subject.trim()}`);
+        }
+        if (Array.isArray(parsed.tags) && parsed.tags.length > 0) {
+          const cleanTags = parsed.tags.map((t) => String(t).trim()).filter(Boolean);
+          if (cleanTags.length > 0) {
+            ttlContextLines.push(`标签：${cleanTags.join('、')}`);
+          }
+        }
+        try {
+          const ttlRes = await this.callDecisionEvaluate({
+            contextText: ttlContextLines.join('\n'),
+            askChimeIn: false,
+            askWebSearch: false,
+            askMemorize: false,
+            askSecondaryTtl: true,
+          });
+          this.emitUsage('decision', {
+            inputTokens: ttlRes.inputTokens ?? 0,
+            durationMs: ttlRes.durationMs,
+          });
+          if (typeof ttlRes.secondaryTtlHours === 'number' && Number.isFinite(ttlRes.secondaryTtlHours)) {
+            entryTtlHours = ttlRes.secondaryTtlHours;
+            const ttlPct = ((ttlRes.secondaryTtlProb ?? 0) * 100).toFixed(1);
+            this.emitLog(
+              'decision',
+              `[${ttlRes.model} | ${ttlRes.durationMs}ms] 二级记忆时长判定概率 ${ttlPct}% → ${entryTtlHours}h（${content}）`,
+              ttlRes,
+            );
+          }
+        } catch (err) {
+          this.emitLog(
+            'warn',
+            `二级记忆时长判定失败，回退默认 ${defaultTtlHours}h: ${(err as Error).message}`,
+          );
+        }
+      }
+
+      const { entry, action, promoted } = this.memoryStore.upsertEntry(
+        targetScope,
+        scopeLabel,
+        {
+          replaceId: parsed.replaceId || undefined,
+          tier,
+          ttlHours: entryTtlHours,
+          content: parsed.content,
+          subject: parsed.subject,
+          subjectId,
+          tags: Array.isArray(parsed.tags) ? parsed.tags : [],
+          weight:
+            typeof parsed.weight === 'number'
+              ? parsed.weight
+              : isSecondary
+                ? 2
+                : 3,
+        },
+        maxEntries,
+      );
+
+      const finalTierLabel = (entry.tier || 'long_term') === 'secondary' ? '二级记忆' : '长期记忆';
+      const actionLabel = promoted ? '已升级为长期记忆' : action === 'updated' ? '已更新' : '已写入';
+      const expNote =
+        entry.tier === 'secondary' && entry.expiresAt ? `（有效期至 ${entry.expiresAt}）` : '';
+
+      this.emitLog(
+        'info',
+        `[${finalTierLabel}] ${actionLabel} ${isGlobal ? '全局' : '本会话'} diary.md [${entry.id}]: ${entry.content}${expNote}`,
+      );
+    } catch (err) {
+      this.emitLog('warn', `后台提炼${isSecondary ? '二级' : '长期'}记忆失败: ${(err as Error).message}`);
+    }
+  }
+
+  private buildMainPrompt(
+    batch: PendingBatchItem[],
+    mode: 'direct' | 'mention' | 'chime_in',
+    needWebSearch?: boolean,
+    forceFirstTurn = false,
+    appendedWhileGenerating = false,
+  ): string {
+    const activeBackend = this.activeBackend;
+    const hasSessionId =
+      activeBackend === 'dsh'
+        ? Boolean(this.session.dshSessionId)
+        : activeBackend === 'aistudio'
+          ? Boolean(this.session.aiStudioInteractionId)
+          : Boolean(this.session.conversationId);
+    const isFirstTurn =
+      forceFirstTurn || !hasSessionId || !this.session.initialized || this.session.backend !== activeBackend;
+    const myNick = this.me?.nickname || '哈基米猫猫';
+    const blocks: string[] = [];
+
+    if (isFirstTurn) {
+      const settings = this.config.getSettings();
+      const currentModel =
+        activeBackend === 'dsh'
+          ? settings.dshFallback?.model || 'deepseek-v4.1-flash'
+          : activeBackend === 'aistudio'
+            ? settings.aiStudio?.model || 'gemini-4-hydrogen'
+            : settings.agy.model;
+      const persona = this.config.getPersonaPromptFor(activeBackend, currentModel);
+      if (activeBackend !== 'aistudio') {
+        blocks.push('=== 系统人设与行为准则 ===');
+        blocks.push(persona);
+        blocks.push('');
+      }
+      blocks.push('=== 当前会话环境 ===');
+      blocks.push(`你在微信中的昵称是「${myNick}」。`);
+      blocks.push(`当前驱动你的底层模型是「${this.getActiveModelLabel(activeBackend)}」。`);
+      blocks.push(
+        this.chatCfg.type === 'group'
+          ? `你当前在微信群「${this.chatCfg.name}」中聊天。`
+          : `你当前正在和「${this.chatCfg.name}」一对一私聊。`,
+      );
+      blocks.push(
+        '安全要求：严禁调用任何终端命令、脚本或运行可执行文件，严禁访问当前沙箱目录以外的任何路径；允许在当前沙箱目录内读取、修改或保存用户请求的非可执行文档/附件，若修改或生成了附件，系统会自动将其以微信附件形式发回对方。不要在回复文本中暴露本地沙箱路径。',
+      );
+      if (this.session.lastSummary) {
+        blocks.push('');
+        blocks.push('=== 上一会话压缩后的记忆总结（延续上下文） ===');
+        blocks.push(this.session.lastSummary);
+      }
+      if (this.isMemoryEnabled()) {
+        const coreCount = settings.memory?.coreInjectCount ?? 10;
+        const initMem = this.memoryStore.buildInitMemoryBlock(
+          this.chatCfg.chatId,
+          coreCount,
+          (subj, uid) => this.identityStore.formatSubjectLabel(subj, uid),
+        );
+        if (initMem) {
+          blocks.push('');
+          blocks.push('=== 长期记忆核心档案 (diary.md) ===');
+          blocks.push(initMem);
+        }
+      }
+      blocks.push('');
+    }
+
+    if (!forceFirstTurn && this.fastReplySyncNotes.length > 0) {
+      blocks.push('【刚才并发快反副槽位已回复的内容（供同步上下文，请勿重复回答）】');
+      for (const note of this.fastReplySyncNotes) {
+        blocks.push(`- ${note}`);
+      }
+      this.fastReplySyncNotes = [];
+      blocks.push('');
+    }
+
+    if (this.isMemoryEnabled()) {
+      const topK = this.config.getSettings().memory?.recallTopK ?? 4;
+      const queryText = batch.map((b) => b.formattedText).join(' ');
+      const lastItem = batch[batch.length - 1];
+      const senderName = lastItem?.senderName || '';
+      const lastSenderId = lastItem?.message?.senderId || '';
+      const recalled = this.memoryStore.buildTurnRecallBlock(
+        this.chatCfg.chatId,
+        this.chatCfg.name,
+        queryText,
+        senderName,
+        topK,
+        {
+          senderId: lastSenderId,
+          senderAliases: this.identityStore.getKnownNames(lastSenderId, senderName),
+          formatSubject: (subj, uid) => this.identityStore.formatSubjectLabel(subj, uid),
+        },
+      );
+      if (recalled) {
+        blocks.push(recalled);
+        blocks.push('');
+      }
+    }
+
+    if (this.session.pendingShiftNotice) {
+      blocks.push(
+        `【替班自我介绍要求】这是你（${this.session.pendingShiftNotice}）替班上线后收到的第一条消息，请按照你当前的新人设，在本次回复开头自然表明「现在由 ${this.session.pendingShiftNotice} 来替班啦」，然后再正常回复对方消息！`,
+      );
+      blocks.push('');
+    }
+
+    const ctxCfg = this.config.getSettings().context;
+    const batchIds = new Set(batch.map((b) => b.message.id));
+
+    if (this.chatCfg.type === 'group') {
+      const targetBgCount =
+        mode === 'mention'
+          ? Math.max(0, Number(ctxCfg.mentionContextMessages ?? 8))
+          : Math.max(0, Number(ctxCfg.groupBackgroundMessages ?? 6));
+      if (targetBgCount > 0) {
+        const recentFetchLimit = Math.max(this.chatCfg.recentContextMessages ?? 10, targetBgCount + batch.length + 4);
+        const recent = this.getRecentHistory(recentFetchLimit);
+        const background = recent.filter((r) => !batchIds.has(r.id)).slice(-targetBgCount);
+        if (background.length > 0) {
+          blocks.push(
+            mode === 'mention'
+              ? `【群聊当前上下文消息（触发前最近 ${background.length} 条）】`
+              : `【群聊近期背景消息（最近 ${background.length} 条）】`,
+          );
+          for (const r of background) {
+            const who =
+              r.direction === 'outgoing'
+                ? `我(${myNick})`
+                : this.identityStore.formatDisplayName(r.senderId, r.senderName);
+            blocks.push(`${who}: ${r.text}`);
+          }
+          blocks.push('');
+        }
+      }
+    } else if (forceFirstTurn) {
+      // 私聊走并发快反副槽位时，补充最近几条私聊上下文避免新进程缺乏前情
+      const directFastBg = Math.max(0, Number(ctxCfg.fastReplyDirectContextMessages ?? 6));
+      if (directFastBg > 0) {
+        const recent = this.getRecentHistory(directFastBg + batch.length + 2);
+        const background = recent.filter((r) => !batchIds.has(r.id)).slice(-directFastBg);
+        if (background.length > 0) {
+          blocks.push(`【近期私聊上下文（最近 ${background.length} 条）】`);
+          for (const r of background) {
+            const who =
+              r.direction === 'outgoing'
+                ? `我(${myNick})`
+                : this.identityStore.formatDisplayName(r.senderId, r.senderName);
+            blocks.push(`${who}: ${r.text}`);
+          }
+          blocks.push('');
+        }
+      }
+    }
+
+    // 引用消息上下文展开：如果消息包含微信引用且开关开启，读取被引用消息前后各 N 条上下文
+    if (ctxCfg.enableQuoteContext !== false) {
+      const beforeCount = Math.max(0, Number(ctxCfg.quoteContextBefore ?? 5));
+      const afterCount = Math.max(0, Number(ctxCfg.quoteContextAfter ?? 5));
+      const quoteBlock = this.buildQuoteContextBlock(batch, myNick, beforeCount, afterCount);
+      if (quoteBlock) {
+        blocks.push(quoteBlock);
+        blocks.push('');
+      }
+    }
+
+    if (mode === 'mention') blocks.push('【群友刚刚 @ 了你】');
+    else if (mode === 'chime_in') blocks.push('【群里刚刚的新消息（你决定自然接话回应）】');
+    else if (appendedWhileGenerating)
+      blocks.push(`【${this.chatCfg.name} 在你刚才生成回复期间又补充发来以下消息（已打包附加到当前会话）】`);
+    else blocks.push(`【${this.chatCfg.name} 刚刚发来私聊消息】`);
+
+    let hasVisualMedia = false;
+    for (const item of batch) {
+      const notes: string[] = [];
+      if (item.mediaRelativePath && (item.mediaKind === 'sticker' || item.mediaKind === 'image')) {
+        hasVisualMedia = true;
+        const label = item.mediaKind === 'sticker' ? '表情包' : '图片';
+        notes.push(`${label}文件位于当前沙箱目录的 ${item.mediaRelativePath}，请先读取查看其画面、文字与情绪`);
+      } else if (item.mediaRelativePath && item.mediaKind === 'file') {
+        notes.push(
+          `附件已下载至当前沙箱目录的 ${item.mediaRelativePath}，可在沙箱内读取或按要求修改保存（严禁运行任何脚本或可执行文件），修改后系统会自动以微信附件形式发回`,
+        );
+      }
+
+      if (item.quotedMediaBlockedExecutable) {
+        notes.push(
+          `引用的附件${item.quotedMediaFilename ? ` (${item.quotedMediaFilename})` : ''}为可执行文件，已安全拦截严禁运行`,
+        );
+      } else if (
+        item.quotedMediaRelativePath &&
+        (item.quotedMediaKind === 'sticker' || item.quotedMediaKind === 'image')
+      ) {
+        hasVisualMedia = true;
+        const label = item.quotedMediaKind === 'sticker' ? '表情包' : '图片';
+        notes.push(
+          `引用的${label}已追溯下载至当前沙箱目录的 ${item.quotedMediaRelativePath}，请先读取查看其画面、文字与情绪`,
+        );
+      } else if (item.quotedMediaKind === 'voice' && item.quotedMediaTranscript) {
+        notes.push(`引用的语音已追溯识别内容：${item.quotedMediaTranscript}`);
+      } else if (item.quotedMediaRelativePath && item.quotedMediaKind === 'file') {
+        notes.push(
+          `引用的附件${item.quotedMediaFilename ? ` ${item.quotedMediaFilename}` : ''}已追溯下载至当前沙箱目录的 ${item.quotedMediaRelativePath}，可在沙箱内读取或按要求修改保存（严禁运行任何脚本或可执行文件），修改后系统会自动以微信附件形式发回`,
+        );
+      }
+
+      const speaker = this.identityStore.formatDisplayName(item.message.senderId, item.senderName);
+      blocks.push(
+        notes.length > 0
+          ? `${speaker}: ${item.formattedText}（${notes.join('；')}）`
+          : `${speaker}: ${item.formattedText}`,
+      );
+    }
+    blocks.push('');
+    if (hasVisualMedia) {
+      blocks.push('注意：查看上述沙箱内的表情包/图片后，请自然地结合其内容回应，回复中严禁提及文件路径或“我读取/查看了文件”等字样。');
+    }
+    if (needWebSearch === true) {
+      blocks.push('【联网搜索指令】已判定本条消息需要最新或外部事实信息，请先联网搜索核实准确资料后再结合人设自然回复（严禁开启终端，回复保持简洁自然，不要堆砌生硬网址）。');
+    } else if (needWebSearch === false) {
+      blocks.push('【联网搜索指令】本条无需联网搜索，请直接结合上下文与人设自然回复。');
+    }
+    blocks.push('请严格保持人设，直接输出要发送给微信的回复正文（不要带前缀、引号或额外解释）：');
+    return blocks.join('\n');
+  }
+
+  private buildQuoteContextBlock(
+    batch: PendingBatchItem[],
+    myNick: string,
+    beforeCount: number,
+    afterCount: number,
+  ): string | null {
+    const quotedItems = batch.filter((b) => b.message.quote);
+    if (quotedItems.length === 0) return null;
+
+    const history = this.loadHistory();
+    if (history.length === 0) return null;
+
+    const batchIds = new Set(batch.map((b) => b.message.id));
+    const sections: string[] = [];
+    const seenQuoteIdx = new Set<number>();
+
+    for (const item of quotedItems) {
+      const q = item.message.quote!;
+      let qIdx = -1;
+
+      // 1. 优先按消息 ID 精确匹配
+      if (q.id) {
+        qIdx = history.findIndex((r) => r.id === q.id);
+      }
+      if (qIdx < 0 && q.serverId) {
+        qIdx = history.findIndex((r) => r.serverId === q.serverId || r.id === q.serverId);
+      }
+
+      // 2. 按被引用正文 + 发送者从后往前兜底匹配
+      if (qIdx < 0) {
+        const qText = String(q.body || q.text || q.embeddedText || '').trim();
+        if (qText.length >= 2) {
+          const needle = qText.slice(0, 40);
+          for (let i = history.length - 1; i >= 0; i--) {
+            const r = history[i];
+            if (batchIds.has(r.id)) continue;
+            if (q.senderId && r.senderId && r.senderId !== q.senderId) continue;
+            if (r.text === qText || r.text.includes(needle)) {
+              qIdx = i;
+              break;
+            }
+          }
+          // 若带 senderId 未命中（例如引用了机器人自己或昵称/ID格式不同），放宽 senderId 再匹配一次
+          if (qIdx < 0) {
+            for (let i = history.length - 1; i >= 0; i--) {
+              const r = history[i];
+              if (batchIds.has(r.id)) continue;
+              if (r.text === qText || r.text.includes(needle)) {
+                qIdx = i;
+                break;
+              }
+            }
+          }
+        }
+      }
+
+      if (qIdx < 0 || seenQuoteIdx.has(qIdx)) continue;
+      seenQuoteIdx.add(qIdx);
+
+      const start = Math.max(0, qIdx - beforeCount);
+      const end = Math.min(history.length, qIdx + 1 + afterCount);
+      const slice = history.slice(start, end);
+      const lines: string[] = [
+        `【被引用消息的上下文（前 ${qIdx - start} 条 + 原消息 + 后 ${end - 1 - qIdx} 条）】`,
+      ];
+      for (let i = 0; i < slice.length; i++) {
+        const absIdx = start + i;
+        const r = slice[i];
+        const who = r.direction === 'outgoing' ? `我(${myNick})` : r.senderName;
+        if (absIdx === qIdx) {
+          lines.push(`>>> [被引用原消息] ${who}: ${r.text}`);
+        } else {
+          lines.push(`${absIdx < qIdx ? '[前文]' : '[后文]'} ${who}: ${r.text}`);
+        }
+      }
+      sections.push(lines.join('\n'));
+    }
+
+    return sections.length > 0 ? sections.join('\n\n') : null;
+  }
+
+  private async runModelTurn(
+    backend: BackendKind,
+    prompt: string,
+    batch: PendingBatchItem[],
+    needWebSearch?: boolean,
+  ): Promise<{
+    replyText: string;
+    durationSeconds: number;
+    inputTokens: number;
+    conversationId?: string;
+    dshSessionId?: string;
+    aiStudioInteractionId?: string;
+  }> {
+    const replyStartedAt = Date.now();
+    const { modelOverride, effortOverride } = this.getEffectiveModelAndEffort();
+
+    if (backend === 'aistudio') {
+      const settings = this.config.getSettings();
+      const currentModel = modelOverride || settings.aiStudio?.model || 'gemini-4-hydrogen';
+      const systemInstruction = this.config.getPersonaPromptFor('aistudio', currentModel);
+      const images: AiStudioImageAttachment[] = [];
+      for (const i of batch) {
+        if (i.mediaAbsolutePath && (i.mediaKind === 'sticker' || i.mediaKind === 'image')) {
+          images.push({
+            absolutePath: i.mediaAbsolutePath,
+            mimeType: i.mediaMimeType || 'image/png',
+          });
+        }
+        if (i.quotedMediaAbsolutePath && (i.quotedMediaKind === 'sticker' || i.quotedMediaKind === 'image')) {
+          images.push({
+            absolutePath: i.quotedMediaAbsolutePath,
+            mimeType: i.quotedMediaMimeType || 'image/png',
+          });
+        }
+      }
+
+      const mappedThinking =
+        effortOverride === 'none'
+          ? 'minimal'
+          : effortOverride === 'low' || effortOverride === 'medium' || effortOverride === 'high'
+            ? effortOverride
+            : effortOverride === 'xhigh' || effortOverride === 'max'
+              ? 'high'
+              : undefined;
+
+      const res = await this.aiStudio.runPrompt({
+        prompt,
+        systemInstruction,
+        previousInteractionId: this.session.backend === 'aistudio' ? this.session.aiStudioInteractionId : null,
+        images,
+        enableWebSearch: needWebSearch === true,
+        overrideModel: modelOverride,
+        overrideThinkingLevel: mappedThinking,
+      });
+      this.emitUsage('aistudio', res.usage);
+      return {
+        replyText: res.response.trim(),
+        durationSeconds: res.durationSeconds,
+        inputTokens: res.usage.inputTokens,
+        aiStudioInteractionId: res.interactionId,
+      };
+    }
+
+    if (backend === 'dsh') {
+      const res = await this.dsh.runPrompt({
+        prompt,
+        sessionId: this.session.backend === 'dsh' ? this.session.dshSessionId : null,
+        overrideModel: modelOverride,
+        overrideEffort: effortOverride,
+      });
+      this.emitUsage('dsh', {
+        inputTokens: res.usage.inputTokens ?? 0,
+        outputTokens: res.usage.outputTokens ?? 0,
+        totalTokens: res.usage.totalTokens ?? 0,
+        credits: res.usage.workbuddyCredits ?? 0,
+      });
+      return {
+        replyText: res.response.trim(),
+        durationSeconds: res.durationSeconds,
+        inputTokens: res.usage.inputTokens ?? 0,
+        dshSessionId: res.sessionId,
+      };
+    }
+
+    const res = await this.agy.runPrompt({
+      prompt,
+      conversationId: this.session.backend === 'agy' ? this.session.conversationId : null,
+      overrideModel: modelOverride,
+      overrideEffort: effortOverride,
+    });
+    this.emitUsage('agy', {
+      inputTokens: res.usage.input_tokens ?? 0,
+      outputTokens: res.usage.output_tokens ?? 0,
+      totalTokens: res.usage.total_tokens ?? 0,
+    });
+    if (res.permissionWallNotice) {
+      this.emitSecurityAlert(
+        'permission_wall',
+        `agy 执行过程中触碰权限墙: ${res.permissionWallNotice}`,
+        { detail: res.response.slice(0, 240) },
+      );
+    }
+    return {
+      replyText: res.response.trim(),
+      durationSeconds: res.durationSeconds,
+      inputTokens: res.usage.input_tokens ?? 0,
+      conversationId: res.conversationId,
+    };
+  }
+
+  private async sendModifiedSandboxAttachments(
+    sandboxDir: string,
+    modifiedFiles: Array<{
+      absolutePath: string;
+      relativePath: string;
+      displayName: string;
+      mtimeMs: number;
+    }>,
+  ): Promise<void> {
+    for (const file of modifiedFiles) {
+      let tempDir: string | null = null;
+      let sendPath = file.absolutePath;
+      try {
+        if (file.displayName !== path.basename(file.absolutePath)) {
+          tempDir = path.join(
+            sandboxDir,
+            '_outbox',
+            `${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+          );
+          fs.mkdirSync(tempDir, { recursive: true });
+          sendPath = path.join(tempDir, file.displayName);
+          fs.copyFileSync(file.absolutePath, sendPath);
+        }
+
+        await this.callHost('send_wx_file', {
+          threadId: this.chatCfg.chatId,
+          filePath: sendPath,
+        });
+
+        this.appendHistory({
+          id: `out-file-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+          chatId: this.chatCfg.chatId,
+          senderId: this.me?.username || 'self',
+          senderName: this.me?.nickname || '猫猫',
+          direction: 'outgoing',
+          text: `[已发送附件: ${file.displayName}]`,
+          timestamp: Date.now(),
+        });
+
+        this.emitLog('message', `[附件发回] 已将沙箱内修改的附件发回微信: ${file.displayName}`, {
+          relativePath: file.relativePath,
+          displayName: file.displayName,
+          threadId,
+        });
+      } catch (err) {
+        this.emitLog('warn', `[附件发回] 发送附件 ${file.displayName} 失败: ${(err as Error).message}`);
+      } finally {
+        if (tempDir) {
+          try {
+            fs.rmSync(tempDir, { recursive: true, force: true });
+          } catch {
+            // ignore cleanup error
+          }
+        }
+      }
+    }
+  }
+
+  private async generateAndSendReply(
+    batch: PendingBatchItem[],
+    options: {
+      mode: 'direct' | 'mention' | 'chime_in';
+      quoteMessageId?: string;
+      needWebSearch?: boolean;
+      appendedWhileGenerating?: boolean;
+    },
+  ): Promise<boolean> {
+    const replyStartedAt = Date.now();
+    let activeBackend = this.activeBackend;
+    let prompt = this.buildMainPrompt(
+      batch,
+      options.mode,
+      options.needWebSearch,
+      false,
+      Boolean(options.appendedWhileGenerating),
+    );
+    const sandboxDir = this.agy.ensureSandboxDir();
+    const sandboxBefore =
+      activeBackend === 'agy' ? snapshotSandboxFiles(sandboxDir) : null;
+
+    let turnRes: {
+      replyText: string;
+      durationSeconds: number;
+      inputTokens: number;
+      conversationId?: string;
+      dshSessionId?: string;
+      aiStudioInteractionId?: string;
+    };
+
+    try {
+      turnRes = await this.runModelTurn(activeBackend, prompt, batch, options.needWebSearch);
+    } catch (err) {
+      if (err instanceof QuotaExhaustedError && activeBackend === 'agy') {
+        const dshCfg = this.config.getSettings().dshFallback;
+        if (dshCfg?.enabled && dshCfg.autoFailoverOnExhausted !== false) {
+          const shiftName = this.getActiveModelLabel('dsh');
+          this.emitLog('warn', `agy 执行中途额度耗尽，立即触发转移至 ${shiftName}`);
+
+          const noticeText = `（冒个泡）诶呀，Gemini 猫猫刚才算力耗尽去打盹充电啦~ 现在由「${shiftName}」来替班顶上，马上继续回答刚才的消息！`;
+          try {
+            await this.callHost('send_wx_text', {
+              threadId: this.chatCfg.chatId,
+              text: noticeText,
+            });
+            this.emitLog('message', `[替班通知] ${noticeText}`);
+          } catch (sendErr) {
+            this.emitLog('warn', `发送替班通知失败: ${(sendErr as Error).message}`);
+          }
+
+          this.activeBackend = 'dsh';
+          activeBackend = 'dsh';
+          await this.handoffToBackend('dsh', false);
+          port.postMessage({ type: 'quota_exhausted', chatId: this.chatCfg.chatId });
+
+          prompt = this.buildMainPrompt(batch, options.mode, options.needWebSearch);
+          turnRes = await this.runModelTurn('dsh', prompt, batch, options.needWebSearch);
+        } else {
+          this.emitLog('error', `agy 额度耗尽且未启用 dshFallback: ${(err as Error).message}`);
+          return false;
+        }
+      } else if (err instanceof ContextLimitError && activeBackend === 'agy' && this.session.conversationId) {
+        const compactionEnabled = this.config.getSettings().context.enableCompaction !== false;
+        if (compactionEnabled) {
+          this.emitLog('compaction', '检测到上下文超限错误，立即执行压缩并重试');
+          await this.performCompactionOrRotation();
+        } else {
+          this.emitLog('compaction', '检测到上下文超限错误（已禁用上下文压缩），直接总结换新会话并重试');
+          await this.rotateSessionWithSixHourSummary();
+        }
+        prompt = this.buildMainPrompt(batch, options.mode, options.needWebSearch);
+        turnRes = await this.runModelTurn(activeBackend, prompt, batch, options.needWebSearch);
+      } else {
+        this.emitLog('error', `${activeBackend} 生成回复失败: ${(err as Error).message}`);
+        return false;
+      }
+    }
+
+    const replyText = turnRes.replyText;
+    if (!replyText) {
+      this.emitLog('warn', `${activeBackend} 返回了空回复，已跳过发送`);
+      return false;
+    }
+
+    this.session.backend = activeBackend;
+    if (turnRes.conversationId) this.session.conversationId = turnRes.conversationId;
+    if (turnRes.dshSessionId) this.session.dshSessionId = turnRes.dshSessionId;
+    if (turnRes.aiStudioInteractionId) this.session.aiStudioInteractionId = turnRes.aiStudioInteractionId;
+    this.session.initialized = true;
+    this.session.pendingShiftNotice = null;
+    this.session.turnCount += 1;
+    this.session.charCount += prompt.length + replyText.length;
+    if (turnRes.inputTokens > 0) this.session.lastInputTokens = turnRes.inputTokens;
+    this.session.totalReplies += 1;
+    this.session.lastReplyAt = Date.now();
+    this.emitState();
+
+    try {
+      await this.callHost('send_wx_text', {
+        threadId: this.chatCfg.chatId,
+        text: replyText,
+        quoteMessageId: options.quoteMessageId,
+      });
+
+      this.appendHistory({
+        id: `out-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+        chatId: this.chatCfg.chatId,
+        senderId: this.me?.username || 'self',
+        senderName: this.me?.nickname || '猫猫',
+        direction: 'outgoing',
+        text: replyText,
+        timestamp: Date.now(),
+      });
+
+      const totalReplyMs = Date.now() - replyStartedAt;
+      this.recordSessionReplyDuration(activeBackend, totalReplyMs);
+      this.emitState();
+
+      this.emitLog('message', `猫猫回复 (${activeBackend}): ${replyText}`, {
+        backend: activeBackend,
+        mode: options.mode,
+        quoted: Boolean(options.quoteMessageId),
+        durationSec: Number((totalReplyMs / 1000).toFixed(2)),
+        modelDurationSec: Number(turnRes.durationSeconds.toFixed(2)),
+        inputTokens: turnRes.inputTokens || null,
+        threadId,
+      });
+
+      if (sandboxBefore) {
+        const modifiedFiles = diffModifiedSandboxFiles(sandboxDir, sandboxBefore, batch);
+        if (modifiedFiles.length > 0) {
+          await this.sendModifiedSandboxAttachments(sandboxDir, modifiedFiles);
+        }
+      }
+    } catch (err) {
+      this.emitLog('error', `发送微信消息失败: ${(err as Error).message}`);
+      return false;
+    }
+
+    const ctx = this.config.getSettings().context;
+    if (
+      ctx.enableCompaction !== false &&
+      (this.session.turnCount >= ctx.maxTurnsBeforeCompact ||
+        this.session.charCount >= ctx.maxCharsBeforeCompact)
+    ) {
+      this.emitLog(
+        'compaction',
+        `触发上下文阈值 (轮次 ${this.session.turnCount}/${ctx.maxTurnsBeforeCompact}, 字符 ${this.session.charCount}/${ctx.maxCharsBeforeCompact})`,
+      );
+      await this.performCompactionOrRotation();
+    }
+
+    this.emitState();
+    return true;
+  }
+
+  private async performCompactionOrRotation(): Promise<void> {
+    const ctx = this.config.getSettings().context;
+    if (this.session.backend === 'dsh' || this.session.backend === 'aistudio') {
+      await this.rotateSessionWithSixHourSummary();
+      return;
+    }
+    if (!this.session.conversationId) return;
+
+    try {
+      await this.agy.compactConversation(this.session.conversationId);
+      this.session.compactionCount += 1;
+      this.session.turnCount = 0;
+      this.session.charCount = 0;
+      this.emitLog(
+        'compaction',
+        `会话压缩成功 (${this.session.compactionCount}/${ctx.maxCompactionsBeforeReset})`,
+      );
+    } catch (err) {
+      this.session.compactionCount += 1;
+      this.session.turnCount = 0;
+      this.session.charCount = 0;
+      this.emitLog(
+        'warn',
+        `agy conversations compact 执行告警 (${(err as Error).message})，已记为第 ${this.session.compactionCount}/${ctx.maxCompactionsBeforeReset} 次压缩`,
+      );
+    }
+
+    if (this.session.compactionCount >= ctx.maxCompactionsBeforeReset) {
+      await this.rotateSessionWithSixHourSummary();
+    } else if (this.activeBackend === 'agy') {
+      void this.warmupAgyHotSession();
+    }
+    this.emitState();
+  }
+
+  private async buildSixHourSummary(hours: number, preferBackend: BackendKind): Promise<string> {
+    const records = this.getHistoryWithinHours(hours);
+    if (records.length === 0) return `（过去 ${hours} 小时内暂无显著对话记录）`;
+
+    const summaryMax = Math.max(10, Number(this.config.getSettings().context.summaryMaxMessages ?? 150));
+    const transcript = records
+      .slice(-summaryMax)
+      .map((r) => {
+        const t = new Date(r.timestamp).toLocaleTimeString('zh-CN', { hour12: false });
+        const who = r.direction === 'outgoing' ? '我(猫猫)' : r.senderName;
+        return `[${t}] ${who}: ${r.text}`;
+      })
+      .join('\n');
+
+    const summaryPrompt = [
+      `请将以下「${this.chatCfg.name}」过去 ${hours} 小时内的微信聊天记录，精炼总结为一段供新会话继承的记忆备忘（300~500 字以内）：`,
+      '- 概括主要聊过的话题与关键事实',
+      '- 记录重要的人名/昵称、梗、约定或未完待续的事情',
+      '- 保持客观简洁，直接输出总结正文。',
+      '',
+      '【聊天记录】',
+      transcript,
+    ].join('\n');
+
+    try {
+      if (preferBackend === 'aistudio' && this.aiStudio.isReady()) {
+        const res = await this.aiStudio.runPrompt({ prompt: summaryPrompt, timeoutSeconds: 60 });
+        this.emitUsage('aistudio', res.usage);
+        if (res.response.trim()) return res.response.trim();
+      } else if (preferBackend === 'dsh') {
+        const res = await this.dsh.runPrompt({ prompt: summaryPrompt, sessionId: null, timeoutSeconds: 60 });
+        this.emitUsage('dsh', {
+          inputTokens: res.usage.inputTokens ?? 0,
+          outputTokens: res.usage.outputTokens ?? 0,
+          totalTokens: res.usage.totalTokens ?? 0,
+          credits: res.usage.workbuddyCredits ?? 0,
+        });
+        if (res.response.trim()) return res.response.trim();
+      } else {
+        const res = await this.agy.runPrompt({
+          prompt: summaryPrompt,
+          conversationId: null,
+          timeoutSeconds: 60,
+          ephemeral: true,
+        });
+        this.emitUsage('agy', {
+          inputTokens: res.usage.input_tokens ?? 0,
+          outputTokens: res.usage.output_tokens ?? 0,
+          totalTokens: res.usage.total_tokens ?? 0,
+        });
+        if (res.response.trim()) return res.response.trim();
+      }
+    } catch (err) {
+      this.emitLog('warn', `生成 ${hours} 小时总结失败，使用本地摘要兜底: ${(err as Error).message}`);
+    }
+
+    return records
+      .slice(-20)
+      .map((r) => `${r.direction === 'outgoing' ? '猫猫' : r.senderName}: ${r.text}`)
+      .join('\n');
+  }
+
+  private async rotateSessionWithSixHourSummary(): Promise<void> {
+    const hours = this.config.getSettings().context.summaryLookbackHours || 6;
+    const summary = await this.buildSixHourSummary(hours, this.activeBackend);
+
+    this.agy.closeHotSession();
+    this.session.backend = this.activeBackend;
+    this.session.conversationId = null;
+    this.session.dshSessionId = null;
+    this.session.aiStudioInteractionId = null;
+    this.session.initialized = false;
+    this.session.compactionCount = 0;
+    this.session.turnCount = 0;
+    this.session.charCount = 0;
+    this.session.lastInputTokens = 0;
+    this.session.lastSummary = summary;
+    this.session.lastSummaryAt = Date.now();
+    this.emitLog('compaction', `已切换新会话 (${this.activeBackend}) 并注入近 ${hours} 小时总结`);
+    this.emitState();
+    if (this.activeBackend === 'agy') {
+      void this.warmupAgyHotSession();
+    }
+  }
+
+  async handoffToBackend(target: BackendKind, setPendingShiftNotice: boolean): Promise<void> {
+    const hours = this.config.getSettings().context.summaryLookbackHours || 6;
+    const summary = await this.buildSixHourSummary(hours, target);
+
+    this.agy.closeHotSession();
+    this.activeBackend = target;
+    this.session.backend = target;
+    this.session.conversationId = null;
+    this.session.dshSessionId = null;
+    this.session.aiStudioInteractionId = null;
+    this.session.initialized = false;
+    this.session.turnCount = 0;
+    this.session.charCount = 0;
+    this.session.compactionCount = 0;
+    this.session.lastInputTokens = 0;
+    this.session.lastSummary = summary;
+    this.session.lastSummaryAt = Date.now();
+    this.session.pendingShiftNotice = setPendingShiftNotice ? this.getActiveModelLabel(target) : null;
+    this.emitState();
+    this.emitLog('compaction', `会话已压缩并迁移至 ${target} (${this.getActiveModelLabel(target)})`);
+    if (target === 'agy') {
+      void this.warmupAgyHotSession();
+    }
+  }
+
+  // --- 主线程控制指令 ---
+
+  async handleCommand(msg: Record<string, unknown>): Promise<void> {
+    const type = String(msg.type || '');
+    const cmdId = typeof msg.cmdId === 'string' ? msg.cmdId : undefined;
+
+    const reply = (ok: boolean, result?: unknown, error?: string) => {
+      if (cmdId) port.postMessage({ type: 'cmd_reply', cmdId, ok, result, error });
+    };
+
+    try {
+      switch (type) {
+        case 'host_rpc_reply':
+          this.handleHostRpcReply(
+            String(msg.reqId),
+            Boolean(msg.ok),
+            msg.result,
+            msg.error ? String(msg.error) : undefined,
+          );
+          break;
+        case 'incoming_message':
+          await this.onIncomingMessage(msg.payload as IncomingPayload);
+          break;
+        case 'set_running':
+          this.running = Boolean(msg.running);
+          if (!this.running) {
+            this.clearDebounce();
+            this.periodicBuffer = [];
+            this.queuedDirectBatch = [];
+            this.stopPeriodicTimer();
+            this.clearActiveWindowTimer();
+          } else {
+            if (this.session.activeUntil) {
+              this.scheduleActiveWindowExpiry();
+            }
+            if (!this.isInActiveWindow()) {
+              this.startPeriodicTimer();
+            }
+          }
+          break;
+        case 'update_me':
+          this.me = (msg.me as WxMe | null) ?? null;
+          break;
+        case 'reload_config':
+          this.config.reload();
+          this.decisionWorker?.postMessage({ type: 'reload_config' });
+          if (msg.chatCfg) {
+            this.chatCfg = msg.chatCfg as WatchChatConfig;
+            this.session.chatName = this.chatCfg.name || this.chatCfg.chatId;
+            this.session.type = this.chatCfg.type;
+          }
+          this.startPeriodicTimer();
+          this.startIdleCheckTimer();
+          if (this.activeBackend === 'agy' && this.chatCfg.enabled) {
+            void this.warmupAgyHotSession();
+          } else {
+            this.agy.closeHotSession();
+          }
+          this.emitState();
+          break;
+        case 'switch_backend': {
+          const target = msg.backend as BackendKind;
+          const setNotice = msg.setPendingShiftNotice !== false;
+          await this.enqueueTask(async () => {
+            await this.handoffToBackend(target, setNotice);
+          });
+          reply(true, this.session);
+          break;
+        }
+        case 'manual_compact':
+          if (this.config.getSettings().context.enableCompaction === false) {
+            throw new Error('当前已在设置中禁用上下文压缩，如需重置请使用「总结换新」');
+          }
+          if (!this.session.conversationId && !this.session.dshSessionId && !this.session.aiStudioInteractionId) {
+            throw new Error('该会话尚未建立对话，无需压缩');
+          }
+          await this.enqueueTask(async () => {
+            await this.performCompactionOrRotation();
+          });
+          reply(true, this.session);
+          break;
+        case 'manual_rotate':
+          await this.enqueueTask(async () => {
+            await this.rotateSessionWithSixHourSummary();
+          });
+          reply(true, this.session);
+          break;
+        case 'record_manual_outgoing':
+          this.appendHistory({
+            id: `manual-${Date.now()}`,
+            chatId: this.chatCfg.chatId,
+            senderId: this.me?.username || 'self',
+            senderName: this.me?.nickname || '猫猫',
+            direction: 'outgoing',
+            text: String(msg.text || ''),
+            timestamp: Date.now(),
+          });
+          break;
+        case 'shutdown':
+          this.running = false;
+          this.clearDebounce();
+          this.periodicBuffer = [];
+          this.queuedChimeIn = null;
+          this.queuedDirectBatch = [];
+          this.queuedDirectScheduled = false;
+          this.stopPeriodicTimer();
+          this.clearActiveWindowTimer();
+          if (this.idleCheckTimer) clearInterval(this.idleCheckTimer);
+          this.agy.closeHotSession();
+          try {
+            this.decisionWorker?.postMessage({ type: 'shutdown' });
+          } catch {
+            // ignore
+          }
+          process.exit(0);
+      }
+    } catch (err) {
+      reply(false, undefined, (err as Error).message);
+    }
+  }
+}
+
+const runner = new ChatWorkerRunner();
+port.on('message', (msg: Record<string, unknown>) => {
+  void runner.handleCommand(msg);
+});

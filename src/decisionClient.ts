@@ -1,0 +1,339 @@
+import { GoogleGenAI, type Decisions } from '@google/genai';
+import fs from 'node:fs';
+import path from 'node:path';
+import { ProxyAgent } from 'undici';
+import type { ConfigManager } from './config.js';
+
+export interface DecisionImageAttachment {
+  absolutePath: string;
+  mimeType: string;
+}
+
+export interface DecisionEvalRequest {
+  contextText: string;
+  images?: DecisionImageAttachment[];
+  askChimeIn: boolean;
+  askWebSearch: boolean;
+  askMemorize?: boolean;
+  askSecondaryTtl?: boolean;
+  timeoutMs?: number;
+  overrideApiKey?: string;
+  overrideProxyUrl?: string;
+  overrideModel?: string;
+  overrideChimeInThreshold?: number;
+  overrideMemorizeThreshold?: number;
+  overrideSecondaryMemorizeThreshold?: number;
+  disableRetries?: boolean;
+}
+
+export interface DecisionEvalResult {
+  provider: 'gemini-decision';
+  model: string;
+  shouldReply?: boolean;
+  chimeInProb?: number;
+  needWebSearch?: boolean;
+  webSearchProb?: number;
+  shouldMemorize?: boolean;
+  memoryTier?: 'none' | 'secondary' | 'long_term';
+  secondaryTtlProb?: number;
+  secondaryTtlHours?: number;
+  memorizeProb?: number;
+  durationMs: number;
+  inputTokens?: number;
+}
+
+export function computeSecondaryTtlHours(prob: number): number {
+  const p = Math.max(0, Math.min(1, Number.isFinite(prob) ? prob : 0.5));
+  const x = (p - 0.5) * 5;
+  const sigmoid = 1 / (1 + Math.exp(-x));
+  return Math.max(1, Math.round(sigmoid * 84));
+}
+
+type SupportedImageMime = 'image/png' | 'image/jpeg' | 'image/webp' | 'image/heic' | 'image/heif';
+
+function normalizeImageMime(mimeType: string, filePath: string): SupportedImageMime {
+  const m = (mimeType || '').toLowerCase();
+  if (m === 'image/png' || filePath.endsWith('.png')) return 'image/png';
+  if (m === 'image/webp' || filePath.endsWith('.webp')) return 'image/webp';
+  if (m === 'image/heic') return 'image/heic';
+  if (m === 'image/heif') return 'image/heif';
+  return 'image/jpeg';
+}
+
+export class GeminiDecisionClient {
+  private readonly config: ConfigManager;
+  private proxyAgentCache: { url: string; agent: ProxyAgent } | null = null;
+  private aiClientCache: { apiKey: string; client: GoogleGenAI } | null = null;
+
+  constructor(config: ConfigManager) {
+    this.config = config;
+  }
+
+  private getAiClient(apiKey: string): GoogleGenAI {
+    if (this.aiClientCache && this.aiClientCache.apiKey === apiKey) {
+      return this.aiClientCache.client;
+    }
+    const client = new GoogleGenAI({ apiKey, apiVersion: 'v1beta' });
+    this.aiClientCache = { apiKey, client };
+    return client;
+  }
+
+  getApiKey(override?: string): string {
+    if (override && override.trim()) return override.trim();
+    const fromSettings = this.config.getSettings().decision?.apiKey?.trim();
+    if (fromSettings) return fromSettings;
+    return (process.env.GEMINI_API_KEY || '').trim();
+  }
+
+  getProxyUrl(override?: string): string {
+    if (override !== undefined) return override.trim();
+    const fromSettings = this.config.getSettings().decision?.proxyUrl?.trim();
+    if (fromSettings) return fromSettings;
+    return (process.env.HTTPS_PROXY || process.env.HTTP_PROXY || '').trim();
+  }
+
+  isReady(): boolean {
+    const d = this.config.getSettings().decision;
+    if (d?.provider !== 'gemini-decision') return false;
+    return this.getApiKey().length > 0;
+  }
+
+  private getModelName(override?: string): string {
+    if (override && override.trim()) return override.trim();
+    return this.config.getSettings().decision?.model?.trim() || 'gemini-decision-1';
+  }
+
+  private getProxyAgent(proxyUrl: string): ProxyAgent | undefined {
+    if (!proxyUrl) return undefined;
+    if (this.proxyAgentCache && this.proxyAgentCache.url === proxyUrl) {
+      return this.proxyAgentCache.agent;
+    }
+    const agent = new ProxyAgent(proxyUrl);
+    this.proxyAgentCache = { url: proxyUrl, agent };
+    return agent;
+  }
+
+  async evaluate(req: DecisionEvalRequest): Promise<DecisionEvalResult> {
+    const apiKey = this.getApiKey(req.overrideApiKey);
+    if (!apiKey) {
+      throw new Error('未配置 Gemini API Key');
+    }
+
+    const dCfg = this.config.getSettings().decision;
+    const model = this.getModelName(req.overrideModel);
+    const proxyUrl = this.getProxyUrl(req.overrideProxyUrl);
+    const chimeInThreshold = req.overrideChimeInThreshold ?? dCfg?.chimeInThreshold ?? 0.6;
+    const webSearchThreshold = dCfg?.webSearchThreshold ?? 0.65;
+    const longTermThreshold = Math.max(
+      0,
+      Math.min(
+        1,
+        Number(
+          req.overrideMemorizeThreshold ??
+            this.config.getSettings().memory?.memorizeThreshold ??
+            0.67,
+        ),
+      ),
+    );
+    const secondaryThreshold = Math.max(
+      0,
+      Math.min(
+        longTermThreshold,
+        Number(
+          req.overrideSecondaryMemorizeThreshold ??
+            this.config.getSettings().memory?.secondaryMemorizeThreshold ??
+            0.43,
+        ),
+      ),
+    );
+    const timeoutMs = req.timeoutMs ?? 12000;
+
+    const ai = this.getAiClient(apiKey);
+
+    const input: Array<Decisions.DecisionInputContent> = [
+      { type: 'text', text: req.contextText },
+    ];
+
+    if (req.images && req.images.length > 0) {
+      for (const img of req.images.slice(0, 3)) {
+        if (!fs.existsSync(img.absolutePath)) continue;
+        try {
+          const buf = fs.readFileSync(img.absolutePath);
+          input.push({
+            type: 'image',
+            data: buf.toString('base64'),
+            mime_type: normalizeImageMime(img.mimeType, path.basename(img.absolutePath)),
+          });
+        } catch {
+          // ignore unreadable attachment
+        }
+      }
+    }
+
+    const questions: Record<string, Decisions.Question> = {};
+
+    if (req.askChimeIn) {
+      questions.should_reply = {
+        type: 'noul',
+        instructions:
+          '判断现在是否适合由微信群里的「Gemini 哈基米猫猫」自然插话回复刚刚收到的新消息。',
+        criteria: {
+          true_description:
+            '群友正在顺着猫猫刚说的话聊、回应或调侃猫猫、对猫猫发了表情包/图片、或者抛出了很适合猫猫轻松接梗或解答的问题。',
+          false_description:
+            '群友已经转向彼此私聊或无关话题、只是刷屏/无意义敷衍、或者此时插话会显得突兀打扰。',
+        },
+      };
+    }
+
+    if (req.askWebSearch) {
+      questions.need_web_search = {
+        type: 'noul',
+        instructions:
+          '判断要准确回答用户刚刚发送的消息，是否需要联网搜索外部或最新实时信息。',
+        criteria: {
+          true_description:
+            '消息涉及近期新闻、实时事件、天气/股价/比分、最新版本/价格/发布信息、不确定的冷门事实查证，或用户明确要求搜索查询。',
+          false_description:
+            '消息属于日常闲聊、情绪互动、玩梗、表情包斗图、通用常识、代码/概念问答或仅依赖当前聊天上下文即可回答的内容。',
+        },
+      };
+    }
+
+    if (req.askMemorize) {
+      questions.should_memorize = {
+        type: 'noul',
+        instructions:
+          '判断这段微信聊天消息中，是否包含值得写入机器人记忆日记（diary.md）的信息。高置信度代表适合永久保存的长期记忆，中等置信度代表适合限时保存的近期二级记忆。',
+        criteria: {
+          true_description:
+            '明确包含某人的身份/昵称/偏好/习惯/技能/宠物/目标、长期约定、群内常驻梗与规则或要求“记住这个”（高价值，长期记忆）；或者包含近期计划、临时状态、正在进行的事项、阶段性话题背景（中等价值，二级记忆）。',
+          false_description:
+            '仅是一次性寒暄、表情包斗图、纯情绪感叹、无信息量的即时刷屏闲聊。',
+        },
+      };
+    }
+
+    if (req.askSecondaryTtl) {
+      questions.secondary_ttl = {
+        type: 'noul',
+        instructions:
+          '判断这条已总结的二级记忆需要保留多长时间（概率越高代表需要保留越久，接近 1 表示需保留数天，接近 0 表示仅需短时保留几小时）。',
+        criteria: {
+          true_description:
+            '涉及未来几天的计划、持续数日的阶段性进展/活动/项目背景、或几天内仍可能再次提及的重要近期信息，需要较长保留时间。',
+          false_description:
+            '仅在几小时或当天内有效的临时状态、即时动态/行程/琐事、或很快就会过时的短暂话题背景，只需短时保留。',
+        },
+      };
+    }
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+
+    const fetchOptions: Record<string, unknown> = {
+      signal: controller.signal,
+    };
+    const dispatcher = this.getProxyAgent(proxyUrl);
+    if (dispatcher) {
+      fetchOptions.dispatcher = dispatcher;
+    }
+
+    const started = Date.now();
+    let response: Decisions.CreateDecisionResponse;
+    try {
+      response = await ai.decisions.create(
+        {
+          model,
+          input,
+          questions,
+        },
+        {
+          timeout_ms: timeoutMs,
+          retries: req.disableRetries ? { strategy: 'none' } : undefined,
+          fetchOptions: fetchOptions as RequestInit,
+        },
+      );
+    } catch (err) {
+      const elapsed = Date.now() - started;
+      const msg = (err as Error)?.message || String(err);
+      if (controller.signal.aborted || /abort|timeout|timed out/i.test(msg)) {
+        throw new Error(
+          `请求超时 (${timeoutMs}ms，已耗时 ${elapsed}ms)${proxyUrl ? `，请检查代理 ${proxyUrl}` : '，请检查网络或配置代理'}`,
+        );
+      }
+      throw err;
+    } finally {
+      clearTimeout(timer);
+    }
+
+    const durationMs = Date.now() - started;
+
+    const result: DecisionEvalResult = {
+      provider: 'gemini-decision',
+      model,
+      durationMs,
+      inputTokens: response.usage?.total_input_tokens,
+    };
+
+    const chimeAns = response.answers?.should_reply;
+    if (chimeAns && chimeAns.type === 'noul') {
+      result.chimeInProb = chimeAns.noul;
+      result.shouldReply = chimeAns.noul >= chimeInThreshold;
+    }
+
+    const searchAns = response.answers?.need_web_search;
+    if (searchAns && searchAns.type === 'noul') {
+      result.webSearchProb = searchAns.noul;
+      result.needWebSearch = searchAns.noul >= webSearchThreshold;
+    }
+
+    const memAns = response.answers?.should_memorize;
+    if (memAns && memAns.type === 'noul') {
+      result.memorizeProb = memAns.noul;
+      if (memAns.noul >= longTermThreshold) {
+        result.memoryTier = 'long_term';
+        result.shouldMemorize = true;
+      } else if (memAns.noul >= secondaryThreshold) {
+        result.memoryTier = 'secondary';
+        result.shouldMemorize = true;
+      } else {
+        result.memoryTier = 'none';
+        result.shouldMemorize = false;
+      }
+    }
+
+    const ttlAns = response.answers?.secondary_ttl;
+    if (ttlAns && ttlAns.type === 'noul') {
+      result.secondaryTtlProb = ttlAns.noul;
+      result.secondaryTtlHours = computeSecondaryTtlHours(ttlAns.noul);
+    }
+
+    return result;
+  }
+
+  async testConnection(overrides?: {
+    apiKey?: string;
+    proxyUrl?: string;
+    model?: string;
+  }): Promise<{ model: string; durationMs: number; sampleProb: number; proxyUsed: string }> {
+    const testTimeoutMs = this.config.getSettings().decision?.testTimeoutMs ?? 5000;
+    const proxyUsed = this.getProxyUrl(overrides?.proxyUrl);
+    const res = await this.evaluate({
+      contextText: '用户问：今天北京的天气怎么样？',
+      askChimeIn: false,
+      askWebSearch: true,
+      timeoutMs: testTimeoutMs,
+      overrideApiKey: overrides?.apiKey,
+      overrideProxyUrl: overrides?.proxyUrl,
+      overrideModel: overrides?.model,
+      disableRetries: true,
+    });
+    return {
+      model: res.model,
+      durationMs: res.durationMs,
+      sampleProb: res.webSearchProb ?? 0,
+      proxyUsed,
+    };
+  }
+}
