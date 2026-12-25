@@ -1,0 +1,7 @@
+{
+  "inputDisplayName": "x');globalThis.name='XSS_OK';//",
+  "escapedStillContainsRawSingleQuote": true,
+  "renderedHandler": "addWatchChat('12345678@chatroom', 'x');globalThis.name='XSS_OK';//', 'group')",
+  "executedOnClick": true,
+  "globalNameAfterHandler": "XSS_OK"
+}

@@ -1,0 +1,8 @@
+{
+  "requestKey": "pwn",
+  "configuredRelativePath": "../outside/escaped.txt",
+  "resolvedWritePath": "outside/escaped.txt",
+  "equalsOutsideRootTarget": true,
+  "wroteOutsideProjectRoot": true,
+  "contentBytes": 31
+}
