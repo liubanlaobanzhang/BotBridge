@@ -1,14 +1,91 @@
 # 项目开发与验收规范
 
-- 完成代码或前端页面修改后，验收只需要执行 `npm run build` 确认编译构建通过即可。
+- **每一轮修改后必须同步更新本文件（`AGENTS.md`）**：每次完成代码、配置、脚本、接口、UI、安全边界或部署拓扑变更后，必须在收尾前同步更新 `AGENTS.md` 中对应的模块说明、数据路径、运维命令与已知状态。
+- 完成代码或前端页面修改后，验收只需要执行 `npm run build` 确认编译构建通过即可（如涉及安全边界或工作台逻辑，一并运行对应 `node --test` 回归测试）。
 - 不要在浏览器中进行检验（不要启动浏览器子智能体、不要打开网页预览或做浏览器端到端检查），除非用户在当次对话中明确要求浏览器检验。
-- 在对某个文件进行修改之前，先确认远程服务器和本地的版本/修改时间，对最新的版本进行更新。
+- 在对某个文件进行修改之前，先确认远程服务器（`qwenpaw`）和本地的版本/修改时间（建议比对 SHA-256），对最新的版本进行更新。
+- 在本地完成一轮修改后，自动询问是否需要 `git commit`。
+- **绝对不要覆盖**远程服务器上的 `settings.json`、`data/` 及线上较新的 `prompts/persona.md`。
 
-# 远程服务器 (`ssh: qwenpaw`) 与同步部署指南
+---
 
-> 安全约定：本文档不记录任何明文密码、API Key、SS 密钥或订阅 Token，敏感配置均引用服务器本地/NAS 配置文件路径。
+# 当前项目现状总览（`gemini-wechat` / 猫窝）
 
-## 1. SSH 连接与跳板拓扑
+> 安全约定：本文档不记录任何明文密码、API Key、Bot Token、SendKey、SS 密钥或订阅 Token，敏感配置均引用服务器本地/NAS 配置文件路径（`data/.env.secrets`、`settings.json`、`data/auth.json`）。
+
+## 1. 技术栈与运行形态
+
+- **语言与构建**：TypeScript（ESM，`tsc` 编译到 `dist/`），Node.js v22
+- **依赖**：`@google/genai`、`@simplewebauthn/server`、`express` 5、`undici`
+- **常用脚本**：
+  - `npm run build`：编译 TypeScript 到 `dist/`
+  - `npm run start:prod`：`node dist/index.js`（线上 `supervisord` 托管）
+  - `npm run test:security`：`node --test tests/security.regression.test.mjs`（9 项安全与 Gemini Live 回归测试）
+  - `node --test tests/workbench.security.test.mjs`（6 项工作台模型规范化、工具白名单、外网拦截、cwd 防穿越、交付文件 diff 与系统提示词限长隔离测试）
+  - `node --test tests/mention.utils.test.mjs` / `tests/wx.file_upload.test.mjs`：@ 提及与文件上传相关测试
+
+## 2. 模块结构（`src/`）
+
+### 2.1 核心入口与线程调度
+| 文件 | 职责 |
+| --- | --- |
+| `src/index.ts` | 进程入口，初始化配置、日志、鉴权、微信/模型客户端、`BotEngine` 与 Express 服务 |
+| `src/botEngine.ts` | 主引擎：管理 `wx watch` 事件流、按会话 `worker_threads`（`chatWorker`）、独立记忆巡检线程（`memoryWorker`）、`AgyFastReplyPool` 快反副槽位、额度轮询、每日 `00:20` 沙箱缓存清理，以及工作台审批补跑与执行编排 |
+| `src/chatWorker.ts` | 单会话独立工作线程：防抖合并、私聊附件合并等待（默认 3s，可配）、私聊繁忙严格追加（`queuedDirectBatch` / `directEvalInFlight`，**默认不进入备用快反线程**）、工作台门控（命中待审批时本轮不回复）、上下文压缩/换新、媒体预处理、安全附件回传与工作台结果摘要回写 |
+| `src/decisionWorker.ts` | 独立 `Decision` 子线程：不阻塞主生成线程完成群聊插话、联网与记忆判定 |
+| `src/memoryWorker.ts` | 独立记忆理顺与工作台识别线程：按周期扫描历史提炼记忆，并支持私聊事件即时唤醒（`check_workbench`），在单次 `gemini-decision-2` 调用中同时评估「工作台需求」与「受控外网建议」 |
+
+### 2.2 模型与外部客户端
+| 文件 | 职责 |
+| --- | --- |
+| `src/agyClient.ts` | `agy` CLI 封装：支持热挂载 `stream-json`、模型与思考强度规范化（`normalizeAgyModelAndEffort`，遵循 `baseModel-effort` 后缀规则防冲突）、Linux `unshare -U -r -m` 挂载隔离、聊天工具白名单、权限自动拒绝（<2s）、以及工作台专用 `runWorkbenchPrompt`（`--mode auto` + `mcp(workbench/workbench_exec)` + 宿主强杀原生 `run_command`/浏览器/其他 MCP）与独立系统提示词限长组装（`composeWorkbenchPrompt`，系统提示词独立 24,000 字符上限，不挤压任务正文） |
+| `src/decisionClient.ts` | Gemini Decision 客户端（线上配置为 `gemini-decision-2`）：插话、联网、记忆/二级记忆 TTL、工作台需求及外网建议概率评估 |
+| `src/aiStudioClient.ts` | AI Studio API（Interactions）替班/辅助客户端 |
+| `src/dshClient.ts` | `dsh-tui`（DeepSeek）替班客户端 |
+| `src/geminiLiveClient.ts` | Gemini Live 客户端（含配置校验、脱敏与协议路由） |
+| `src/wxClient.ts` | AgentWechat `wx` CLI 封装：`wx watch`、`messages get/list`、`groups members list`、媒体下载与可执行文件拦截、发送文本/引用/文件 |
+
+### 2.3 工作台（Workbench）子系统
+| 文件 | 职责 |
+| --- | --- |
+| `src/workbenchSandbox.ts` | **内核级硬沙箱执行器**：Linux `unshare -U -r -m -p -n --fork` + `pivot_root` + `umount2(/oldroot)` 彻底卸载宿主根（非 Linux 或不支持时 fail-closed 拒绝执行）；仅暴露只读 `/usr`/`/lib*`/`/bin`/`/opt/workbench-venv`/`/opt/workbench-fonts`、瞬时 `/tmp` 与本私聊专属可写 `/workspace`；强制超时、RSS 内存看门狗（默认 1GB）、进程数（64）、单文件（50MB）、工作区总额（300MB）护栏 |
+| `src/workbenchEgressProxy.ts` | **宿主侧 UDS 受控只读外网安检代理**：仅在批准开启外网时通过 `/tmp/.wb-run/e-<8hex>.sock` 桥接到沙箱内孤立 `lo:18080`；DNS 解析后强制拦截回环/RFC1918/链路本地/云元数据/IPv4 映射 IPv6，仅放行公网 80/443，明文 HTTP 仅允许 GET/HEAD，支持切换 `public_only` / `allowlist` |
+| `src/workbenchMcpBridge.ts` | 运行在 `agy` 隔离命名空间内的极简无状态 stdio MCP 桥接进程，将 `workbench_exec` 转发至宿主短路径 UDS 套接字（`/tmp/.wb-run/m-<8hex>.sock`） |
+| `src/workbenchManager.ts` | 工作台核心状态机：待审授权队列（去重合并/超时过期）、会话级临时提权窗口（自定义时长 + 硬性 `maxTurns` + 柔性到期 + 提前收回/续期）、按私聊隔离的 6h 滑动沙箱与精确到期计划任务（到期正忙则推迟并在结束后进入宽限续期提醒）、快照 SHA-256 diff 交付筛选、执行异常报告持久化、以及**实时思维链（读取 `transcript_full.jsonl`）与沙箱命令全量 `stdout/stderr` 轨迹记录** |
+| `src/workbenchNotifier.ts` | 可选外部推送器（Telegram Bot、方糖 Server酱）：仅发送提醒与异常通知（不含免登审批链接） |
+
+### 2.4 配置、记忆、鉴权与安全
+| 文件 | 职责 |
+| --- | --- |
+| `src/config.ts` | `ConfigManager`：`settings.json` 加载校验、`prompts/` 边界检查（含 `workbenchSystemPromptFile` -> `prompts/workbench-system.md`）、外部密钥合并、`resolveEffectiveWorkbenchSettings()`、`getWorkbenchSystemPrompt()` |
+| `src/authManager.ts` | 控制面鉴权：scrypt 密码、Passkey WebAuthn 登录 2FA、账户级指数退避锁定、Host 白名单与同源 Origin/Referer 校验、CSRF 双提交 Cookie、`jti` 登出撤销，以及**工作台审批专用单次消费 Passkey 二次验证（`createStepUpPasskeyOptions` / `verifyStepUpPasskey`）** |
+| `src/securityUtils.ts` | 路径防穿越、递归 `lstat` 清洗符号链接/FIFO/设备节点、按会话隔离沙箱目录、被动出站附件白名单 + Magic Bytes 校验、前端配置脱敏与只读路径锁定、`data/.env.secrets` 加载 |
+| `src/memoryStore.ts` | `diary.md` 长期记忆与二级记忆管理、待审候选队列（F-03）、管理员 `senderId` 校验与批量撤销 |
+| `src/identityStore.ts` / `src/stateStore.ts` / `src/thresholdResolver.ts` / `src/linkSafety.ts` / `src/mentionUtils.ts` / `src/cacheCleaner.ts` / `src/logger.ts` / `src/types.ts` | 成员改名追踪、会话状态与用量持久化、成员级阈值覆写、出站 grounding 链接安全校验、@ 判定、过期缓存清理、日志事件总线与全局类型定义 |
+| `src/server.ts` | Express 5 Web 控制面与 SSE（`/api/events`，含 `state`、`log`、`workbench_trace` 事件）：严格 CSP（`script-src 'self'`，零内联脚本/事件）、记忆管理接口（含 `/api/memory/scopes` 返回审批状态与 `/api/memory/approval-toggle` 一键开/关）、全套 `/api/workbench/*`（含 `/api/workbench/system-prompt`、`/api/workbench/passkey/options`、`/api/workbench/runs`、`/api/workbench/runs/:runId`、`/api/workbench/errors/clear`、沙箱文件浏览/下载/续期/清空） |
+
+### 2.5 前端与提示词
+- `public/index.html`、`public/app.js`、`public/theme-init.js`、`public/logo.jpg`：
+  - 主导航标签：`总览`、`监听会话`、`工作台`、`实时日志`、`记忆与人设`、`引擎与策略`、`阈值设置`、`系统与安全`。
+  - 工作台页面含：顶部授权/异常提醒横幅、异常报告卡片、待审批队列（复用监听会话同款分组模型/思考强度选择器、Passkey 二次验证审批、Decision 外网建议预选）、生效中授权窗口与一键强停（已融合可点击的任务横条列表，点击横条弹出原生 `<dialog id="wb-trace-dialog">` 悬浮窗查看 **Agent 思维链与命令执行实时视图**：SSE 实时更新 + 运行历史切换 + 类型筛选 + 单条思维链/工具调用参数/工具返回/沙箱命令及 `stdout/stderr` 均默认折叠并记忆展开状态）、手动主动授权、6h 沙箱文件浏览/下载/续期/清空、**工作台系统提示词（agy）编辑器**（独立于聊天人设，支持启停开关/字符计数/热重载，并同步到「记忆与人设」下拉框）、工作台参数与 Telegram/方糖推送配置。
+  - 「记忆与人设」页面含：`diary.md` 记忆库增删改查、待审记忆候选队列（含一键 `审批：开/关` 切换按钮）、记忆参数区 `requireApprovalForAutoExtract` 与 `allowGroupAutoMemory` 开关。
+- `prompts/`：`persona.md`（主班 `agy`，线上较新）、`persona-dsh.md`（替班 `dsh-tui`）、`workbench-system.md`（工作台 `agy` 专用系统提示词，Antigravity 风格工程与沙箱协作规范）。
+
+---
+
+## 3. 核心设计约束与安全不变量
+
+- **工作台双层硬隔离**：`agy` 侧永远禁用原生 `run_command`/浏览器/无关 MCP；仅允许 `workbench_exec` 经短路径 UDS（`/tmp/.wb-run/m-*.sock`，规避 Linux 107 字节 `UNIX_PATH_MAX` 与 NFS 限制）交由宿主 `pivot_root` 沙箱执行。
+- **安全告警纯净化**：正常的工作台审批申请和沙箱到期提示仅走工作台专属横幅与面板；红框「安全与权限墙实时告警」仅记录越权调用终端/禁用工具、沙箱非法符号链接、高危回传附件拦截、登录锁定等真实安全事件。
+- **审批强保护**：工作台「批准并执行」与「主动授权」强制通过服务端 Passkey 二次验证验签，且用途（`approve:<reqId>` / `manual_grant:<chatId>`）单次绑定消费。
+- **私聊并发语义**：私聊生成或判定期间收到新消息，严格追加到当前主会话队列（`queuedDirectBatch` / `directEvalInFlight`），默认不进入备用快反槽位；识别到需工作台且待审批时，主动通知私聊用户并跳过本轮普通回复；工作台异常不扣减授权轮数且后台弹出异常报告。
+- **模型后缀规则**：`agy` 模型 ID 最后一个 `-` 后即思考强度（如 `gemini-helium-low`、`gemini-4-neon-medium`），不得出现 `--model xxx-low --effort medium` 冲突。
+
+---
+
+## 4. 远程服务器 (`ssh: qwenpaw`) 与同步部署指南
+
+### 4.1 SSH 连接与跳板拓扑
 
 - 本地 SSH 配置：`~/.ssh/config`（Windows：`C:\Users\laobanzhang\.ssh\config`）
   - 跳板机 `NanoNeuro` / `nanoneuro`：`nanoneuro.cc.cd:22`，`AddressFamily inet6`（纯 IPv6 连接）
@@ -18,7 +95,7 @@
   - 不要并发发起多个 SSH/SCP 连接（易触发跳板 `Connection reset by peer`），请**串行执行**。
   - 禁止在 `bash -c` 中使用会匹配到自身命令行的 `pkill -f`。
 
-## 2. NAS 持久化目录与容器路径
+### 4.2 NAS 持久化目录与容器路径
 
 `qwenpaw` 是临时 Pod（Debian 12 x86_64，PID 1 为 `supervisord`），重启后容器镜像层会还原，sshd 与 `/root` 会丢失，关键文件均持久化在 NAS：
 
@@ -30,24 +107,30 @@ NAS=/run/csi/mount-root/nas/4079184d856ecc166ed19d4887083405/workspaces/default
 | 路径 | 用途 |
 | --- | --- |
 | `$NAS/gemini-wechat/` | 猫窝项目本体（`src/`, `dist/`, `public/`, `prompts/`, `settings.json`, `data/`） |
+| `$NAS/gemini-wechat/data/workbench-state.json` | 工作台待审队列、生效授权、沙箱元数据、审计与异常报告持久化 |
+| `$NAS/gemini-wechat/data/workbench-runs.json` | 最近 20 次工作台 Agent 思维链与命令执行轨迹持久化 |
+| `$NAS/gemini-wechat/data/workbench-sandboxes/` | 按私聊哈希隔离的 6h 滑动工作台沙箱（`/workspace`） |
+| `$NAS/persist/workbench-venv/` | 持久化按需只读挂载的办公 Python venv（`python-docx`/`python-pptx`/`openpyxl`/`pypdf`/`pymupdf`/`reportlab`/`pillow`/`matplotlib`/`markdown`/`beautifulsoup4`/`lxml`） |
+| `$NAS/persist/workbench-fonts/` | 持久化中文字体（`wqy-zenhei.ttc`） |
 | `$NAS/persist/bin/` | `agy` 代理包装脚本与 `agy.real`（Linux 环境变量代理注入） |
-| `$NAS/persist/gemini/` | `agy` 登录态与配置持久化 |
+| `$NAS/persist/gemini/` | `agy` 登录态与配置持久化（含 `brain/<cid>/.system_generated/logs/transcript_full.jsonl`） |
 | `$NAS/persist/mihomo/` | `mihomo` 配置及 Cloudflare WARP IPv6 账号（`warp-account.json`） |
 | `$NAS/persist/wx-data/backup/` | `wx-backup.sh` 每 5 分钟在线备份的微信数据（含 SQLCipher 加密 `.db`） |
 | `$NAS/persist/wx-backup.sh` | 微信数据定时备份脚本 |
 | `$NAS/qwenpaw-ssh-up.sh` | Pod 重启后一键恢复 `sshd`、反向隧道（`2222`/`13721`）并调用 `qwenpaw-restore.sh` |
-| `$NAS/qwenpaw-restore.sh` | 恢复全局代理、`mihomo`、`hk-tunnel`、`wx-serve`、`wx-backup`、`gemini-wechat` 等 |
+| `$NAS/qwenpaw-restore.sh` | 恢复全局代理、`mihomo`、`hk-tunnel`、`wx-serve`、`wx-backup`、`gemini-wechat` 及按需 CLI 工具（`pandoc`/`poppler-utils`/`fonts-wqy-zenhei`/`libreoffice-*`，零后台常驻） |
 | `$NAS/id_tunnel` | `qwenpaw` 到跳板机的 SSH 隧道私钥 |
 
-容器本地运行路径（重启会重建，由恢复脚本拉起）：
+容器本地运行路径（重启会重建，由恢复脚本拉起或运行时自动创建）：
 
+- `/tmp/.wb-run/`（`chmod 700`）：工作台短路径瞬时 UDS 套接字目录（`m-*.sock`、`e-*.sock`）
 - `/var/lib/wx-data`（`chmod 700`）：`wx-serve` 实际数据目录（避免 NFSv3 `nolock` 导致 SQLite WAL 报错 `500 operation_failed`）
 - `/var/lib/wx-data/api-token`：`AGENT_WECHAT_TOKEN_FILE`
 - `/etc/supervisor/conf.d/supervisord.conf`：`supervisord` 主配置（不自动 include 其他 `.conf`）
-- `/var/log/*.log`：各服务日志
+- `/var/log/*.log`：各服务日志（如 `/var/log/gemini-wechat.out.log`、`/var/log/gemini-wechat.err.log`）
 - 全局代理配置：`/etc/profile.d/99-proxy.sh`, `/root/.bashrc`, `/etc/environment`, `/etc/apt/apt.conf.d/99proxy`, `/etc/chromium.d/99-proxy`
 
-## 3. `supervisord` 服务与代理端口
+### 4.3 `supervisord` 服务与代理端口
 
 - `supervisord` 管理服务：`app`（**平台主服务，禁止重启**）、`dbus`、`xvfb`、`xfce4`、`mihomo`、`hk-tunnel`、`wx-serve`、`wx-backup`、`gemini-wechat`
 - `mihomo`（`mode: global`, `ipv6: true`, `external-controller: 127.0.0.1:9090`）端口规划：
@@ -57,16 +140,16 @@ NAS=/run/csi/mount-root/nas/4079184d856ecc166ed19d4887083405/workspaces/default
 - `NO_PROXY`：`localhost,127.0.0.1,::1,127.0.1.1,127.0.1.2,127.0.1.3,154.49.152.13`
 - Web 面板：`https://hakimi.laobanzhang.de5.net:8443` 与 `:8444`（经 `nanoneuro` Nginx SNI → `127.0.0.1:18446` → 隧道 `127.0.0.1:13721` → 容器 `3721`；证书在 `nanoneuro:/root/cert/hakimi.laobanzhang.de5.net/`）
 
-## 4. 常用同步、部署与重启命令
-
-### 4.1 同步改动文件并构建重启（示例）
+### 4.4 常用同步、部署与重启命令
 
 ```powershell
-# 1. 本地编译检查
+# 1. 本地编译与回归测试
 npm run build
+npm run test:security
+node --test tests/workbench.security.test.mjs
 
 # 2. 打包改动文件（注意不要覆盖服务器 settings.json 与 data/）
-tar -czf patch.tar.gz src/decisionClient.ts src/memoryWorker.ts src/chatWorker.ts public/index.html
+tar -czf patch.tar.gz src/workbenchManager.ts src/agyClient.ts public/index.html public/app.js
 scp patch.tar.gz qwenpaw:/tmp/patch.tar.gz
 Remove-Item patch.tar.gz
 
@@ -79,23 +162,30 @@ tar -xzf /tmp/patch.tar.gz
 rm -f /tmp/patch.tar.gz
 npm run build
 supervisorctl -c /etc/supervisor/conf.d/supervisord.conf restart gemini-wechat
-sleep 15
+sleep 12
 supervisorctl -c /etc/supervisor/conf.d/supervisord.conf status gemini-wechat
 curl -sf http://127.0.0.1:3721/api/auth/status
 '@ | ssh qwenpaw "tr -d '\r' | bash -s"
 ```
 
-### 4.2 Pod 重启后恢复
+### 4.5 Pod 重启后恢复与常见排查
 
-在容器内终端直接执行：
-
-```bash
-bash /run/csi/mount-root/nas/4079184d856ecc166ed19d4887083405/workspaces/default/qwenpaw-ssh-up.sh
-```
-
-### 4.3 常见排查
-
-- 检查微信服务：`supervisorctl -c /etc/supervisor/conf.d/supervisord.conf status wx-serve wx-backup gemini-wechat`
+- Pod 重启后在容器内终端直接执行：`bash /run/csi/mount-root/nas/4079184d856ecc166ed19d4887083405/workspaces/default/qwenpaw-ssh-up.sh`
+- 检查微信与机器人服务：`supervisorctl -c /etc/supervisor/conf.d/supervisord.conf status wx-serve wx-backup gemini-wechat`
 - `wx watch` 游标异常（`Event connection unavailable`）：检查 `$NAS/gemini-wechat/data/wx-cursor.txt` 是否领先当前容器游标，必要时删除后重启 `gemini-wechat`。
 - 切换 `qwenpaw` 运行状态时，切勿重启 `[program:app]`。
 
+---
+
+## 5. 当前 Git 与同步状态（2026-12-25）
+
+- 最近已提交：`f160164`（工作台初版上线）、`3b46d5c`（模型-思考强度规范化、Passkey 审批二次验证、CSS 与告警修复）。
+- 当前工作区与 `qwenpaw` 线上保持 SHA-256 一致，但包含上一轮尚未 `git commit` 的改动：
+  - UDS 套接字短路径 `/tmp/.wb-run/` 修复 `EADDRINUSE`
+  - 命中工作台待审批时聊天线程跳过回复 + 私聊繁忙严格追加主会话
+  - 修复 `agy` MCP 权限规则 `mcp(workbench/workbench_exec)` 与 `--mode auto`（实测生成 `out.docx` 成功）
+  - 后台工作台新增「Agent 思维链与命令执行实时视图」（`workbench_trace` SSE + `data/workbench-runs.json`），并已融合进「生效中授权窗口 & 运行中任务」板块（已同步 `qwenpaw`）：任务以横条展示，点击横条弹出 `<dialog id="wb-trace-dialog">` 悬浮窗，单条思维链、工具调用参数、工具返回、沙箱命令及 `stdout`/`stderr` 默认折叠且保留用户手动展开状态
+  - 新增工作台 `agy` 独立系统提示词通道（`prompts/workbench-system.md`、`persona.workbenchSystemPromptFile`、`workbench.systemPromptEnabled`、`grant.systemPromptHash` 首次及变更后自动注入、`/api/workbench/system-prompt`、`composeWorkbenchPrompt` 24,000 字符独立预算、前端工作台编辑器与「记忆与人设」联动）
+  - 调优 `src/decisionClient.ts` 提示词：`should_reply` 增强负面情绪安慰识别并在 `false_description` 显式豁免；修复 `secondary_ttl` 错别字与跨天/当日时间刻度语义冲突（注：`askSecondaryTtl` 当前无调用入口）
+  - 新增记忆模块审批可选开关（已同步 `qwenpaw` 并重启生效，SHA-256 一致，待 `git commit`）：`POST /api/memory/approval-toggle`、`GET /api/memory/scopes` 返回 `requireApprovalForAutoExtract` / `allowGroupAutoMemory`、`mergeClientSettingsUpdate` 布尔规范化，以及前端待审队列一键 `审批：开/关` 按钮与记忆参数复选框（关闭审批后私聊普通事实直写本会话 `diary.md`，疑似指令风险内容仍强制待审，禁止自动写入 `global`）。
+- 历史遗留未提交文件（与工作台无关，请勿误混提交）：`src/wxClient.ts`、`tests/wx.file_upload.test.mjs`、`GEMINI_SECURITY_FIX_PROMPT.md`、`SECURITY_AUDIT_REPORT_2026-12-25.md`、`security-audit/`。

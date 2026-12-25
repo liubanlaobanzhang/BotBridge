@@ -90,6 +90,9 @@ document.addEventListener('click', (ev) => {
     case 'toggle-memory-global':
       void window.toggleMemoryGlobal();
       break;
+    case 'toggle-memory-approval':
+      void window.toggleMemoryApproval();
+      break;
     case 'add-memory-entry':
       void window.addMemoryEntry();
       break;
@@ -592,6 +595,7 @@ function switchTab(name, focusSelected = false) {
   if (name === 'workbench') {
     if (typeof renderWorkbench === 'function') renderWorkbench();
     if (typeof fillWorkbenchSettingsForm === 'function') fillWorkbenchSettingsForm();
+    if (typeof loadWorkbenchSystemPrompt === 'function') void loadWorkbenchSystemPrompt();
   }
   if (name === 'thresholds') {
     if (typeof window.renderChatThresholdEditor === 'function') window.renderChatThresholdEditor();
@@ -1828,6 +1832,13 @@ function syncDecisionFormFromSettings(settings) {
   const mem = settings?.memory || {};
   document.getElementById('mem-enabled').checked = mem.enabled === true;
   document.getElementById('mem-daily-organize').checked = mem.dailyOrganizeEnabled !== false;
+  const memReqApprEl = document.getElementById('mem-require-approval');
+  if (memReqApprEl) memReqApprEl.checked = mem.requireApprovalForAutoExtract !== false;
+  const memAllowGroupEl = document.getElementById('mem-allow-group-auto');
+  if (memAllowGroupEl) memAllowGroupEl.checked = mem.allowGroupAutoMemory === true;
+  currentMemoryRequireApproval = mem.requireApprovalForAutoExtract !== false;
+  currentMemoryAllowGroupAuto = mem.allowGroupAutoMemory === true;
+  if (typeof updateMemoryApprovalUi === 'function') updateMemoryApprovalUi();
   document.getElementById('mem-scan-interval').value = String(mem.scanIntervalSeconds ?? 120);
   document.getElementById('mem-secondary-threshold').value = String(mem.secondaryMemorizeThreshold ?? 0.43);
   document.getElementById('mem-threshold').value = String(mem.memorizeThreshold ?? 0.67);
@@ -2091,6 +2102,12 @@ window.saveVisualSettings = async function(successMsg) {
       ...(base.memory || {}),
       enabled: document.getElementById('mem-enabled').checked,
       dailyOrganizeEnabled: document.getElementById('mem-daily-organize').checked,
+      requireApprovalForAutoExtract: document.getElementById('mem-require-approval')
+        ? document.getElementById('mem-require-approval').checked
+        : base.memory?.requireApprovalForAutoExtract !== false,
+      allowGroupAutoMemory: document.getElementById('mem-allow-group-auto')
+        ? document.getElementById('mem-allow-group-auto').checked
+        : base.memory?.allowGroupAutoMemory === true,
       scanIntervalSeconds: Math.max(15, Math.floor(numOr('mem-scan-interval', 120))),
       memorizeThreshold: memHighThreshold,
       secondaryMemorizeThreshold: memLowThreshold,
@@ -2223,6 +2240,7 @@ async function loadInitial() {
   renderAlertsAndApprovals();
   renderWorkbench();
   fillWorkbenchSettingsForm();
+  void loadWorkbenchSystemPrompt();
   renderUsage();
   renderSessions();
   renderLogs({ forceBottom: true });
@@ -2248,6 +2266,14 @@ function connectSSE() {
     logs.push(JSON.parse(ev.data));
     if (logs.length > 400) logs.shift();
     renderLogs({ addedCount: 1 });
+  });
+  sseSource.addEventListener('workbench_trace', (ev) => {
+    try {
+      const run = JSON.parse(ev.data);
+      if (run && run.runId) {
+        onWorkbenchTraceUpdate(run);
+      }
+    } catch {}
   });
 }
 
@@ -3189,6 +3215,9 @@ document.getElementById('btn-save-persona').addEventListener('click', async () =
       document.getElementById('settings-editor').value = JSON.stringify(data.settings, null, 2);
     }
     renderPersonaSelector(selectedPersonaKey);
+    if (selectedPersonaKey === 'workbench' && typeof loadWorkbenchSystemPrompt === 'function') {
+      void loadWorkbenchSystemPrompt();
+    }
     toast(`人设 [${selectedPersonaKey}] 已保存并热重载（新会话生效）`);
   } catch (err) {
     toast('保存失败: ' + err.message);
@@ -3306,14 +3335,14 @@ window.addWatchChat = async function(chatId, name, type) {
       replyQuoteOnMention: true,
       activeWindowSeconds: 60,
       maxChimeInsPerWindow: 3,
-      debounceMs: 5000,
+      debounceMs: 2000,
       recentContextMessages: 10
     } : {
       name,
       chatId,
       type: 'direct',
       enabled: true,
-      debounceMs: 2000,
+      debounceMs: 5000,
       recentContextMessages: 10
     });
     const res = await fetch('/api/settings', {
@@ -3447,6 +3476,36 @@ window.sendManual = async function(encodedId, rawId) {
 
 let currentMemoryScope = 'global';
 let currentMemoryEnabled = false;
+let currentMemoryRequireApproval = true;
+let currentMemoryAllowGroupAuto = false;
+
+function updateMemoryApprovalUi() {
+  const titleEl = document.getElementById('mem-approval-title');
+  const subEl = document.getElementById('mem-approval-subtext');
+  const btn = document.getElementById('btn-mem-approval-toggle');
+  if (titleEl) {
+    titleEl.textContent = currentMemoryRequireApproval
+      ? '待审记忆候选队列（自动提炼审批：开）'
+      : '待审记忆候选队列（自动提炼审批：关）';
+  }
+  if (subEl) {
+    if (currentMemoryRequireApproval) {
+      subEl.textContent = '已开启审批：自动提炼候选需管理员确认后才写入 diary.md；全局记忆仅允许管理员手工添加';
+    } else if (currentMemoryAllowGroupAuto) {
+      subEl.textContent = '已关闭审批：私聊普通事实与群聊管理员普通事实直写本会话 diary.md；疑似指令与非管理员群聊消息仍进入待审（禁止写全局）';
+    } else {
+      subEl.textContent = '已关闭审批：私聊普通事实直写本会话 diary.md；群聊（未开启 allowGroupAutoMemory）及疑似指令风险候选仍进入待审（禁止写全局）';
+    }
+  }
+  if (btn) {
+    btn.textContent = currentMemoryRequireApproval ? '审批：开' : '审批：关';
+    btn.className = currentMemoryRequireApproval ? 'compact primary' : 'compact';
+    btn.setAttribute('aria-pressed', currentMemoryRequireApproval ? 'true' : 'false');
+    btn.title = currentMemoryRequireApproval
+      ? '点击关闭自动提炼记忆审批'
+      : '点击开启自动提炼记忆审批';
+  }
+}
 
 window.loadMemoryScopes = async function() {
   try {
@@ -3454,6 +3513,8 @@ window.loadMemoryScopes = async function() {
     const data = await res.json();
     if (!data.ok) return;
     currentMemoryEnabled = Boolean(data.enabled);
+    currentMemoryRequireApproval = data.requireApprovalForAutoExtract !== false;
+    currentMemoryAllowGroupAuto = data.allowGroupAutoMemory === true;
     const btn = document.getElementById('btn-mem-toggle');
     const banner = document.getElementById('mem-status-banner');
     if (btn) {
@@ -3461,8 +3522,10 @@ window.loadMemoryScopes = async function() {
       btn.className = currentMemoryEnabled ? 'danger' : 'primary';
     }
     if (banner) {
-      banner.textContent = `当前状态: ${currentMemoryEnabled ? '运行中（Decision 自动判定归档）' : '已暂停（不读写、不注入）'} | 本地日记格式: diary.md`;
+      const apprText = currentMemoryRequireApproval ? '审批：开' : '审批：关';
+      banner.textContent = `当前状态: ${currentMemoryEnabled ? '运行中（Decision 自动判定归档）' : '已暂停（不读写、不注入）'} | ${apprText} | 本地日记格式: diary.md`;
     }
+    updateMemoryApprovalUi();
     const sel = document.getElementById('mem-scope-select');
     const scopes = data.scopes || [];
     sel.textContent = '';
@@ -3498,7 +3561,9 @@ window.loadPendingMemories = async function() {
     if (!items.length) {
       const empty = document.createElement('div');
       empty.className = 'subtext';
-      empty.textContent = '当前暂无待管理员审批的自动提炼记忆候选。';
+      empty.textContent = currentMemoryRequireApproval
+        ? '当前暂无待管理员审批的自动提炼记忆候选。'
+        : '当前已关闭自动提炼审批，暂无待审候选（仅疑似指令风险或受限群聊候选会进入此处）。';
       box.appendChild(empty);
       return;
     }
@@ -3700,6 +3765,26 @@ window.toggleMemoryGlobal = async function() {
   }
 };
 
+window.toggleMemoryApproval = async function() {
+  const next = !currentMemoryRequireApproval;
+  const res = await fetch('/api/memory/approval-toggle', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ requireApprovalForAutoExtract: next }),
+  });
+  const data = await res.json();
+  if (data.ok) {
+    currentSettings = data.settings;
+    snapshot = data.snapshot;
+    document.getElementById('settings-editor').value = JSON.stringify(data.settings, null, 2);
+    syncDecisionFormFromSettings(data.settings);
+    await window.loadMemoryScopes();
+    toast(next ? '已开启记忆自动提炼审批（需管理员确认入库）' : '已关闭记忆自动提炼审批（普通事实直写本会话 diary.md，疑似指令仍待审）');
+  } else {
+    toast('切换审批开关失败: ' + data.error);
+  }
+};
+
 window.addMemoryEntry = async function() {
   const contentEl = document.getElementById('mem-add-content');
   const subjectEl = document.getElementById('mem-add-subject');
@@ -3784,6 +3869,460 @@ window.saveRawDiary = async function() {
 const seenWorkbenchRequestIds = new Set();
 let workbenchFilesCache = {};
 let workbenchInitialRendered = false;
+const workbenchRunsCache = new Map();
+const wbTraceExpandedKeys = new Set();
+let selectedWorkbenchRunId = '';
+let workbenchTraceLoadingId = '';
+
+function isWorkbenchTraceDialogOpen() {
+  const dlg = document.getElementById('wb-trace-dialog');
+  return Boolean(dlg && dlg.open);
+}
+
+function openWorkbenchTraceDialog(runId) {
+  const dlg = document.getElementById('wb-trace-dialog');
+  if (!dlg) return;
+  if (runId) {
+    selectedWorkbenchRunId = runId;
+  }
+  syncWorkbenchTraceRunSelect();
+  const cached = selectedWorkbenchRunId ? workbenchRunsCache.get(selectedWorkbenchRunId) : null;
+  renderWorkbenchTraceViewer(cached || null);
+  if (!dlg.open) {
+    dlg.showModal();
+  }
+  if (selectedWorkbenchRunId) {
+    void fetchWorkbenchRunDetail(selectedWorkbenchRunId, true);
+  }
+}
+
+function createWorkbenchTaskBar(item, isActive = false) {
+  const btn = document.createElement('button');
+  btn.type = 'button';
+  const status = isActive ? 'running' : (item.status || 'completed');
+  btn.className = `wb-task-bar is-${status}`;
+  btn.addEventListener('click', () => {
+    openWorkbenchTraceDialog(item.runId);
+  });
+
+  const main = document.createElement('div');
+  main.className = 'wb-task-bar-main';
+
+  const dot = document.createElement('span');
+  dot.className = 'wb-task-dot';
+  dot.setAttribute('aria-hidden', 'true');
+  main.appendChild(dot);
+
+  const badge = document.createElement('span');
+  badge.className = `wb-pill ${status === 'failed' || status === 'aborted' ? 'warn' : status === 'running' ? 'accent' : ''}`.trim();
+  const stLabel =
+    status === 'running'
+      ? '运行中'
+      : status === 'completed'
+        ? '已完成'
+        : status === 'aborted'
+          ? '已强停'
+          : '异常';
+  badge.textContent = stLabel;
+  main.appendChild(badge);
+
+  const title = document.createElement('span');
+  title.className = 'wb-task-bar-title';
+  const summaryText = isActive
+    ? (item.currentCommand ? `当前：${item.currentCommand}` : `私聊「${item.chatName}」任务执行中`)
+    : (item.promptPreview ? `${item.chatName} · ${item.promptPreview}` : `私聊「${item.chatName}」`);
+  title.textContent = summaryText;
+  main.appendChild(title);
+
+  const meta = document.createElement('div');
+  meta.className = 'wb-task-bar-meta';
+  const parts = [];
+  if (item.model) parts.push(`${item.model}${item.effort ? ` (${item.effort})` : ''}`);
+  if (typeof item.thinkingCount === 'number' && !isActive) {
+    parts.push(`${item.thinkingCount} 思维链`);
+  }
+  parts.push(`${item.commandCount ?? 0} 命令`);
+  if (typeof item.durationSeconds === 'number') {
+    parts.push(`${Number(item.durationSeconds).toFixed(1)}s`);
+  } else if (item.startedAt) {
+    parts.push(fmtTime(item.startedAt));
+  }
+  const metaText = document.createElement('span');
+  metaText.textContent = parts.join(' · ');
+  meta.appendChild(metaText);
+
+  const hint = document.createElement('span');
+  hint.className = 'wb-task-bar-hint';
+  hint.textContent = '查看思维链与命令 ↗';
+  meta.appendChild(hint);
+
+  btn.append(main, meta);
+  return btn;
+}
+
+function renderWorkbenchTaskBars() {
+  const container = document.getElementById('wb-task-bars-section');
+  if (!container) return;
+  container.textContent = '';
+
+  const wb = snapshot?.workbench || {};
+  const grants = wb.grants || [];
+  const activeRuns = wb.activeRuns || [];
+  const recentRuns = wb.recentRuns || [];
+
+  const grantedChatIds = new Set(grants.map((g) => g.chatId));
+  const shownActiveRunIds = new Set(
+    activeRuns.filter((r) => grantedChatIds.has(r.chatId)).map((r) => r.runId)
+  );
+  const orphanRunning = activeRuns.filter((r) => !grantedChatIds.has(r.chatId));
+  const seenRecentIds = new Set(shownActiveRunIds);
+  const otherRuns = [];
+
+  for (const r of recentRuns) {
+    if (seenRecentIds.has(r.runId)) continue;
+    seenRecentIds.add(r.runId);
+    otherRuns.push(r);
+  }
+
+  // Merge any cached SSE runs that are not yet reflected in snapshot
+  for (const r of workbenchRunsCache.values()) {
+    if (seenRecentIds.has(r.runId)) continue;
+    seenRecentIds.add(r.runId);
+    otherRuns.unshift({
+      runId: r.runId,
+      chatId: r.chatId,
+      chatName: r.chatName,
+      model: r.model,
+      effort: r.effort,
+      status: r.status,
+      startedAt: r.startedAt,
+      durationSeconds: r.durationSeconds,
+      promptPreview: r.promptPreview,
+      thinkingCount: (r.steps || []).filter((x) => x.kind === 'thinking').length,
+      commandCount: (r.steps || []).filter((x) => x.kind === 'command_exec').length,
+    });
+  }
+
+  if (orphanRunning.length > 0) {
+    const hdr = document.createElement('div');
+    hdr.className = 'wb-task-bars-header';
+    hdr.textContent = '运行中任务（点击横条查看实时思维链与命令）';
+    container.appendChild(hdr);
+    for (const r of orphanRunning) {
+      container.appendChild(createWorkbenchTaskBar(r, true));
+    }
+  }
+
+  if (otherRuns.length > 0) {
+    const hdr = document.createElement('div');
+    hdr.className = 'wb-task-bars-header';
+    hdr.textContent = '近期任务记录（点击横条查看思维链与命令执行视图）';
+    container.appendChild(hdr);
+    for (const r of otherRuns.slice(0, 12)) {
+      container.appendChild(createWorkbenchTaskBar(r, r.status === 'running'));
+    }
+  }
+}
+
+function onWorkbenchTraceUpdate(run) {
+  if (!run || !run.runId) return;
+  workbenchRunsCache.set(run.runId, run);
+  const autoFollow = document.getElementById('wb-trace-autofollow')?.checked !== false;
+  if (!selectedWorkbenchRunId || (autoFollow && run.status === 'running')) {
+    selectedWorkbenchRunId = run.runId;
+  }
+  syncWorkbenchTraceRunSelect();
+  renderWorkbenchTaskBars();
+  if (isWorkbenchTraceDialogOpen() && selectedWorkbenchRunId === run.runId) {
+    renderWorkbenchTraceViewer(run);
+  }
+}
+
+async function fetchWorkbenchRunDetail(runId, force = false) {
+  if (!runId) return;
+  if (!force && workbenchRunsCache.has(runId) && workbenchRunsCache.get(runId)?.status !== 'running') {
+    if (isWorkbenchTraceDialogOpen()) {
+      renderWorkbenchTraceViewer(workbenchRunsCache.get(runId));
+    }
+    return;
+  }
+  if (workbenchTraceLoadingId === runId && !force) return;
+  workbenchTraceLoadingId = runId;
+  try {
+    const res = await fetch(`/api/workbench/runs/${encodeURIComponent(runId)}`);
+    const data = await res.json();
+    if (data.ok && data.run) {
+      workbenchRunsCache.set(runId, data.run);
+      if (selectedWorkbenchRunId === runId && isWorkbenchTraceDialogOpen()) {
+        renderWorkbenchTraceViewer(data.run);
+      }
+    }
+  } catch {
+    // ignore transient load error
+  } finally {
+    if (workbenchTraceLoadingId === runId) workbenchTraceLoadingId = '';
+  }
+}
+
+function syncWorkbenchTraceRunSelect() {
+  const sel = document.getElementById('wb-trace-run-select');
+  if (!sel) return;
+  const summaries = snapshot?.workbench?.recentRuns || [];
+  const merged = [];
+  const seen = new Set();
+  for (const s of summaries) {
+    seen.add(s.runId);
+    merged.push(s);
+  }
+  for (const r of workbenchRunsCache.values()) {
+    if (!seen.has(r.runId)) {
+      merged.unshift({
+        runId: r.runId,
+        chatName: r.chatName,
+        model: r.model,
+        effort: r.effort,
+        status: r.status,
+        startedAt: r.startedAt,
+        thinkingCount: (r.steps || []).filter((x) => x.kind === 'thinking').length,
+        commandCount: (r.steps || []).filter((x) => x.kind === 'command_exec').length,
+      });
+    }
+  }
+
+  sel.textContent = '';
+  if (!merged.length) {
+    const opt = document.createElement('option');
+    opt.value = '';
+    opt.textContent = '暂无工作台运行记录';
+    sel.appendChild(opt);
+    return;
+  }
+
+  const autoFollow = document.getElementById('wb-trace-autofollow')?.checked !== false;
+  if (!selectedWorkbenchRunId || !merged.some((m) => m.runId === selectedWorkbenchRunId)) {
+    selectedWorkbenchRunId = merged[0].runId;
+  } else if (autoFollow && merged[0].status === 'running') {
+    selectedWorkbenchRunId = merged[0].runId;
+  }
+
+  const statusTextMap = {
+    running: '运行中',
+    completed: '已完成',
+    failed: '异常',
+    aborted: '已强停',
+  };
+  for (const m of merged) {
+    const opt = document.createElement('option');
+    opt.value = m.runId;
+    const st = statusTextMap[m.status] || m.status;
+    opt.textContent = `[${st}] ${fmtTime(m.startedAt)} · ${m.chatName} · ${m.model} (${m.thinkingCount || 0}思维链 / ${m.commandCount || 0}命令)`;
+    if (m.runId === selectedWorkbenchRunId) opt.selected = true;
+    sel.appendChild(opt);
+  }
+  sel.value = selectedWorkbenchRunId;
+}
+
+function renderWorkbenchTraceViewer(run) {
+  const metaEl = document.getElementById('wb-trace-meta');
+  const listEl = document.getElementById('wb-trace-timeline');
+  if (!metaEl || !listEl) return;
+
+  if (!run) {
+    metaEl.style.display = 'none';
+    listEl.textContent = '';
+    const empty = document.createElement('div');
+    empty.className = 'subtext';
+    empty.style.padding = '12px 0';
+    empty.textContent = '暂无工作台运行记录；批准并执行任务后，将在此实时流式展示完整思维链与沙箱命令输出';
+    listEl.appendChild(empty);
+    return;
+  }
+
+  // 1. 运行元信息条
+  metaEl.style.display = 'flex';
+  metaEl.textContent = '';
+  const addPill = (text, cls = 'wb-pill') => {
+    const sp = document.createElement('span');
+    sp.className = cls;
+    sp.textContent = text;
+    metaEl.appendChild(sp);
+  };
+  const stLabel =
+    run.status === 'running'
+      ? '运行中 · 实时流式'
+      : run.status === 'completed'
+        ? '已完成'
+        : run.status === 'aborted'
+          ? '已强停'
+          : '执行异常';
+  addPill(stLabel, run.status === 'failed' || run.status === 'aborted' ? 'wb-pill warn' : 'wb-pill accent');
+  addPill(`私聊：${run.chatName}`);
+  addPill(`模型：${run.model}`);
+  addPill(`外网：${run.allowNetwork ? '受控开启' : '完全断网'}`);
+  if (run.durationSeconds !== undefined && run.durationSeconds !== null) {
+    addPill(`耗时：${Number(run.durationSeconds).toFixed(1)}s`);
+  }
+  if (run.usage) {
+    const u = run.usage;
+    addPill(`Tokens：入 ${u.input_tokens ?? 0} / 出 ${u.output_tokens ?? 0} / 思考 ${u.thinking_tokens ?? 0}`);
+  }
+  if (Array.isArray(run.deliverables) && run.deliverables.length > 0) {
+    addPill(`已回传附件：${run.deliverables.map((d) => d.displayName).join('、')}`, 'wb-pill accent');
+  }
+  if (run.error) {
+    addPill(`异常：${run.error.slice(0, 120)}`, 'wb-pill warn');
+  }
+
+  // 2. 步骤时间线
+  const filter = document.getElementById('wb-trace-filter')?.value || 'all';
+  const steps = (run.steps || []).filter((s) => filter === 'all' || s.kind === filter);
+  const wasAtBottom = listEl.scrollHeight - listEl.scrollTop - listEl.clientHeight < 48;
+
+  listEl.textContent = '';
+  if (!steps.length) {
+    const empty = document.createElement('div');
+    empty.className = 'subtext';
+    empty.style.padding = '12px 0';
+    empty.textContent = run.status === 'running' ? '正在等待 Agent 输出思维链与工具调用...' : '当前筛选条件下暂无步骤';
+    listEl.appendChild(empty);
+    return;
+  }
+
+  const makeSubFold = (key, label, content, opts = {}) => {
+    const sub = document.createElement('details');
+    sub.className = 'wb-trace-subfold';
+    if (opts.isError) sub.classList.add('is-error');
+    sub.open = wbTraceExpandedKeys.has(key);
+    sub.addEventListener('toggle', () => {
+      if (sub.open) wbTraceExpandedKeys.add(key);
+      else wbTraceExpandedKeys.delete(key);
+    });
+    const sum = document.createElement('summary');
+    sum.textContent = label;
+    sub.appendChild(sum);
+    if (opts.isCmd) {
+      const cmdBox = document.createElement('div');
+      cmdBox.className = 'wb-trace-cmd-line';
+      cmdBox.textContent = content;
+      sub.appendChild(cmdBox);
+    } else {
+      const pre = document.createElement('pre');
+      pre.className = opts.preClass || 'wb-trace-pre';
+      pre.textContent = content;
+      sub.appendChild(pre);
+    }
+    return sub;
+  };
+
+  for (let idx = 0; idx < steps.length; idx++) {
+    const s = steps[idx];
+    const stepKey = `${run.runId}:${s.id || idx}`;
+    const details = document.createElement('details');
+    details.className = 'wb-trace-step';
+    if (s.kind === 'thinking') {
+      details.classList.add('is-thinking');
+    } else if (s.kind === 'command_exec') {
+      details.classList.add('is-command');
+      if (s.status === 'error') details.classList.add('is-error');
+    } else if (s.kind === 'tool_call') {
+      details.classList.add('is-tool');
+    } else if (s.kind === 'agent_response') {
+      details.classList.add('is-response');
+    }
+    // 默认全部折叠，仅保留用户在当前会话中手动展开的条目
+    details.open = wbTraceExpandedKeys.has(stepKey);
+    details.addEventListener('toggle', () => {
+      if (details.open) wbTraceExpandedKeys.add(stepKey);
+      else wbTraceExpandedKeys.delete(stepKey);
+    });
+
+    const summary = document.createElement('summary');
+    const left = document.createElement('span');
+    const tag = document.createElement('span');
+    tag.className = `log-tag ${s.status === 'error' ? 'error' : s.kind === 'thinking' ? 'decision' : 'info'}`;
+    tag.style.marginRight = '8px';
+    tag.textContent =
+      s.kind === 'thinking'
+        ? '思维链'
+        : s.kind === 'command_exec'
+          ? '沙箱命令'
+          : s.kind === 'tool_call'
+            ? '工具调用'
+            : s.kind === 'agent_response'
+              ? 'Agent 输出'
+              : '系统';
+    left.appendChild(tag);
+
+    const titleSpan = document.createElement('span');
+    titleSpan.textContent = s.title || s.toolName || s.kind;
+    left.appendChild(titleSpan);
+
+    const right = document.createElement('span');
+    right.className = 'subtext';
+    const metaParts = [fmtTime(s.timestamp)];
+    if (s.kind === 'command_exec') {
+      metaParts.push(s.status === 'running' ? '执行中...' : `exit ${s.exitCode ?? '-'}`);
+    }
+    if (typeof s.durationMs === 'number') {
+      metaParts.push(`${(s.durationMs / 1000).toFixed(2)}s`);
+    }
+    right.textContent = metaParts.join(' · ');
+
+    summary.append(left, right);
+    details.appendChild(summary);
+
+    // 思维链正文 / Agent 输出 / 系统说明
+    if (s.content) {
+      const pre = document.createElement('pre');
+      pre.className = s.kind === 'thinking' || s.kind === 'agent_response' ? 'wb-trace-pre is-thinking-text' : 'wb-trace-pre';
+      pre.textContent = s.content;
+      details.appendChild(pre);
+    }
+
+    // 沙箱命令正文 + stdout + stderr（子项默认折叠）
+    if (s.kind === 'command_exec') {
+      if (s.command) {
+        const cmdBox = document.createElement('div');
+        cmdBox.className = 'wb-trace-cmd-line';
+        cmdBox.textContent = `[${s.cwd || '/workspace'}]$ ${s.command}`;
+        details.appendChild(cmdBox);
+      }
+      if (s.stdout) {
+        details.appendChild(makeSubFold(`${stepKey}:stdout`, `stdout（${s.stdout.length} 字符）`, s.stdout));
+      }
+      if (s.stderr) {
+        details.appendChild(
+          makeSubFold(`${stepKey}:stderr`, `stderr（${s.stderr.length} 字符）`, s.stderr, {
+            isError: true,
+            preClass: 'wb-trace-pre is-stderr',
+          })
+        );
+      }
+    }
+
+    // 工具参数与工具返回（子项默认折叠）
+    if (s.kind === 'tool_call') {
+      if (s.toolParameters && Object.keys(s.toolParameters).length > 0) {
+        let paramText = '';
+        try {
+          paramText = JSON.stringify(s.toolParameters, null, 2);
+        } catch {
+          paramText = String(s.toolParameters);
+        }
+        details.appendChild(makeSubFold(`${stepKey}:params`, '工具调用参数', paramText));
+      }
+      if (s.toolOutput) {
+        details.appendChild(makeSubFold(`${stepKey}:output`, `工具返回（${s.toolOutput.length} 字符）`, s.toolOutput));
+      }
+    }
+
+    listEl.appendChild(details);
+  }
+
+  if (run.status === 'running' && wasAtBottom) {
+    listEl.scrollTop = listEl.scrollHeight;
+  }
+}
 
 function formatRemainingDuration(expiresAt) {
   const diff = Math.max(0, Number(expiresAt || 0) - Date.now());
@@ -4351,6 +4890,13 @@ function renderWorkbench() {
 
         right.append(btnExt, btnRev);
         row.append(left, right);
+        if (activeRun) {
+          const barWrap = document.createElement('div');
+          barWrap.style.flex = '1 1 100%';
+          barWrap.style.marginTop = '4px';
+          barWrap.appendChild(createWorkbenchTaskBar(activeRun, true));
+          row.appendChild(barWrap);
+        }
         grantsEl.appendChild(row);
       }
     }
@@ -4385,6 +4931,22 @@ function renderWorkbench() {
     const initFull = prevBase && prevEff ? `${prevBase}-${prevEff}` : (currentSettings?.workbench?.defaultModel || snapshot.agyModel);
     populateWorkbenchModelEffortPair(manModelSel, manEffortSel, initFull, prevEff || currentSettings?.workbench?.defaultEffort);
     manModelSel.dataset.wbModelsCount = String(agyModels.length);
+  }
+
+  // 3b. 同步任务横条列表与弹窗下拉框（仅弹窗打开时拉取/渲染详情）
+  renderWorkbenchTaskBars();
+  syncWorkbenchTraceRunSelect();
+  if (isWorkbenchTraceDialogOpen()) {
+    if (selectedWorkbenchRunId) {
+      const cachedRun = workbenchRunsCache.get(selectedWorkbenchRunId);
+      if (cachedRun) {
+        renderWorkbenchTraceViewer(cachedRun);
+      } else {
+        void fetchWorkbenchRunDetail(selectedWorkbenchRunId, false);
+      }
+    } else {
+      renderWorkbenchTraceViewer(null);
+    }
   }
 
   // 4. 6 小时独立隔离沙箱列表与文件浏览
@@ -4722,6 +5284,48 @@ async function saveWorkbenchSettings() {
   toast('工作台设置已保存并热重载');
 }
 
+document.getElementById('wb-trace-run-select')?.addEventListener('change', (ev) => {
+  const id = ev.target?.value || '';
+  selectedWorkbenchRunId = id;
+  if (id) {
+    void fetchWorkbenchRunDetail(id, true);
+  } else {
+    renderWorkbenchTraceViewer(null);
+  }
+});
+
+document.getElementById('wb-trace-filter')?.addEventListener('change', () => {
+  const run = selectedWorkbenchRunId ? workbenchRunsCache.get(selectedWorkbenchRunId) : null;
+  renderWorkbenchTraceViewer(run || null);
+});
+
+document.getElementById('btn-wb-trace-refresh')?.addEventListener('click', () => {
+  if (selectedWorkbenchRunId) {
+    void fetchWorkbenchRunDetail(selectedWorkbenchRunId, true);
+    toast('已刷新工作台思维链与命令轨迹');
+  }
+});
+
+document.getElementById('btn-wb-trace-close')?.addEventListener('click', () => {
+  document.getElementById('wb-trace-dialog')?.close();
+});
+
+// Fallback light-dismiss for browsers without <dialog closedby="any">
+const wbTraceDialogEl = document.getElementById('wb-trace-dialog');
+if (wbTraceDialogEl && !('closedBy' in HTMLDialogElement.prototype)) {
+  const isOutsideDialog = (e) => {
+    const r = wbTraceDialogEl.getBoundingClientRect();
+    return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
+  };
+  let pressedOutsideTrace = false;
+  wbTraceDialogEl.addEventListener('pointerdown', (e) => {
+    pressedOutsideTrace = isOutsideDialog(e);
+  });
+  wbTraceDialogEl.addEventListener('pointerup', (e) => {
+    if (pressedOutsideTrace && isOutsideDialog(e)) wbTraceDialogEl.close();
+  });
+}
+
 document.getElementById('btn-wb-refresh')?.addEventListener('click', async () => {
   const res = await fetch('/api/workbench/state');
   const data = await res.json();
@@ -4803,6 +5407,84 @@ document.getElementById('btn-wb-manual-grant')?.addEventListener('click', async 
   } finally {
     if (btn) btn.disabled = false;
   }
+});
+
+let wbSysPromptMaxChars = 24000;
+
+function updateWorkbenchSystemPromptCount() {
+  const ed = document.getElementById('wb-sysprompt-editor');
+  const cnt = document.getElementById('wb-sysprompt-count');
+  if (!ed || !cnt) return;
+  const len = String(ed.value || '').length;
+  cnt.textContent = `${len} / ${wbSysPromptMaxChars}`;
+  cnt.style.color = len > wbSysPromptMaxChars ? 'var(--danger)' : '';
+}
+
+async function loadWorkbenchSystemPrompt(showToast = false) {
+  try {
+    const res = await fetch('/api/workbench/system-prompt');
+    const data = await res.json();
+    if (!data.ok) throw new Error(data.error || '加载失败');
+    wbSysPromptMaxChars = Number(data.maxChars) || 24000;
+    const chk = document.getElementById('wb-sysprompt-enabled');
+    const pathEl = document.getElementById('wb-sysprompt-path');
+    const ed = document.getElementById('wb-sysprompt-editor');
+    if (chk) chk.checked = data.enabled !== false;
+    if (pathEl) pathEl.textContent = data.filePath || 'prompts/workbench-system.md';
+    if (ed) ed.value = data.content || '';
+    updateWorkbenchSystemPromptCount();
+    if (showToast) toast('已刷新工作台系统提示词');
+  } catch (err) {
+    if (showToast) toast('加载工作台系统提示词失败: ' + err.message);
+  }
+}
+
+async function saveWorkbenchSystemPrompt() {
+  const btn = document.getElementById('btn-wb-sysprompt-save');
+  const ed = document.getElementById('wb-sysprompt-editor');
+  const chk = document.getElementById('wb-sysprompt-enabled');
+  if (!ed) return;
+  const content = ed.value;
+  if (content.length > wbSysPromptMaxChars) {
+    toast(`系统提示词超过 ${wbSysPromptMaxChars} 字符上限，请精简后再保存`);
+    return;
+  }
+  if (btn) btn.disabled = true;
+  try {
+    const res = await fetch('/api/workbench/system-prompt', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        content,
+        enabled: chk ? Boolean(chk.checked) : true,
+      }),
+    });
+    const data = await res.json();
+    if (!data.ok) throw new Error(data.error || '保存失败');
+    if (data.personas) {
+      personas = data.personas;
+      renderPersonaSelector(selectedPersonaKey);
+    }
+    if (data.settings) {
+      currentSettings = data.settings;
+      const se = document.getElementById('settings-editor');
+      if (se) se.value = JSON.stringify(data.settings, null, 2);
+    }
+    updateWorkbenchSystemPromptCount();
+    toast(`工作台系统提示词已保存并热重载（${data.enabled !== false ? '已启用' : '已停用'}）`);
+  } catch (err) {
+    toast('保存工作台系统提示词失败: ' + err.message);
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+document.getElementById('wb-sysprompt-editor')?.addEventListener('input', updateWorkbenchSystemPromptCount);
+document.getElementById('btn-wb-sysprompt-refresh')?.addEventListener('click', () => {
+  void loadWorkbenchSystemPrompt(true);
+});
+document.getElementById('btn-wb-sysprompt-save')?.addEventListener('click', () => {
+  void saveWorkbenchSystemPrompt();
 });
 
 bootstrap();
