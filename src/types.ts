@@ -33,6 +33,16 @@ export interface PersonaSettings {
   modelPromptFiles?: Record<string, string>;
 }
 
+export interface MemberThresholdOverride {
+  displayName?: string;
+  chimeInThreshold?: number;
+  periodicChimeInThreshold?: number;
+  lateNightChimeInThreshold?: number;
+  webSearchThreshold?: number;
+  memorizeThreshold?: number;
+  secondaryMemorizeThreshold?: number;
+}
+
 export interface WatchChatConfig {
   name: string;
   chatId: string;
@@ -50,6 +60,7 @@ export interface WatchChatConfig {
   idleResetMinInputTokens?: number;
   modelOverride?: string;
   effortOverride?: EffortLevel | '';
+  memberThresholds?: Record<string, MemberThresholdOverride>;
 }
 
 export interface ContextSettings {
@@ -82,6 +93,21 @@ export interface MediaSettings {
   ffmpegPath: string;
   downloadWaitSeconds: number;
   maxCacheFiles: number;
+  cacheRetentionDays?: number;
+}
+
+export type LinkSafetyScannerProvider = 'none' | 'google_safe_browsing' | 'cloudflare_url_scanner';
+
+export interface LinkSafetySettings {
+  enabled?: boolean;
+  curlTimeoutSeconds?: number;
+  scannerProvider?: LinkSafetyScannerProvider;
+  googleSafeBrowsingApiKey?: string;
+  cloudflareAccountId?: string;
+  cloudflareApiToken?: string;
+  cloudflareVisibility?: 'public' | 'unlisted';
+  scannerTimeoutSeconds?: number;
+  proxyUrl?: string;
 }
 
 export interface DecisionSettings {
@@ -94,6 +120,7 @@ export interface DecisionSettings {
   webSearchThreshold: number;
   enableWebSearchDecision: boolean;
   fallbackToAgy: boolean;
+  includeImages?: boolean;
 }
 
 export interface DshFallbackSettings {
@@ -206,6 +233,7 @@ export interface Settings {
   watchChats: WatchChatConfig[];
   context: ContextSettings;
   media?: MediaSettings;
+  linkSafety?: LinkSafetySettings;
   decision?: DecisionSettings;
   dshFallback?: DshFallbackSettings;
   aiStudio?: AiStudioSettings;
@@ -309,6 +337,11 @@ export interface HistoryRecord {
   text: string;
   timestamp: number;
   isMentionSelf?: boolean;
+  mediaKind?: 'sticker' | 'image' | 'voice' | 'file';
+  mediaRelativePath?: string;
+  mediaAbsolutePath?: string;
+  mediaMimeType?: string;
+  mediaFilename?: string;
 }
 
 export interface AgyQuotaBucket {
@@ -368,7 +401,8 @@ export interface BotUsageStats {
 
 export type SecurityAlertKind =
   | 'permission_wall'
-  | 'executable_blocked';
+  | 'executable_blocked'
+  | 'unsafe_link_blocked';
 
 export interface SecurityAlert {
   id: string;

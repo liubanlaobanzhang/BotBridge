@@ -206,6 +206,42 @@ export class ConfigManager {
       if (chat.type !== 'group' && chat.type !== 'direct') {
         throw new Error(`watchChats[${chat.name || chat.chatId}].type 必须是 "group" 或 "direct"`);
       }
+      if (chat.memberThresholds && typeof chat.memberThresholds === 'object') {
+        const numericKeys = [
+          'chimeInThreshold',
+          'periodicChimeInThreshold',
+          'lateNightChimeInThreshold',
+          'webSearchThreshold',
+          'memorizeThreshold',
+          'secondaryMemorizeThreshold',
+        ] as const;
+        for (const [uid, ov] of Object.entries(chat.memberThresholds)) {
+          if (!ov || typeof ov !== 'object') continue;
+          for (const k of numericKeys) {
+            const v = ov[k];
+            if (v !== undefined && (!Number.isFinite(v) || v < 0 || v > 1)) {
+              throw new Error(
+                `watchChats[${chat.name || chat.chatId}].memberThresholds[${uid}].${k} 必须是 0~1 之间的数字`,
+              );
+            }
+          }
+          if (
+            ov.secondaryMemorizeThreshold !== undefined &&
+            ov.memorizeThreshold !== undefined &&
+            ov.secondaryMemorizeThreshold > ov.memorizeThreshold
+          ) {
+            throw new Error(
+              `watchChats[${chat.name || chat.chatId}].memberThresholds[${uid}].secondaryMemorizeThreshold 不能大于 memorizeThreshold`,
+            );
+          }
+        }
+      }
+    }
+    if (s.media?.cacheRetentionDays !== undefined) {
+      const days = s.media.cacheRetentionDays;
+      if (!Number.isFinite(days) || days < 1) {
+        throw new Error('settings.json 中的 media.cacheRetentionDays 必须是 >= 1 的数字');
+      }
     }
     if (s.memory) {
       const high = s.memory.memorizeThreshold;
