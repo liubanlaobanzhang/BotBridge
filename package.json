@@ -1,6 +1,6 @@
 {
   "name": "gemini-wechat-bot",
-  "version": "1.0.0",
+  "version": "0.1.0-rc.1",
   "description": "Gemini 微信群聊互动机器人 (AgentWechat wx CLI + agy CLI + Web UI Dashboard)",
   "private": true,
   "type": "module",
