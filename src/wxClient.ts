@@ -13,6 +13,8 @@ import type { WxChatSummary, WxMe, WxMessage, WxWatchEvent } from './types.js';
 
 export interface IncomingWxEvent {
   cursor?: string;
+  kind?: string;
+  change?: string;
   threadId: string;
   messageId: string;
   direction: string;
@@ -487,15 +489,40 @@ export class WxClient {
     const rawPath = path.join(mediaDir, `${safeStem}.raw`);
 
     try {
-      const res = await this.execWxJson<{
+      const fetchMedia = () =>
+        this.execWxJson<{
+          state?: string;
+          contentType?: string;
+          filename?: string | null;
+          output?: string;
+        }>(
+          ['messages', 'media', threadId, messageId, '--output', rawPath, '--wait', String(waitSec)],
+          (waitSec + 15) * 1000,
+        );
+
+      let res: {
         state?: string;
         contentType?: string;
         filename?: string | null;
         output?: string;
-      }>(
-        ['messages', 'media', threadId, messageId, '--output', rawPath, '--wait', String(waitSec)],
-        (waitSec + 15) * 1000,
-      );
+      };
+      try {
+        res = await fetchMedia();
+      } catch (firstErr) {
+        const msg = (firstErr as Error).message || '';
+        const shouldRetry =
+          kind === 'file' || /media_source_changed|409 Conflict|retryable":true/i.test(msg);
+        if (!shouldRetry) throw firstErr;
+        if (fs.existsSync(rawPath)) {
+          try {
+            fs.unlinkSync(rawPath);
+          } catch {
+            // ignore
+          }
+        }
+        await new Promise((r) => setTimeout(r, 1500));
+        res = await fetchMedia();
+      }
 
       if (!fs.existsSync(rawPath)) {
         return null;
@@ -655,31 +682,17 @@ export class WxClient {
       buffer = lines.pop() ?? '';
 
       for (const rawLine of lines) {
-        const line = rawLine.trim();
-        if (!line) continue;
-        try {
-          const parsed = JSON.parse(line) as WxWatchEvent;
-          const ev = parsed.event ?? parsed;
-          if (ev.cursor) {
-            try {
-              fs.writeFileSync(cursorFile, String(ev.cursor), 'utf-8');
-            } catch {
-              // ignore cursor write errors
-            }
+        const parsed = WxClient.parseWatchEventLine(rawLine);
+        if (!parsed) continue;
+        if (parsed.cursor) {
+          try {
+            fs.writeFileSync(cursorFile, parsed.cursor, 'utf-8');
+          } catch {
+            // ignore cursor write errors
           }
-          const kind = ev.kind;
-          const data = ev.data;
-          if (kind === 'message.committed' && data?.threadId && data?.messageId) {
-            onEvent({
-              cursor: ev.cursor,
-              threadId: data.threadId,
-              messageId: data.messageId,
-              direction: data.direction ?? 'incoming',
-              origin: data.origin,
-            });
-          }
-        } catch {
-          // Ignore non-JSON heartbeat/progress lines
+        }
+        if (parsed.incoming) {
+          onEvent(parsed.incoming);
         }
       }
     });
@@ -708,6 +721,49 @@ export class WxClient {
         this.spawnWatcher(onEvent);
       }, delay);
     });
+  }
+
+  static parseWatchEventLine(
+    rawLine: string,
+  ): { cursor?: string; incoming?: IncomingWxEvent } | null {
+    const line = rawLine.trim();
+    if (!line) return null;
+    try {
+      const parsed = JSON.parse(line) as WxWatchEvent;
+      const ev = parsed.event ?? parsed;
+      const cursor = ev.cursor ? String(ev.cursor) : undefined;
+      const kind = ev.kind;
+      const data = ev.data;
+      const isCommitted = kind === 'message.committed';
+      const isFileUploadCompleted =
+        kind === 'message.updated' && data?.change === 'file_upload_completed';
+
+      if ((isCommitted || isFileUploadCompleted) && data?.threadId && data?.messageId) {
+        return {
+          cursor,
+          incoming: {
+            cursor,
+            kind,
+            change: data.change,
+            threadId: data.threadId,
+            messageId: data.messageId,
+            direction: data.direction ?? 'incoming',
+            origin: data.origin,
+          },
+        };
+      }
+      return cursor ? { cursor } : null;
+    } catch {
+      // Ignore non-JSON heartbeat/progress lines
+      return null;
+    }
+  }
+
+  static isUploadingFilePlaceholder(msg: WxMessage): boolean {
+    if (msg.type !== 49) return false;
+    if (msg.appMessageType === 74) return true;
+    const body = (msg.body ?? '').trim();
+    return /^\[File uploading\]/i.test(body);
   }
 
   static formatMessageContent(msg: WxMessage, resolvedQuoteSenderName?: string): string {
@@ -739,7 +795,7 @@ export class WxClient {
           parts.push('[表情包]');
           break;
         case 49:
-          parts.push('[卡片/文件消息]');
+          parts.push(msg.appMessageType === 6 ? '[文件]' : '[卡片/文件消息]');
           break;
         case 10000:
           parts.push('[系统提示]');
