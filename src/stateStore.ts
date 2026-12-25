@@ -71,6 +71,7 @@ export class StateStore {
   private botUsage: BotUsageStats = emptyUsage();
   private sessions = new Map<string, ChatSessionState>();
   private historyCache = new Map<string, HistoryRecord[]>();
+  private historyMtime = new Map<string, number>();
 
   constructor(rootDir: string) {
     this.dataDir = path.join(rootDir, 'data');
@@ -317,21 +318,27 @@ export class StateStore {
   }
 
   private loadHistory(chatId: string): HistoryRecord[] {
-    const cached = this.historyCache.get(chatId);
-    if (cached) return cached;
     const filePath = this.getHistoryFilePath(chatId);
     if (!fs.existsSync(filePath)) {
       this.historyCache.set(chatId, []);
+      this.historyMtime.delete(chatId);
       return [];
     }
     try {
+      const stat = fs.statSync(filePath);
+      const cached = this.historyCache.get(chatId);
+      if (cached && this.historyMtime.get(chatId) === stat.mtimeMs) {
+        return cached;
+      }
       const raw = fs.readFileSync(filePath, 'utf-8');
       const list = JSON.parse(raw) as HistoryRecord[];
       const valid = Array.isArray(list) ? list : [];
       this.historyCache.set(chatId, valid);
+      this.historyMtime.set(chatId, stat.mtimeMs);
       return valid;
     } catch {
       this.historyCache.set(chatId, []);
+      this.historyMtime.delete(chatId);
       return [];
     }
   }
@@ -345,7 +352,13 @@ export class StateStore {
     const cutoff = Date.now() - retentionHours * 3600 * 1000;
     const pruned = list.filter((r) => r.timestamp >= cutoff);
     this.historyCache.set(record.chatId, pruned);
-    fs.writeFileSync(this.getHistoryFilePath(record.chatId), JSON.stringify(pruned, null, 2), 'utf-8');
+    const filePath = this.getHistoryFilePath(record.chatId);
+    fs.writeFileSync(filePath, JSON.stringify(pruned, null, 2), 'utf-8');
+    try {
+      this.historyMtime.set(record.chatId, fs.statSync(filePath).mtimeMs);
+    } catch {
+      this.historyMtime.delete(record.chatId);
+    }
   }
 
   getRecentHistory(chatId: string, limit = 15): HistoryRecord[] {

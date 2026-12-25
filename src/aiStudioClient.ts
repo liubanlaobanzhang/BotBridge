@@ -104,7 +104,7 @@ export class AiStudioClient {
     let input: string | Array<Interactions.Content>;
     if (options.images && options.images.length > 0) {
       const parts: Array<Interactions.Content> = [{ type: 'text', text: options.prompt }];
-      for (const img of options.images.slice(0, 3)) {
+      for (const img of options.images) {
         if (!fs.existsSync(img.absolutePath)) continue;
         try {
           const buf = fs.readFileSync(img.absolutePath);

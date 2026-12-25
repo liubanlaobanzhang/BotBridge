@@ -2,11 +2,12 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { parentPort, threadId, workerData } from 'node:worker_threads';
 import type { AgyPromptResult } from './agyClient.js';
-import { AiStudioClient } from './aiStudioClient.js';
+import { AiStudioClient, type AiStudioImageAttachment } from './aiStudioClient.js';
 import { ConfigManager } from './config.js';
 import { GeminiDecisionClient } from './decisionClient.js';
 import { IdentityStore } from './identityStore.js';
 import { DiaryMemoryStore } from './memoryStore.js';
+import { resolveEffectiveMemoryThresholds } from './thresholdResolver.js';
 import type { HistoryRecord, LogLevel, MemoryEntry, MemoryTier, WatchChatConfig, WxMe } from './types.js';
 
 if (!parentPort) {
@@ -223,23 +224,52 @@ class MemoryWorkerRunner {
           return `[${formatTimeHms(r.timestamp)}] ${who}: ${r.text}`;
         });
 
+        const windowImages: AiStudioImageAttachment[] = [];
+        const seenImgPaths = new Set<string>();
+        for (const r of windowRecords) {
+          if (
+            r.mediaAbsolutePath &&
+            (r.mediaKind === 'image' || r.mediaKind === 'sticker') &&
+            !seenImgPaths.has(r.mediaAbsolutePath) &&
+            fs.existsSync(r.mediaAbsolutePath)
+          ) {
+            seenImgPaths.add(r.mediaAbsolutePath);
+            windowImages.push({
+              absolutePath: r.mediaAbsolutePath,
+              mimeType: r.mediaMimeType || 'image/png',
+            });
+          }
+        }
+
+        const incomingSenderIds = windowRecords
+          .filter((r) => r.direction !== 'outgoing')
+          .map((r) => r.senderId);
+        const effMemTh = resolveEffectiveMemoryThresholds(
+          chat,
+          incomingSenderIds,
+          memCfg.memorizeThreshold ?? 0.67,
+          memCfg.secondaryMemorizeThreshold ?? 0.43,
+          this.me?.username,
+        );
+
         const contextText = [
           `会话类型：${chat.type === 'group' ? `微信群「${chat.name}」` : `私聊「${chat.name}」`}`,
-          `时间窗口：近 ${intervalSec} 秒内全部聊天记录（共 ${windowRecords.length} 条）`,
+          `时间窗口：近 ${intervalSec} 秒内全部聊天记录（共 ${windowRecords.length} 条${windowImages.length > 0 ? `，附带 ${windowImages.length} 张图片/表情包` : ''}）`,
           '',
           `【近 ${intervalSec} 秒全部聊天记录】`,
           transcriptLines.join('\n'),
         ].join('\n');
 
         try {
-          // 记忆巡检仅发送纯文本聊天记录，不上传图片
+          // 记忆巡检携带本窗口内所有图片/表情包
           const res = await this.decision.evaluate({
             contextText,
+            images: windowImages,
             askChimeIn: false,
             askWebSearch: false,
             askMemorize: true,
-            overrideMemorizeThreshold: memCfg.memorizeThreshold,
-            overrideSecondaryMemorizeThreshold: memCfg.secondaryMemorizeThreshold,
+            overrideMemorizeThreshold: effMemTh.memorizeThreshold,
+            overrideSecondaryMemorizeThreshold: effMemTh.secondaryMemorizeThreshold,
           });
           this.emitUsage('decision', {
             inputTokens: res.inputTokens ?? 0,
@@ -317,6 +347,26 @@ class MemoryWorkerRunner {
     const isSecondary = tier === 'secondary';
     const defaultTtlHours = Math.max(1, Number(memCfg.secondaryTtlHours ?? 72));
     const myNick = this.me?.nickname || '哈基米猫猫';
+    const useAiStudio = memCfg.autoExtractProvider !== 'agy_only' && this.aiStudio.isReady();
+    const extractImages: AiStudioImageAttachment[] = [];
+    const seenImgPaths = new Set<string>();
+    const imgIdxMap = new Map<string, number>();
+    for (const r of windowRecords) {
+      if (
+        r.mediaAbsolutePath &&
+        (r.mediaKind === 'image' || r.mediaKind === 'sticker') &&
+        !seenImgPaths.has(r.mediaAbsolutePath) &&
+        fs.existsSync(r.mediaAbsolutePath)
+      ) {
+        seenImgPaths.add(r.mediaAbsolutePath);
+        extractImages.push({
+          absolutePath: r.mediaAbsolutePath,
+          mimeType: r.mediaMimeType || 'image/png',
+        });
+        imgIdxMap.set(r.mediaAbsolutePath, extractImages.length);
+      }
+    }
+
     const transcript = windowRecords
       .map((r) => {
         if (r.direction !== 'outgoing') {
@@ -326,7 +376,16 @@ class MemoryWorkerRunner {
           r.direction === 'outgoing'
             ? `我(${myNick})`
             : this.identityStore.formatDisplayName(r.senderId, r.senderName);
-        return `[${formatTimeHms(r.timestamp)}] ${who}: ${r.text}`;
+        let note = '';
+        if (r.mediaAbsolutePath && (r.mediaKind === 'image' || r.mediaKind === 'sticker') && imgIdxMap.has(r.mediaAbsolutePath)) {
+          const label = r.mediaKind === 'sticker' ? '表情包' : '图片';
+          note = useAiStudio
+            ? ` [附图 #${imgIdxMap.get(r.mediaAbsolutePath)} ${label}]`
+            : r.mediaRelativePath
+              ? `（${label}文件位于沙箱目录 ${r.mediaRelativePath}，请先查看）`
+              : '';
+        }
+        return `[${formatTimeHms(r.timestamp)}] ${who}: ${r.text}${note}`;
       })
       .join('\n');
 
@@ -372,8 +431,8 @@ class MemoryWorkerRunner {
 
     try {
       let rawText = '';
-      if (memCfg.autoExtractProvider !== 'agy_only' && this.aiStudio.isReady()) {
-        const res = await this.aiStudio.runPrompt({ prompt, timeoutSeconds: 30 });
+      if (useAiStudio) {
+        const res = await this.aiStudio.runPrompt({ prompt, images: extractImages, timeoutSeconds: 30 });
         this.emitUsage('aistudio', res.usage);
         rawText = res.response.trim();
       } else {

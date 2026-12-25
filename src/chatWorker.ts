@@ -13,7 +13,9 @@ import {
 import { DshClient } from './dshClient.js';
 import { BotLogger } from './logger.js';
 import { IdentityStore } from './identityStore.js';
+import { sanitizeOutboundGroundingLinks } from './linkSafety.js';
 import { DiaryMemoryStore } from './memoryStore.js';
+import { resolveEffectiveMemoryThresholds, resolveEffectiveThreshold } from './thresholdResolver.js';
 import type {
   BackendKind,
   ChatSessionState,
@@ -490,6 +492,13 @@ class ChatWorkerRunner {
     }
   }
 
+  private saveHistory(list: HistoryRecord[]): void {
+    this.historyCache = list;
+    const filePath = this.getHistoryFilePath();
+    fs.mkdirSync(path.dirname(filePath), { recursive: true });
+    fs.writeFileSync(filePath, JSON.stringify(list, null, 2), 'utf-8');
+  }
+
   private appendHistory(record: HistoryRecord): void {
     const list = this.loadHistory();
     if (list.some((r) => r.id === record.id)) return;
@@ -497,10 +506,114 @@ class ChatWorkerRunner {
     const retentionHours = this.config.getSettings().context.historyRetentionHours || 24;
     const cutoff = Date.now() - retentionHours * 3600 * 1000;
     const pruned = list.filter((r) => r.timestamp >= cutoff);
-    this.historyCache = pruned;
-    const filePath = this.getHistoryFilePath();
-    fs.mkdirSync(path.dirname(filePath), { recursive: true });
-    fs.writeFileSync(filePath, JSON.stringify(pruned, null, 2), 'utf-8');
+    this.saveHistory(pruned);
+  }
+
+  private async ensureHistoryRecordImages(records: HistoryRecord[]): Promise<void> {
+    const mediaCfg = this.config.getSettings().media;
+    if (mediaCfg && mediaCfg.enabled === false) return;
+    let mutated = false;
+    const seenIds = new Set<string>();
+    for (const r of records) {
+      if (!r || !r.id || seenIds.has(r.id)) continue;
+      seenIds.add(r.id);
+      const isImg = r.msgType === 3 && mediaCfg?.enableImages !== false;
+      const isSticker = r.msgType === 47 && mediaCfg?.enableStickers !== false;
+      if (!isImg && !isSticker) continue;
+      if (r.mediaAbsolutePath && fs.existsSync(r.mediaAbsolutePath)) continue;
+      const kind: 'image' | 'sticker' = isSticker ? 'sticker' : 'image';
+      try {
+        const downloaded = await this.callHost<{
+          kind: 'sticker' | 'image' | 'voice' | 'file';
+          absolutePath: string;
+          relativePath: string;
+          contentType: string;
+          filename?: string;
+        } | null>('download_media', {
+          threadId: this.chatCfg.chatId,
+          messageId: r.id,
+          kind,
+        });
+        if (downloaded && downloaded.absolutePath && fs.existsSync(downloaded.absolutePath)) {
+          r.mediaKind = downloaded.kind;
+          r.mediaRelativePath = downloaded.relativePath;
+          r.mediaAbsolutePath = downloaded.absolutePath;
+          r.mediaMimeType = downloaded.contentType;
+          r.mediaFilename = downloaded.filename;
+          mutated = true;
+        }
+      } catch {
+        // ignore backfill failure for expired/deleted wx media
+      }
+    }
+    if (mutated && this.historyCache) {
+      this.saveHistory(this.historyCache);
+    }
+  }
+
+  private async ensureBatchImages(batch: PendingBatchItem[]): Promise<void> {
+    const mediaCfg = this.config.getSettings().media;
+    if (mediaCfg && mediaCfg.enabled === false) return;
+    for (const item of batch) {
+      const needMain =
+        (item.message.type === 3 && mediaCfg?.enableImages !== false) ||
+        (item.message.type === 47 && mediaCfg?.enableStickers !== false);
+      if (needMain && (!item.mediaAbsolutePath || !fs.existsSync(item.mediaAbsolutePath))) {
+        const mediaInfo = await this.prepareIncomingMedia(item.message, item.senderName);
+        if (mediaInfo && !mediaInfo.blockedExecutable) {
+          item.mediaKind = mediaInfo.kind;
+          item.mediaRelativePath = mediaInfo.relativePath;
+          item.mediaAbsolutePath = mediaInfo.absolutePath;
+          item.mediaMimeType = mediaInfo.contentType;
+          item.mediaFilename = mediaInfo.filename;
+        }
+      }
+      if (
+        item.message.quote &&
+        (!item.quotedMediaAbsolutePath || !fs.existsSync(item.quotedMediaAbsolutePath)) &&
+        !item.quotedMediaTranscript &&
+        !item.quotedMediaBlockedExecutable
+      ) {
+        const quotedInfo = await this.prepareQuotedMedia(item.message, item.senderName);
+        if (quotedInfo) {
+          item.quotedMediaKind = quotedInfo.kind;
+          item.quotedMediaRelativePath = quotedInfo.relativePath || undefined;
+          item.quotedMediaAbsolutePath = quotedInfo.absolutePath || undefined;
+          item.quotedMediaMimeType = quotedInfo.contentType;
+          item.quotedMediaFilename = quotedInfo.filename;
+          item.quotedMediaTranscript = quotedInfo.transcript;
+          item.quotedMediaBlockedExecutable = quotedInfo.blockedExecutable;
+        }
+      }
+    }
+  }
+
+  private collectVisualAttachments(
+    items: PendingBatchItem[],
+    historyRecords: HistoryRecord[] = [],
+  ): AiStudioImageAttachment[] {
+    const out: AiStudioImageAttachment[] = [];
+    const seen = new Set<string>();
+    const pushIfValid = (absPath?: string, mimeType?: string) => {
+      if (!absPath || seen.has(absPath)) return;
+      if (!fs.existsSync(absPath)) return;
+      seen.add(absPath);
+      out.push({ absolutePath: absPath, mimeType: mimeType || 'image/png' });
+    };
+    for (const r of historyRecords) {
+      if (r.mediaKind === 'image' || r.mediaKind === 'sticker') {
+        pushIfValid(r.mediaAbsolutePath, r.mediaMimeType);
+      }
+    }
+    for (const i of items) {
+      if (i.mediaKind === 'image' || i.mediaKind === 'sticker') {
+        pushIfValid(i.mediaAbsolutePath, i.mediaMimeType);
+      }
+      if (i.quotedMediaKind === 'image' || i.quotedMediaKind === 'sticker') {
+        pushIfValid(i.quotedMediaAbsolutePath, i.quotedMediaMimeType);
+      }
+    }
+    return out;
   }
 
   private getRecentHistory(limit = 15): HistoryRecord[] {
@@ -957,7 +1070,9 @@ class ChatWorkerRunner {
   ): Promise<void> {
     const replyStartedAt = Date.now();
     const { modelOverride, effortOverride } = this.getEffectiveModelAndEffort();
-    const prompt = this.buildMainPrompt(batch, options.mode, options.needWebSearch, true);
+    await this.ensureBatchImages(batch);
+    const built = await this.buildMainPromptWithImages(batch, options.mode, options.needWebSearch, true, false, 'agy');
+    const prompt = built.prompt;
     const sandboxDir = this.agy.ensureSandboxDir();
     const sandboxBefore = snapshotSandboxFiles(sandboxDir);
     this.emitLog(
@@ -986,9 +1101,25 @@ class ChatWorkerRunner {
         );
       }
 
-      const replyText = (res.response || '').trim();
+      let replyText = (res.response || '').trim();
       if (!replyText) {
         this.emitLog('warn', '并发快反副槽位返回空回复，已跳过发送');
+        return;
+      }
+
+      const linkSafe = await sanitizeOutboundGroundingLinks(replyText, this.config.getSettings(), {
+        logger: (lvl, summary, detail) => this.emitLog(lvl, summary, detail),
+      });
+      replyText = linkSafe.text;
+      for (const a of linkSafe.blockedAlerts) {
+        this.emitSecurityAlert(
+          'unsafe_link_blocked',
+          `已拦截不安全外链: ${a.url}（${a.reason}）`,
+          { detail: `原始跳转: ${a.originalUrl}` },
+        );
+      }
+      if (!replyText) {
+        this.emitLog('warn', '并发快反副槽位外链清洗后回复为空，已跳过发送');
         return;
       }
 
@@ -1110,6 +1241,8 @@ class ChatWorkerRunner {
     const inActiveWindow = this.isInActiveWindow(now);
     const isGroupActive = inActiveWindow && this.session.chimeInCount < maxChimeIns;
     const shouldInspectMedia = this.chatCfg.type === 'direct' || isMention || isGroupActive;
+    // 无论是否处于群聊活跃窗口或被 @，只要收到图片/表情包都立即下载缓存，供后续上下文与记忆使用
+    const isImageOrSticker = msg.type === 3 || msg.type === 47;
 
     let mediaKind: 'sticker' | 'image' | 'voice' | 'file' | undefined;
     let mediaRelativePath: string | undefined;
@@ -1124,7 +1257,7 @@ class ChatWorkerRunner {
     let quotedMediaTranscript: string | undefined;
     let quotedMediaBlockedExecutable: boolean | undefined;
 
-    if (shouldInspectMedia) {
+    if (shouldInspectMedia || isImageOrSticker) {
       const mediaInfo = await this.prepareIncomingMedia(msg, senderName);
       if (mediaInfo) {
         if (mediaInfo.blockedExecutable) {
@@ -1142,18 +1275,18 @@ class ChatWorkerRunner {
           }
         }
       }
+    }
 
-      if (msg.quote) {
-        const quotedInfo = await this.prepareQuotedMedia(msg, senderName);
-        if (quotedInfo) {
-          quotedMediaKind = quotedInfo.kind;
-          quotedMediaRelativePath = quotedInfo.relativePath || undefined;
-          quotedMediaAbsolutePath = quotedInfo.absolutePath || undefined;
-          quotedMediaMimeType = quotedInfo.contentType;
-          quotedMediaFilename = quotedInfo.filename;
-          quotedMediaTranscript = quotedInfo.transcript;
-          quotedMediaBlockedExecutable = quotedInfo.blockedExecutable;
-        }
+    if (msg.quote) {
+      const quotedInfo = await this.prepareQuotedMedia(msg, senderName, !shouldInspectMedia);
+      if (quotedInfo) {
+        quotedMediaKind = quotedInfo.kind;
+        quotedMediaRelativePath = quotedInfo.relativePath || undefined;
+        quotedMediaAbsolutePath = quotedInfo.absolutePath || undefined;
+        quotedMediaMimeType = quotedInfo.contentType;
+        quotedMediaFilename = quotedInfo.filename;
+        quotedMediaTranscript = quotedInfo.transcript;
+        quotedMediaBlockedExecutable = quotedInfo.blockedExecutable;
       }
     }
 
@@ -1177,6 +1310,11 @@ class ChatWorkerRunner {
       text: formattedText,
       timestamp: ts,
       isMentionSelf: isMention,
+      mediaKind,
+      mediaRelativePath,
+      mediaAbsolutePath,
+      mediaMimeType,
+      mediaFilename,
     });
 
     this.emitLog(
@@ -1327,6 +1465,7 @@ class ChatWorkerRunner {
   private async prepareQuotedMedia(
     msg: WxMessage,
     senderName?: string,
+    imagesOnly = false,
   ): Promise<{
     kind: 'sticker' | 'image' | 'voice' | 'file';
     relativePath: string;
@@ -1415,6 +1554,7 @@ class ChatWorkerRunner {
     }
 
     if (!kind) return null;
+    if (imagesOnly && kind !== 'image' && kind !== 'sticker') return null;
 
     const downloaded = await this.callHost<{
       kind: 'sticker' | 'image' | 'voice' | 'file';
@@ -1544,14 +1684,51 @@ class ChatWorkerRunner {
     const settings = this.config.getSettings();
     const dCfg = settings.decision;
     const askWebSearch = dCfg?.enableWebSearchDecision !== false;
-    const askMemorize = allowInlineMemorize && this.isMemoryEnabled();
+    const askMemorizeInline = allowInlineMemorize && this.isMemoryEnabled();
+    const includeImagesInChimeDecision = dCfg?.includeImages === true;
+    // 若未开启接话 Decision 传图，则把 @ 触发的记忆判定拆出异步带图执行，不拖慢接话/联网响应
+    const deferMemorizeWithImages = askMemorizeInline && !includeImagesInChimeDecision;
+    const askMemorize = askMemorizeInline && !deferMemorizeWithImages;
     const isStrictDecisionOnly = decisionMode === 'late_night_patrol' || decisionMode === 'periodic';
-    const overrideChimeInThreshold =
+
+    const senderIds = newItems.map((i) => i.message.senderId);
+    const baseChimeThreshold =
       decisionMode === 'late_night_patrol'
         ? settings.lateNight?.chimeInThreshold ?? dCfg?.chimeInThreshold ?? 0.55
         : decisionMode === 'periodic'
-          ? this.chatCfg.periodicChimeInThreshold ?? settings.periodicChimeIn?.threshold
-          : undefined;
+          ? this.chatCfg.periodicChimeInThreshold ?? settings.periodicChimeIn?.threshold ?? dCfg?.chimeInThreshold ?? 0.6
+          : dCfg?.chimeInThreshold ?? 0.6;
+    const chimeThresholdField =
+      decisionMode === 'late_night_patrol'
+        ? 'lateNightChimeInThreshold'
+        : decisionMode === 'periodic'
+          ? 'periodicChimeInThreshold'
+          : 'chimeInThreshold';
+    const overrideChimeInThreshold = resolveEffectiveThreshold(
+      this.chatCfg,
+      senderIds,
+      chimeThresholdField,
+      baseChimeThreshold,
+      this.me?.username,
+    );
+    const overrideWebSearchThreshold = resolveEffectiveThreshold(
+      this.chatCfg,
+      senderIds,
+      'webSearchThreshold',
+      dCfg?.webSearchThreshold ?? 0.65,
+      this.me?.username,
+    );
+    const effMemTh = resolveEffectiveMemoryThresholds(
+      this.chatCfg,
+      senderIds,
+      settings.memory?.memorizeThreshold ?? 0.67,
+      settings.memory?.secondaryMemorizeThreshold ?? 0.43,
+      this.me?.username,
+    );
+
+    if (deferMemorizeWithImages && this.decision.isReady()) {
+      void this.evaluateAndExtractInlineMemoryAsync(newItems);
+    }
 
     if (this.decision.isReady() && (askChimeIn || askWebSearch || askMemorize)) {
       const recentLimit = this.chatCfg.recentContextMessages ?? 10;
@@ -1593,17 +1770,23 @@ class ChatWorkerRunner {
       ].join('\n');
 
       try {
-        // Decision 仅发送文本上下文，不上传任何图片；非 @ 消息由独立 memoryWorker 定时扫描，@ 触发保留即时记忆判断
+        let decisionImages: AiStudioImageAttachment[] | undefined;
+        if (includeImagesInChimeDecision) {
+          await this.ensureHistoryRecordImages(recent);
+          await this.ensureBatchImages(newItems);
+          decisionImages = this.collectVisualAttachments(newItems, recent);
+        }
+
         const res = await this.callDecisionEvaluate({
           contextText,
+          images: decisionImages,
           askChimeIn,
           askWebSearch,
           askMemorize,
           overrideChimeInThreshold,
-          overrideMemorizeThreshold: askMemorize ? settings.memory?.memorizeThreshold : undefined,
-          overrideSecondaryMemorizeThreshold: askMemorize
-            ? settings.memory?.secondaryMemorizeThreshold
-            : undefined,
+          overrideWebSearchThreshold,
+          overrideMemorizeThreshold: askMemorize ? effMemTh.memorizeThreshold : undefined,
+          overrideSecondaryMemorizeThreshold: askMemorize ? effMemTh.secondaryMemorizeThreshold : undefined,
         });
         this.emitUsage('decision', {
           inputTokens: res.inputTokens ?? 0,
@@ -1740,16 +1923,103 @@ class ChatWorkerRunner {
     }
   }
 
+  private async evaluateAndExtractInlineMemoryAsync(newItems: PendingBatchItem[]): Promise<void> {
+    if (!this.isMemoryEnabled() || !this.decision.isReady() || newItems.length === 0) return;
+    try {
+      const settings = this.config.getSettings();
+      const recentLimit = this.chatCfg.recentContextMessages ?? 10;
+      const recent = this.getRecentHistory(recentLimit);
+      await this.ensureHistoryRecordImages(recent);
+      await this.ensureBatchImages(newItems);
+      const images = this.collectVisualAttachments(newItems, recent);
+      const senderIds = newItems.map((i) => i.message.senderId);
+      const effMemTh = resolveEffectiveMemoryThresholds(
+        this.chatCfg,
+        senderIds,
+        settings.memory?.memorizeThreshold ?? 0.67,
+        settings.memory?.secondaryMemorizeThreshold ?? 0.43,
+        this.me?.username,
+      );
+      const recentLines = recent
+        .map((r) => `${r.direction === 'outgoing' ? '我(猫猫)' : r.senderName}: ${r.text}`)
+        .join('\n');
+      const newLines = newItems.map((i) => `${i.senderName}: ${i.formattedText}`).join('\n');
+      const contextText = [
+        `会话类型：${this.chatCfg.type === 'group' ? `微信群「${this.chatCfg.name}」（@ 触发记忆评估）` : `私聊「${this.chatCfg.name}」`}`,
+        '',
+        '【近期聊天记录】',
+        recentLines || '（暂无）',
+        '',
+        '【刚刚收到的新消息】',
+        newLines,
+      ].join('\n');
+
+      const res = await this.callDecisionEvaluate({
+        contextText,
+        images,
+        askChimeIn: false,
+        askWebSearch: false,
+        askMemorize: true,
+        overrideMemorizeThreshold: effMemTh.memorizeThreshold,
+        overrideSecondaryMemorizeThreshold: effMemTh.secondaryMemorizeThreshold,
+      });
+      this.emitUsage('decision', {
+        inputTokens: res.inputTokens ?? 0,
+        durationMs: res.durationMs,
+      });
+      const actionLabel =
+        res.memoryTier === 'long_term'
+          ? '后台归档长期记忆(diary.md)'
+          : res.memoryTier === 'secondary'
+            ? '后台归档二级记忆'
+            : '忽略';
+      this.emitLog(
+        'decision',
+        `[记忆评估 | ${res.model} | ${res.durationMs}ms] 记忆概率 ${((res.memorizeProb ?? 0) * 100).toFixed(1)}%${images.length > 0 ? ` | 附图 ${images.length} 张` : ''} → ${actionLabel}`,
+        res,
+      );
+      if (res.shouldMemorize && (res.memoryTier === 'long_term' || res.memoryTier === 'secondary')) {
+        await this.extractAndSaveMemoryAsync(newItems, res.memoryTier, images);
+      }
+    } catch (err) {
+      this.emitLog('warn', `异步记忆评估失败: ${(err as Error).message}`);
+    }
+  }
+
   private async extractAndSaveMemoryAsync(
     newItems: PendingBatchItem[],
     tier: MemoryTier = 'long_term',
+    preloadedImages?: AiStudioImageAttachment[],
   ): Promise<void> {
     if (!this.isMemoryEnabled() || newItems.length === 0) return;
     const memCfg = this.config.getSettings().memory!;
     const isSecondary = tier === 'secondary';
     const defaultTtlHours = Math.max(1, Number(memCfg.secondaryTtlHours ?? 72));
+    const useAiStudio = memCfg.autoExtractProvider !== 'agy_only' && this.aiStudio.isReady();
+    const images = preloadedImages ?? this.collectVisualAttachments(newItems);
+    const imgIdxMap = new Map<string, number>();
+    images.forEach((img, idx) => imgIdxMap.set(img.absolutePath, idx + 1));
     const newLines = newItems
-      .map((i) => `${this.identityStore.formatDisplayName(i.message.senderId, i.senderName)}: ${i.formattedText}`)
+      .map((i) => {
+        const notes: string[] = [];
+        if (i.mediaAbsolutePath && (i.mediaKind === 'image' || i.mediaKind === 'sticker')) {
+          const label = i.mediaKind === 'sticker' ? '表情包' : '图片';
+          if (useAiStudio && imgIdxMap.has(i.mediaAbsolutePath)) {
+            notes.push(`[附图 #${imgIdxMap.get(i.mediaAbsolutePath)} ${label}]`);
+          } else if (i.mediaRelativePath) {
+            notes.push(`（${label}文件位于沙箱目录 ${i.mediaRelativePath}，请先查看）`);
+          }
+        }
+        if (i.quotedMediaAbsolutePath && (i.quotedMediaKind === 'image' || i.quotedMediaKind === 'sticker')) {
+          const label = i.quotedMediaKind === 'sticker' ? '表情包' : '图片';
+          if (useAiStudio && imgIdxMap.has(i.quotedMediaAbsolutePath)) {
+            notes.push(`[附图 #${imgIdxMap.get(i.quotedMediaAbsolutePath)} 引用${label}]`);
+          } else if (i.quotedMediaRelativePath) {
+            notes.push(`（引用的${label}文件位于沙箱目录 ${i.quotedMediaRelativePath}，请先查看）`);
+          }
+        }
+        return `${this.identityStore.formatDisplayName(i.message.senderId, i.senderName)}: ${i.formattedText}${notes.length ? ' ' + notes.join(' ') : ''}`;
+      })
       .join('\n');
     const existingChatLt = this.memoryStore.getCoreMemories(this.chatCfg.chatId, 10, 'long_term');
     const existingChatSec = this.memoryStore.getCoreMemories(this.chatCfg.chatId, 6, 'secondary');
@@ -1794,8 +2064,8 @@ class ChatWorkerRunner {
 
     try {
       let rawText = '';
-      if (memCfg.autoExtractProvider !== 'agy_only' && this.aiStudio.isReady()) {
-        const res = await this.aiStudio.runPrompt({ prompt, timeoutSeconds: 30 });
+      if (useAiStudio) {
+        const res = await this.aiStudio.runPrompt({ prompt, images, timeoutSeconds: 30 });
         this.emitUsage('aistudio', res.usage);
         rawText = res.response.trim();
       } else {
@@ -1914,42 +2184,166 @@ class ChatWorkerRunner {
     }
   }
 
-  private buildMainPrompt(
+  private getBackgroundRecords(
     batch: PendingBatchItem[],
     mode: 'direct' | 'mention' | 'chime_in',
-    needWebSearch?: boolean,
-    forceFirstTurn = false,
-    appendedWhileGenerating = false,
-  ): string {
-    const activeBackend = this.activeBackend;
+    forceFirstTurn: boolean,
+  ): HistoryRecord[] {
+    const ctxCfg = this.config.getSettings().context;
+    const batchIds = new Set(batch.map((b) => b.message.id));
+    if (this.chatCfg.type === 'group') {
+      const targetBgCount =
+        mode === 'mention'
+          ? Math.max(0, Number(ctxCfg.mentionContextMessages ?? 8))
+          : Math.max(0, Number(ctxCfg.groupBackgroundMessages ?? 6));
+      if (targetBgCount <= 0) return [];
+      const recentFetchLimit = Math.max(
+        this.chatCfg.recentContextMessages ?? 10,
+        targetBgCount + batch.length + 4,
+      );
+      const recent = this.getRecentHistory(recentFetchLimit);
+      return recent.filter((r) => !batchIds.has(r.id)).slice(-targetBgCount);
+    }
+    if (forceFirstTurn) {
+      const directFastBg = Math.max(0, Number(ctxCfg.fastReplyDirectContextMessages ?? 6));
+      if (directFastBg <= 0) return [];
+      const recent = this.getRecentHistory(directFastBg + batch.length + 2);
+      return recent.filter((r) => !batchIds.has(r.id)).slice(-directFastBg);
+    }
+    return [];
+  }
+
+  private getQuoteContextSlices(
+    batch: PendingBatchItem[],
+    beforeCount: number,
+    afterCount: number,
+  ): Array<{ qIdx: number; start: number; end: number; slice: HistoryRecord[] }> {
+    const quotedItems = batch.filter((b) => b.message.quote);
+    if (quotedItems.length === 0) return [];
+    const history = this.loadHistory();
+    if (history.length === 0) return [];
+    const batchIds = new Set(batch.map((b) => b.message.id));
+    const slices: Array<{ qIdx: number; start: number; end: number; slice: HistoryRecord[] }> = [];
+    const seenQuoteIdx = new Set<number>();
+
+    for (const item of quotedItems) {
+      const q = item.message.quote!;
+      let qIdx = -1;
+      if (q.id) qIdx = history.findIndex((r) => r.id === q.id);
+      if (qIdx < 0 && q.serverId) {
+        qIdx = history.findIndex((r) => r.serverId === q.serverId || r.id === q.serverId);
+      }
+      if (qIdx < 0) {
+        const qText = String(q.body || q.text || q.embeddedText || '').trim();
+        if (qText.length >= 2) {
+          const needle = qText.slice(0, 40);
+          for (let i = history.length - 1; i >= 0; i--) {
+            const r = history[i];
+            if (batchIds.has(r.id)) continue;
+            if (q.senderId && r.senderId && r.senderId !== q.senderId) continue;
+            if (r.text === qText || r.text.includes(needle)) {
+              qIdx = i;
+              break;
+            }
+          }
+          if (qIdx < 0) {
+            for (let i = history.length - 1; i >= 0; i--) {
+              const r = history[i];
+              if (batchIds.has(r.id)) continue;
+              if (r.text === qText || r.text.includes(needle)) {
+                qIdx = i;
+                break;
+              }
+            }
+          }
+        }
+      }
+      if (qIdx < 0 || seenQuoteIdx.has(qIdx)) continue;
+      seenQuoteIdx.add(qIdx);
+      const start = Math.max(0, qIdx - beforeCount);
+      const end = Math.min(history.length, qIdx + 1 + afterCount);
+      slices.push({ qIdx, start, end, slice: history.slice(start, end) });
+    }
+    return slices;
+  }
+
+  private async buildMainPromptWithImages(
+    batch: PendingBatchItem[],
+    mode: 'direct' | 'mention' | 'chime_in',
+    needWebSearch: boolean | undefined,
+    forceFirstTurn: boolean,
+    appendedWhileGenerating: boolean,
+    targetBackend: BackendKind,
+  ): Promise<{ prompt: string; contextImages: AiStudioImageAttachment[] }> {
+    const ctxCfg = this.config.getSettings().context;
+    const background = this.getBackgroundRecords(batch, mode, forceFirstTurn);
+    const quoteSlices =
+      ctxCfg.enableQuoteContext !== false
+        ? this.getQuoteContextSlices(
+            batch,
+            Math.max(0, Number(ctxCfg.quoteContextBefore ?? 5)),
+            Math.max(0, Number(ctxCfg.quoteContextAfter ?? 5)),
+          )
+        : [];
+    const quoteRecords = quoteSlices.flatMap((s) => s.slice);
+    await this.ensureHistoryRecordImages([...background, ...quoteRecords]);
+
+    const contextImages: AiStudioImageAttachment[] = [];
+    const seenImgPaths = new Set<string>();
+    const imgIdxByPath = new Map<string, number>();
+    const registerImg = (absPath?: string, mimeType?: string): number | null => {
+      if (!absPath || !fs.existsSync(absPath)) return null;
+      if (seenImgPaths.has(absPath)) return imgIdxByPath.get(absPath) ?? null;
+      seenImgPaths.add(absPath);
+      contextImages.push({ absolutePath: absPath, mimeType: mimeType || 'image/png' });
+      const idx = contextImages.length;
+      imgIdxByPath.set(absPath, idx);
+      return idx;
+    };
+
+    const isInlineImageBackend = targetBackend === 'aistudio';
+    const formatHistoryMediaNote = (r: HistoryRecord): string => {
+      if (r.mediaKind !== 'image' && r.mediaKind !== 'sticker') return '';
+      const imgNum = registerImg(r.mediaAbsolutePath, r.mediaMimeType);
+      if (imgNum === null) return '';
+      const label = r.mediaKind === 'sticker' ? '表情包' : '图片';
+      if (isInlineImageBackend) {
+        return `（[附图 #${imgNum}] ${label}）`;
+      }
+      if (r.mediaRelativePath) {
+        return `（${label}文件位于当前沙箱目录的 ${r.mediaRelativePath}，请先读取查看）`;
+      }
+      return '';
+    };
+
     const hasSessionId =
-      activeBackend === 'dsh'
+      targetBackend === 'dsh'
         ? Boolean(this.session.dshSessionId)
-        : activeBackend === 'aistudio'
+        : targetBackend === 'aistudio'
           ? Boolean(this.session.aiStudioInteractionId)
           : Boolean(this.session.conversationId);
     const isFirstTurn =
-      forceFirstTurn || !hasSessionId || !this.session.initialized || this.session.backend !== activeBackend;
+      forceFirstTurn || !hasSessionId || !this.session.initialized || this.session.backend !== targetBackend;
     const myNick = this.me?.nickname || '哈基米猫猫';
     const blocks: string[] = [];
 
     if (isFirstTurn) {
       const settings = this.config.getSettings();
       const currentModel =
-        activeBackend === 'dsh'
+        targetBackend === 'dsh'
           ? settings.dshFallback?.model || 'deepseek-v4.1-flash'
-          : activeBackend === 'aistudio'
+          : targetBackend === 'aistudio'
             ? settings.aiStudio?.model || 'gemini-4-hydrogen'
             : settings.agy.model;
-      const persona = this.config.getPersonaPromptFor(activeBackend, currentModel);
-      if (activeBackend !== 'aistudio') {
+      const persona = this.config.getPersonaPromptFor(targetBackend, currentModel);
+      if (targetBackend !== 'aistudio') {
         blocks.push('=== 系统人设与行为准则 ===');
         blocks.push(persona);
         blocks.push('');
       }
       blocks.push('=== 当前会话环境 ===');
       blocks.push(`你在微信中的昵称是「${myNick}」。`);
-      blocks.push(`当前驱动你的底层模型是「${this.getActiveModelLabel(activeBackend)}」。`);
+      blocks.push(`当前驱动你的底层模型是「${this.getActiveModelLabel(targetBackend)}」。`);
       blocks.push(
         this.chatCfg.type === 'group'
           ? `你当前在微信群「${this.chatCfg.name}」中聊天。`
@@ -2019,63 +2413,45 @@ class ChatWorkerRunner {
       blocks.push('');
     }
 
-    const ctxCfg = this.config.getSettings().context;
-    const batchIds = new Set(batch.map((b) => b.message.id));
-
-    if (this.chatCfg.type === 'group') {
-      const targetBgCount =
-        mode === 'mention'
-          ? Math.max(0, Number(ctxCfg.mentionContextMessages ?? 8))
-          : Math.max(0, Number(ctxCfg.groupBackgroundMessages ?? 6));
-      if (targetBgCount > 0) {
-        const recentFetchLimit = Math.max(this.chatCfg.recentContextMessages ?? 10, targetBgCount + batch.length + 4);
-        const recent = this.getRecentHistory(recentFetchLimit);
-        const background = recent.filter((r) => !batchIds.has(r.id)).slice(-targetBgCount);
-        if (background.length > 0) {
-          blocks.push(
-            mode === 'mention'
-              ? `【群聊当前上下文消息（触发前最近 ${background.length} 条）】`
-              : `【群聊近期背景消息（最近 ${background.length} 条）】`,
-          );
-          for (const r of background) {
-            const who =
-              r.direction === 'outgoing'
-                ? `我(${myNick})`
-                : this.identityStore.formatDisplayName(r.senderId, r.senderName);
-            blocks.push(`${who}: ${r.text}`);
-          }
-          blocks.push('');
-        }
+    if (background.length > 0) {
+      blocks.push(
+        this.chatCfg.type === 'group'
+          ? mode === 'mention'
+            ? `【群聊当前上下文消息（触发前最近 ${background.length} 条）】`
+            : `【群聊近期背景消息（最近 ${background.length} 条）】`
+          : `【近期私聊上下文（最近 ${background.length} 条）】`,
+      );
+      for (const r of background) {
+        const who =
+          r.direction === 'outgoing'
+            ? `我(${myNick})`
+            : this.identityStore.formatDisplayName(r.senderId, r.senderName);
+        blocks.push(`${who}: ${r.text}${formatHistoryMediaNote(r)}`);
       }
-    } else if (forceFirstTurn) {
-      // 私聊走并发快反副槽位时，补充最近几条私聊上下文避免新进程缺乏前情
-      const directFastBg = Math.max(0, Number(ctxCfg.fastReplyDirectContextMessages ?? 6));
-      if (directFastBg > 0) {
-        const recent = this.getRecentHistory(directFastBg + batch.length + 2);
-        const background = recent.filter((r) => !batchIds.has(r.id)).slice(-directFastBg);
-        if (background.length > 0) {
-          blocks.push(`【近期私聊上下文（最近 ${background.length} 条）】`);
-          for (const r of background) {
-            const who =
-              r.direction === 'outgoing'
-                ? `我(${myNick})`
-                : this.identityStore.formatDisplayName(r.senderId, r.senderName);
-            blocks.push(`${who}: ${r.text}`);
-          }
-          blocks.push('');
-        }
-      }
+      blocks.push('');
     }
 
-    // 引用消息上下文展开：如果消息包含微信引用且开关开启，读取被引用消息前后各 N 条上下文
-    if (ctxCfg.enableQuoteContext !== false) {
-      const beforeCount = Math.max(0, Number(ctxCfg.quoteContextBefore ?? 5));
-      const afterCount = Math.max(0, Number(ctxCfg.quoteContextAfter ?? 5));
-      const quoteBlock = this.buildQuoteContextBlock(batch, myNick, beforeCount, afterCount);
-      if (quoteBlock) {
-        blocks.push(quoteBlock);
-        blocks.push('');
+    if (quoteSlices.length > 0) {
+      const sections: string[] = [];
+      for (const qs of quoteSlices) {
+        const lines: string[] = [
+          `【被引用消息的上下文（前 ${qs.qIdx - qs.start} 条 + 原消息 + 后 ${qs.end - 1 - qs.qIdx} 条）】`,
+        ];
+        for (let i = 0; i < qs.slice.length; i++) {
+          const absIdx = qs.start + i;
+          const r = qs.slice[i];
+          const who = r.direction === 'outgoing' ? `我(${myNick})` : r.senderName;
+          const mediaNote = formatHistoryMediaNote(r);
+          if (absIdx === qs.qIdx) {
+            lines.push(`>>> [被引用原消息] ${who}: ${r.text}${mediaNote}`);
+          } else {
+            lines.push(`${absIdx < qs.qIdx ? '[前文]' : '[后文]'} ${who}: ${r.text}${mediaNote}`);
+          }
+        }
+        sections.push(lines.join('\n'));
       }
+      blocks.push(sections.join('\n\n'));
+      blocks.push('');
     }
 
     if (mode === 'mention') blocks.push('【群友刚刚 @ 了你】');
@@ -2084,13 +2460,18 @@ class ChatWorkerRunner {
       blocks.push(`【${this.chatCfg.name} 在你刚才生成回复期间又补充发来以下消息（已打包附加到当前会话）】`);
     else blocks.push(`【${this.chatCfg.name} 刚刚发来私聊消息】`);
 
-    let hasVisualMedia = false;
     for (const item of batch) {
       const notes: string[] = [];
-      if (item.mediaRelativePath && (item.mediaKind === 'sticker' || item.mediaKind === 'image')) {
-        hasVisualMedia = true;
+      if (item.mediaAbsolutePath && (item.mediaKind === 'sticker' || item.mediaKind === 'image')) {
+        const imgNum = registerImg(item.mediaAbsolutePath, item.mediaMimeType);
         const label = item.mediaKind === 'sticker' ? '表情包' : '图片';
-        notes.push(`${label}文件位于当前沙箱目录的 ${item.mediaRelativePath}，请先读取查看其画面、文字与情绪`);
+        if (imgNum !== null) {
+          notes.push(
+            isInlineImageBackend
+              ? `[附图 #${imgNum}] ${label}`
+              : `${label}文件位于当前沙箱目录的 ${item.mediaRelativePath}，请先读取查看其画面、文字与情绪`,
+          );
+        }
       } else if (item.mediaRelativePath && item.mediaKind === 'file') {
         notes.push(
           `附件已下载至当前沙箱目录的 ${item.mediaRelativePath}，可在沙箱内读取或按要求修改保存（严禁运行任何脚本或可执行文件），修改后系统会自动以微信附件形式发回`,
@@ -2102,14 +2483,18 @@ class ChatWorkerRunner {
           `引用的附件${item.quotedMediaFilename ? ` (${item.quotedMediaFilename})` : ''}为可执行文件，已安全拦截严禁运行`,
         );
       } else if (
-        item.quotedMediaRelativePath &&
+        item.quotedMediaAbsolutePath &&
         (item.quotedMediaKind === 'sticker' || item.quotedMediaKind === 'image')
       ) {
-        hasVisualMedia = true;
+        const imgNum = registerImg(item.quotedMediaAbsolutePath, item.quotedMediaMimeType);
         const label = item.quotedMediaKind === 'sticker' ? '表情包' : '图片';
-        notes.push(
-          `引用的${label}已追溯下载至当前沙箱目录的 ${item.quotedMediaRelativePath}，请先读取查看其画面、文字与情绪`,
-        );
+        if (imgNum !== null) {
+          notes.push(
+            isInlineImageBackend
+              ? `[附图 #${imgNum}] 引用的${label}`
+              : `引用的${label}已追溯下载至当前沙箱目录的 ${item.quotedMediaRelativePath}，请先读取查看其画面、文字与情绪`,
+          );
+        }
       } else if (item.quotedMediaKind === 'voice' && item.quotedMediaTranscript) {
         notes.push(`引用的语音已追溯识别内容：${item.quotedMediaTranscript}`);
       } else if (item.quotedMediaRelativePath && item.quotedMediaKind === 'file') {
@@ -2126,8 +2511,12 @@ class ChatWorkerRunner {
       );
     }
     blocks.push('');
-    if (hasVisualMedia) {
-      blocks.push('注意：查看上述沙箱内的表情包/图片后，请自然地结合其内容回应，回复中严禁提及文件路径或“我读取/查看了文件”等字样。');
+    if (contextImages.length > 0) {
+      blocks.push(
+        isInlineImageBackend
+          ? '注意：请结合随附的图片/表情包内容自然回应，回复中严禁提及编号或“我查看了图片文件”等生硬字样。'
+          : '注意：查看上述沙箱内的表情包/图片后，请自然地结合其内容回应，回复中严禁提及文件路径或“我读取/查看了文件”等字样。',
+      );
     }
     if (needWebSearch === true) {
       blocks.push('【联网搜索指令】已判定本条消息需要最新或外部事实信息，请先联网搜索核实准确资料后再结合人设自然回复（严禁开启终端，回复保持简洁自然，不要堆砌生硬网址）。');
@@ -2135,88 +2524,7 @@ class ChatWorkerRunner {
       blocks.push('【联网搜索指令】本条无需联网搜索，请直接结合上下文与人设自然回复。');
     }
     blocks.push('请严格保持人设，直接输出要发送给微信的回复正文（不要带前缀、引号或额外解释）：');
-    return blocks.join('\n');
-  }
-
-  private buildQuoteContextBlock(
-    batch: PendingBatchItem[],
-    myNick: string,
-    beforeCount: number,
-    afterCount: number,
-  ): string | null {
-    const quotedItems = batch.filter((b) => b.message.quote);
-    if (quotedItems.length === 0) return null;
-
-    const history = this.loadHistory();
-    if (history.length === 0) return null;
-
-    const batchIds = new Set(batch.map((b) => b.message.id));
-    const sections: string[] = [];
-    const seenQuoteIdx = new Set<number>();
-
-    for (const item of quotedItems) {
-      const q = item.message.quote!;
-      let qIdx = -1;
-
-      // 1. 优先按消息 ID 精确匹配
-      if (q.id) {
-        qIdx = history.findIndex((r) => r.id === q.id);
-      }
-      if (qIdx < 0 && q.serverId) {
-        qIdx = history.findIndex((r) => r.serverId === q.serverId || r.id === q.serverId);
-      }
-
-      // 2. 按被引用正文 + 发送者从后往前兜底匹配
-      if (qIdx < 0) {
-        const qText = String(q.body || q.text || q.embeddedText || '').trim();
-        if (qText.length >= 2) {
-          const needle = qText.slice(0, 40);
-          for (let i = history.length - 1; i >= 0; i--) {
-            const r = history[i];
-            if (batchIds.has(r.id)) continue;
-            if (q.senderId && r.senderId && r.senderId !== q.senderId) continue;
-            if (r.text === qText || r.text.includes(needle)) {
-              qIdx = i;
-              break;
-            }
-          }
-          // 若带 senderId 未命中（例如引用了机器人自己或昵称/ID格式不同），放宽 senderId 再匹配一次
-          if (qIdx < 0) {
-            for (let i = history.length - 1; i >= 0; i--) {
-              const r = history[i];
-              if (batchIds.has(r.id)) continue;
-              if (r.text === qText || r.text.includes(needle)) {
-                qIdx = i;
-                break;
-              }
-            }
-          }
-        }
-      }
-
-      if (qIdx < 0 || seenQuoteIdx.has(qIdx)) continue;
-      seenQuoteIdx.add(qIdx);
-
-      const start = Math.max(0, qIdx - beforeCount);
-      const end = Math.min(history.length, qIdx + 1 + afterCount);
-      const slice = history.slice(start, end);
-      const lines: string[] = [
-        `【被引用消息的上下文（前 ${qIdx - start} 条 + 原消息 + 后 ${end - 1 - qIdx} 条）】`,
-      ];
-      for (let i = 0; i < slice.length; i++) {
-        const absIdx = start + i;
-        const r = slice[i];
-        const who = r.direction === 'outgoing' ? `我(${myNick})` : r.senderName;
-        if (absIdx === qIdx) {
-          lines.push(`>>> [被引用原消息] ${who}: ${r.text}`);
-        } else {
-          lines.push(`${absIdx < qIdx ? '[前文]' : '[后文]'} ${who}: ${r.text}`);
-        }
-      }
-      sections.push(lines.join('\n'));
-    }
-
-    return sections.length > 0 ? sections.join('\n\n') : null;
+    return { prompt: blocks.join('\n'), contextImages };
   }
 
   private async runModelTurn(
@@ -2224,6 +2532,7 @@ class ChatWorkerRunner {
     prompt: string,
     batch: PendingBatchItem[],
     needWebSearch?: boolean,
+    precollectedImages?: AiStudioImageAttachment[],
   ): Promise<{
     replyText: string;
     durationSeconds: number;
@@ -2239,21 +2548,8 @@ class ChatWorkerRunner {
       const settings = this.config.getSettings();
       const currentModel = modelOverride || settings.aiStudio?.model || 'gemini-4-hydrogen';
       const systemInstruction = this.config.getPersonaPromptFor('aistudio', currentModel);
-      const images: AiStudioImageAttachment[] = [];
-      for (const i of batch) {
-        if (i.mediaAbsolutePath && (i.mediaKind === 'sticker' || i.mediaKind === 'image')) {
-          images.push({
-            absolutePath: i.mediaAbsolutePath,
-            mimeType: i.mediaMimeType || 'image/png',
-          });
-        }
-        if (i.quotedMediaAbsolutePath && (i.quotedMediaKind === 'sticker' || i.quotedMediaKind === 'image')) {
-          images.push({
-            absolutePath: i.quotedMediaAbsolutePath,
-            mimeType: i.quotedMediaMimeType || 'image/png',
-          });
-        }
-      }
+      const images: AiStudioImageAttachment[] =
+        precollectedImages ?? this.collectVisualAttachments(batch);
 
       const mappedThinking =
         effortOverride === 'none'
@@ -2398,13 +2694,16 @@ class ChatWorkerRunner {
   ): Promise<boolean> {
     const replyStartedAt = Date.now();
     let activeBackend = this.activeBackend;
-    let prompt = this.buildMainPrompt(
+    await this.ensureBatchImages(batch);
+    let built = await this.buildMainPromptWithImages(
       batch,
       options.mode,
       options.needWebSearch,
       false,
       Boolean(options.appendedWhileGenerating),
+      activeBackend,
     );
+    let prompt = built.prompt;
     const sandboxDir = this.agy.ensureSandboxDir();
     const sandboxBefore =
       activeBackend === 'agy' ? snapshotSandboxFiles(sandboxDir) : null;
@@ -2419,7 +2718,7 @@ class ChatWorkerRunner {
     };
 
     try {
-      turnRes = await this.runModelTurn(activeBackend, prompt, batch, options.needWebSearch);
+      turnRes = await this.runModelTurn(activeBackend, prompt, batch, options.needWebSearch, built.contextImages);
     } catch (err) {
       if (err instanceof QuotaExhaustedError && activeBackend === 'agy') {
         const dshCfg = this.config.getSettings().dshFallback;
@@ -2443,8 +2742,9 @@ class ChatWorkerRunner {
           await this.handoffToBackend('dsh', false);
           port.postMessage({ type: 'quota_exhausted', chatId: this.chatCfg.chatId });
 
-          prompt = this.buildMainPrompt(batch, options.mode, options.needWebSearch);
-          turnRes = await this.runModelTurn('dsh', prompt, batch, options.needWebSearch);
+          built = await this.buildMainPromptWithImages(batch, options.mode, options.needWebSearch, false, false, 'dsh');
+          prompt = built.prompt;
+          turnRes = await this.runModelTurn('dsh', prompt, batch, options.needWebSearch, built.contextImages);
         } else {
           this.emitLog('error', `agy 额度耗尽且未启用 dshFallback: ${(err as Error).message}`);
           return false;
@@ -2458,17 +2758,34 @@ class ChatWorkerRunner {
           this.emitLog('compaction', '检测到上下文超限错误（已禁用上下文压缩），直接总结换新会话并重试');
           await this.rotateSessionWithSixHourSummary();
         }
-        prompt = this.buildMainPrompt(batch, options.mode, options.needWebSearch);
-        turnRes = await this.runModelTurn(activeBackend, prompt, batch, options.needWebSearch);
+        built = await this.buildMainPromptWithImages(batch, options.mode, options.needWebSearch, false, false, activeBackend);
+        prompt = built.prompt;
+        turnRes = await this.runModelTurn(activeBackend, prompt, batch, options.needWebSearch, built.contextImages);
       } else {
         this.emitLog('error', `${activeBackend} 生成回复失败: ${(err as Error).message}`);
         return false;
       }
     }
 
-    const replyText = turnRes.replyText;
+    let replyText = turnRes.replyText;
     if (!replyText) {
       this.emitLog('warn', `${activeBackend} 返回了空回复，已跳过发送`);
+      return false;
+    }
+
+    const linkSafe = await sanitizeOutboundGroundingLinks(replyText, this.config.getSettings(), {
+      logger: (lvl, summary, detail) => this.emitLog(lvl, summary, detail),
+    });
+    replyText = linkSafe.text;
+    for (const a of linkSafe.blockedAlerts) {
+      this.emitSecurityAlert(
+        'unsafe_link_blocked',
+        `已拦截不安全外链: ${a.url}（${a.reason}）`,
+        { detail: `原始跳转: ${a.originalUrl}` },
+      );
+    }
+    if (!replyText) {
+      this.emitLog('warn', `${activeBackend} 外链清洗后回复为空，已跳过发送`);
       return false;
     }
 

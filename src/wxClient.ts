@@ -331,6 +331,17 @@ export class WxClient {
     return map;
   }
 
+  async getGroupMembers(groupId: string, forceRefresh = false): Promise<Map<string, string>> {
+    const cached = this.memberCache.get(groupId);
+    const lastRefresh = this.memberCacheTs.get(groupId) || 0;
+    const isStale = Date.now() - lastRefresh > 5 * 60 * 1000;
+    if (!forceRefresh && cached && cached.size > 0 && !isStale) {
+      return new Map(cached);
+    }
+    const fresh = await this.refreshGroupMembers(groupId);
+    return new Map(fresh.size > 0 ? fresh : cached || new Map<string, string>());
+  }
+
   async resolveSenderName(threadId: string, senderId: string, fallbackName?: string): Promise<string> {
     if (fallbackName && fallbackName.trim() && fallbackName.trim() !== senderId) {
       const clean = fallbackName.trim();
@@ -428,6 +439,7 @@ export class WxClient {
   }
 
   private pruneMediaCache(mediaDir: string, maxFiles: number): void {
+    if (!Number.isFinite(maxFiles) || maxFiles <= 0) return;
     try {
       const entries = fs
         .readdirSync(mediaDir)

@@ -21,6 +21,7 @@ export interface DecisionEvalRequest {
   overrideProxyUrl?: string;
   overrideModel?: string;
   overrideChimeInThreshold?: number;
+  overrideWebSearchThreshold?: number;
   overrideMemorizeThreshold?: number;
   overrideSecondaryMemorizeThreshold?: number;
   disableRetries?: boolean;
@@ -123,7 +124,7 @@ export class GeminiDecisionClient {
     const model = this.getModelName(req.overrideModel);
     const proxyUrl = this.getProxyUrl(req.overrideProxyUrl);
     const chimeInThreshold = req.overrideChimeInThreshold ?? dCfg?.chimeInThreshold ?? 0.6;
-    const webSearchThreshold = dCfg?.webSearchThreshold ?? 0.65;
+    const webSearchThreshold = req.overrideWebSearchThreshold ?? dCfg?.webSearchThreshold ?? 0.65;
     const longTermThreshold = Math.max(
       0,
       Math.min(
@@ -155,7 +156,7 @@ export class GeminiDecisionClient {
     ];
 
     if (req.images && req.images.length > 0) {
-      for (const img of req.images.slice(0, 3)) {
+      for (const img of req.images) {
         if (!fs.existsSync(img.absolutePath)) continue;
         try {
           const buf = fs.readFileSync(img.absolutePath);
