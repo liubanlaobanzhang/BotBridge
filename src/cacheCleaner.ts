@@ -1,0 +1,163 @@
+import fs from 'node:fs';
+import path from 'node:path';
+
+export interface CacheCleanupResult {
+  deletedFiles: number;
+  deletedDirs: number;
+  freedBytes: number;
+}
+
+const MS_PER_DAY = 24 * 60 * 60 * 1000;
+
+/**
+ * 计算距离下一个本地时间 HH:mm:00.000 的毫秒数。
+ * 如果今天的 HH:mm 已过或正好等于当前时间，则指向明天的 HH:mm。
+ */
+export function msUntilNextLocalTime(hour: number, minute: number, now = new Date()): number {
+  const target = new Date(
+    now.getFullYear(),
+    now.getMonth(),
+    now.getDate(),
+    hour,
+    minute,
+    0,
+    0,
+  );
+  if (target.getTime() <= now.getTime()) {
+    target.setDate(target.getDate() + 1);
+  }
+  return Math.max(1000, target.getTime() - now.getTime());
+}
+
+/**
+ * 清理沙箱目录内修改时间早于 retentionDays 天的缓存文件：
+ * 1. <sandboxDir>/media/ 下的过期文件
+ * 2. <sandboxDir>/_outbox/ 下的过期文件及过期空子目录
+ * 3. <sandboxDir>/ 根目录下的非隐藏过期文件及空子目录（严格跳过 .agents 等隐藏目录与 node_modules）
+ *
+ * 绝不触碰 data/memory/backups/ 或 data/history/。
+ */
+export function cleanExpiredSandboxCache(
+  sandboxDir: string,
+  retentionDays = 14,
+  nowMs = Date.now(),
+): CacheCleanupResult {
+  const result: CacheCleanupResult = {
+    deletedFiles: 0,
+    deletedDirs: 0,
+    freedBytes: 0,
+  };
+
+  if (!sandboxDir || !fs.existsSync(sandboxDir)) {
+    return result;
+  }
+
+  const days = Number.isFinite(retentionDays) ? Math.max(1, retentionDays) : 14;
+  const cutoffMs = nowMs - days * MS_PER_DAY;
+
+  const cleanMediaDir = (dir: string): void => {
+    if (!fs.existsSync(dir)) return;
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const ent of entries) {
+      const full = path.join(dir, ent.name);
+      if (ent.isFile() || ent.isSymbolicLink()) {
+        try {
+          const st = fs.lstatSync(full);
+          if (st.mtimeMs < cutoffMs) {
+            fs.unlinkSync(full);
+            result.deletedFiles += 1;
+            result.freedBytes += st.size || 0;
+          }
+        } catch {
+          // ignore
+        }
+      }
+    }
+  };
+
+  const cleanDirRecursive = (dir: string, removeSelfIfEmptyAndOld: boolean): void => {
+    if (!fs.existsSync(dir)) return;
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const ent of entries) {
+      const full = path.join(dir, ent.name);
+      if (ent.isDirectory()) {
+        if (ent.name.startsWith('.') || ent.name === 'node_modules') continue;
+        cleanDirRecursive(full, true);
+      } else if (ent.isFile() || ent.isSymbolicLink()) {
+        try {
+          const st = fs.lstatSync(full);
+          if (st.mtimeMs < cutoffMs) {
+            fs.unlinkSync(full);
+            result.deletedFiles += 1;
+            result.freedBytes += st.size || 0;
+          }
+        } catch {
+          // ignore
+        }
+      }
+    }
+
+    if (removeSelfIfEmptyAndOld) {
+      try {
+        const remaining = fs.readdirSync(dir);
+        if (remaining.length === 0) {
+          const st = fs.lstatSync(dir);
+          if (st.mtimeMs < cutoffMs) {
+            fs.rmdirSync(dir);
+            result.deletedDirs += 1;
+          }
+        }
+      } catch {
+        // ignore
+      }
+    }
+  };
+
+  // 1. <sandboxDir>/media/
+  cleanMediaDir(path.join(sandboxDir, 'media'));
+
+  // 2. <sandboxDir>/_outbox/（保留 _outbox 根目录自身，只清理内部过期内容）
+  cleanDirRecursive(path.join(sandboxDir, '_outbox'), false);
+
+  // 3. <sandboxDir>/ 根目录非隐藏条目（跳过 .agents 等隐藏目录、node_modules、media、_outbox）
+  let rootEntries: fs.Dirent[];
+  try {
+    rootEntries = fs.readdirSync(sandboxDir, { withFileTypes: true });
+  } catch {
+    return result;
+  }
+
+  for (const ent of rootEntries) {
+    const name = ent.name;
+    if (!name || name.startsWith('.')) continue;
+    if (name === 'node_modules' || name === 'media' || name === '_outbox') continue;
+
+    const full = path.join(sandboxDir, name);
+    if (ent.isDirectory()) {
+      cleanDirRecursive(full, true);
+    } else if (ent.isFile() || ent.isSymbolicLink()) {
+      try {
+        const st = fs.lstatSync(full);
+        if (st.mtimeMs < cutoffMs) {
+          fs.unlinkSync(full);
+          result.deletedFiles += 1;
+          result.freedBytes += st.size || 0;
+        }
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  return result;
+}
