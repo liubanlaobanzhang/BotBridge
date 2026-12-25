@@ -128,6 +128,7 @@ export class AuthManager {
   private store: AuthStoreData;
   private regChallenges = new Map<string, PendingChallenge>();
   private authChallenges = new Map<string, PendingChallenge>();
+  private stepUpChallenges = new Map<string, PendingChallenge & { purpose: string }>();
   // 账户级失败退避桶（不受伪造 IP 头绕过，F-04）
   private accountBucket: RateBucket = { count: 0, resetAt: 0, lockedUntil: 0, strikes: 0 };
   // IP 级辅助桶（有界 Map，防止内存耗尽）
@@ -720,6 +721,97 @@ export class AuthManager {
 
     const session = this.issueSessionCookie(res, req);
     return { expiresAt: session.expiresAt };
+  }
+
+  /**
+   * 敏感操作（如工作台审批/主动授权）二次验证 Passkey：生成一次性签名挑战并绑定具体用途。
+   */
+  async createStepUpPasskeyOptions(
+    req: Request,
+    purpose: string,
+  ): Promise<{ challengeId: string; options: unknown }> {
+    if (this.store.passkeys.length === 0) {
+      throw new Error('尚未绑定 Passkey，请先在「系统与安全」页面注册 Passkey 后再进行工作台审批');
+    }
+    const cleanPurpose = String(purpose || '').trim();
+    if (!cleanPurpose) {
+      throw new Error('缺少二次验证用途标识');
+    }
+    const now = Date.now();
+    for (const [k, v] of this.stepUpChallenges.entries()) {
+      if (v.expiresAt <= now) this.stepUpChallenges.delete(k);
+    }
+
+    const { origin, rpID } = this.getRequestOriginAndRpId(req);
+    const options = await generateAuthenticationOptions({
+      rpID,
+      userVerification: 'required',
+      allowCredentials: this.store.passkeys.map((p) => ({
+        id: p.id,
+        transports: p.transports,
+      })),
+    });
+    const challengeId = crypto.randomBytes(24).toString('base64url');
+    this.stepUpChallenges.set(challengeId, {
+      challenge: options.challenge,
+      expiresAt: now + 2 * 60 * 1000,
+      rpID,
+      origin,
+      purpose: cleanPurpose,
+    });
+    return { challengeId, options };
+  }
+
+  /**
+   * 校验敏感操作二次验证 Passkey 签名（单次消费、严格校验 purpose 与 origin/rpID）。
+   */
+  async verifyStepUpPasskey(
+    challengeId: string,
+    assertion: AuthenticationResponseJSON | undefined,
+    expectedPurpose: string,
+  ): Promise<{ verified: true; passkeyName: string }> {
+    if (this.store.passkeys.length === 0) {
+      throw new Error('尚未绑定 Passkey，请先在「系统与安全」页面注册 Passkey 后再进行工作台审批');
+    }
+    const cid = String(challengeId || '').trim();
+    if (!cid || !assertion || typeof assertion !== 'object') {
+      throw new Error('审批此操作需要完成 Passkey 二次验证');
+    }
+    const pending = this.stepUpChallenges.get(cid);
+    this.stepUpChallenges.delete(cid);
+    if (!pending || pending.expiresAt < Date.now()) {
+      throw new Error('Passkey 二次验证已过期，请重新验证');
+    }
+    if (pending.purpose !== expectedPurpose) {
+      throw new Error('Passkey 验证用途不匹配，已拒绝本次审批');
+    }
+
+    const cred = this.store.passkeys.find((p) => p.id === assertion.id);
+    if (!cred) {
+      throw new Error('未识别的 Passkey 凭据');
+    }
+
+    const verification = await verifyAuthenticationResponse({
+      response: assertion,
+      expectedChallenge: pending.challenge,
+      expectedOrigin: pending.origin,
+      expectedRPID: pending.rpID,
+      credential: {
+        id: cred.id,
+        publicKey: new Uint8Array(Buffer.from(cred.publicKey, 'base64')),
+        counter: cred.counter,
+        transports: cred.transports,
+      },
+      requireUserVerification: true,
+    });
+
+    if (!verification.verified) {
+      throw new Error('Passkey 二次验证未通过');
+    }
+
+    cred.counter = verification.authenticationInfo.newCounter;
+    this.saveStore();
+    return { verified: true, passkeyName: cred.name };
   }
 
   async createPasskeyRegistrationOptions(req: Request): Promise<{ challengeId: string; options: unknown }> {

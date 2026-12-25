@@ -3,13 +3,34 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { isToolAllowedInWorkbench } from '../dist/agyClient.js';
+import { isToolAllowedInWorkbench, normalizeAgyModelAndEffort } from '../dist/agyClient.js';
 import { evaluateEgressTarget, isBlockedIpAddress, isDomainAllowed } from '../dist/workbenchEgressProxy.js';
 import {
   diffWorkbenchDeliverables,
   snapshotWorkbenchWorkspace,
 } from '../dist/workbenchManager.js';
 import { resolveSandboxCwdRel } from '../dist/workbenchSandbox.js';
+
+test('Model and effort normalization keeps suffix consistent and avoids agy --model/--effort conflict', () => {
+  assert.deepEqual(normalizeAgyModelAndEffort('gemini-helium-low', 'medium'), {
+    model: 'gemini-helium-medium',
+    effort: 'medium',
+    baseModel: 'gemini-helium',
+    hasEmbeddedEffort: true,
+  });
+  assert.deepEqual(normalizeAgyModelAndEffort('gemini-4-neon-high', 'xhigh'), {
+    model: 'gemini-4-neon-xhigh',
+    effort: 'xhigh',
+    baseModel: 'gemini-4-neon',
+    hasEmbeddedEffort: true,
+  });
+  assert.deepEqual(normalizeAgyModelAndEffort('claude-opus-5-5-low', ''), {
+    model: 'claude-opus-5-5-low',
+    effort: 'low',
+    baseModel: 'claude-opus-5-5',
+    hasEmbeddedEffort: true,
+  });
+});
 
 test('Workbench tool allowlist strictly blocks native run_command & browser tools, allows only workbench_exec', () => {
   assert.equal(isToolAllowedInWorkbench('run_command').allowed, false);

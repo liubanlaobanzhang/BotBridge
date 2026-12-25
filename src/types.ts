@@ -440,6 +440,17 @@ export interface WorkbenchAuditEntry {
   ok?: boolean;
 }
 
+export interface WorkbenchErrorReport {
+  id: string;
+  timestamp: number;
+  chatId: string;
+  chatName: string;
+  model: string;
+  effort: EffortLevel;
+  error: string;
+  isSecurityViolation?: boolean;
+}
+
 export interface WorkbenchSnapshot {
   enabled: boolean;
   pendingRequests: WorkbenchApprovalRequest[];
@@ -447,6 +458,7 @@ export interface WorkbenchSnapshot {
   activeRuns: WorkbenchActiveRun[];
   sandboxes: WorkbenchSandboxMeta[];
   auditLogs: WorkbenchAuditEntry[];
+  recentErrors: WorkbenchErrorReport[];
 }
 
 export interface WebUiAuthSettings {

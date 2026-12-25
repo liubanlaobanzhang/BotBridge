@@ -3803,31 +3803,114 @@ function formatBytesHuman(bytes) {
   return `${(n / (1024 * 1024)).toFixed(2)} MB`;
 }
 
-function populateWorkbenchModelSelect(selectEl, selectedModel) {
-  if (!selectEl) return;
-  const fallback = selectedModel || currentSettings?.workbench?.defaultModel || snapshot?.agyModel || 'gemini-helium-low';
-  const items = Array.isArray(agyModels) && agyModels.length > 0
-    ? agyModels
-    : [{ id: fallback, label: fallback }];
-  selectEl.textContent = '';
-  let found = false;
-  for (const m of items) {
+function populateWorkbenchModelEffortPair(modelSel, effortSel, initialFullModel, initialEffort) {
+  if (!modelSel || !effortSel) return;
+  const fallbackFull = initialFullModel || currentSettings?.workbench?.defaultModel || snapshot?.agyModel || 'gemini-helium-low';
+  const parsed = parseAgyModelId(fallbackFull);
+  const groups = getGroupedAgyModels();
+  const renderGroups = groups.slice();
+  if (parsed.baseId && !renderGroups.some((g) => g.baseId === parsed.baseId)) {
+    renderGroups.unshift({
+      baseId: parsed.baseId,
+      label: parsed.baseId,
+      efforts: parsed.effort ? [parsed.effort] : ['low', 'medium', 'high'],
+    });
+  }
+
+  modelSel.textContent = '';
+  for (const g of renderGroups) {
     const opt = document.createElement('option');
-    opt.value = m.id;
-    opt.textContent = m.label && m.label !== m.id ? `${m.id} (${m.label})` : m.id;
-    if (m.id === fallback) {
-      opt.selected = true;
-      found = true;
+    opt.value = g.baseId;
+    opt.textContent = g.label && g.label !== g.baseId ? `${g.label} (${g.baseId})` : g.baseId;
+    if (g.baseId === parsed.baseId) opt.selected = true;
+    modelSel.appendChild(opt);
+  }
+  if (parsed.baseId) modelSel.value = parsed.baseId;
+
+  const syncEfforts = (preferred) => {
+    const curBase = modelSel.value;
+    const grp = renderGroups.find((g) => g.baseId === curBase);
+    const efforts = grp && grp.efforts.length > 0 ? grp.efforts : [];
+    effortSel.textContent = '';
+    if (efforts.length === 0) {
+      effortSel.disabled = true;
+      const opt = document.createElement('option');
+      opt.value = '';
+      opt.textContent = '固定强度';
+      effortSel.appendChild(opt);
+      return;
     }
-    selectEl.appendChild(opt);
+    effortSel.disabled = false;
+    const chosen = getDefaultEffortForGroup(grp, preferred);
+    for (const ef of efforts) {
+      const opt = document.createElement('option');
+      opt.value = ef;
+      opt.textContent = AGY_EFFORT_LABELS[ef] || ef;
+      if (ef === chosen) opt.selected = true;
+      effortSel.appendChild(opt);
+    }
+    effortSel.value = chosen;
+  };
+
+  syncEfforts(initialEffort || parsed.effort || currentSettings?.workbench?.defaultEffort || 'low');
+
+  if (!modelSel.dataset.wbEffortPaired) {
+    modelSel.dataset.wbEffortPaired = '1';
+    modelSel.addEventListener('change', () => {
+      syncEfforts(effortSel.value);
+    });
   }
-  if (!found && fallback) {
-    const opt = document.createElement('option');
-    opt.value = fallback;
-    opt.textContent = fallback;
-    opt.selected = true;
-    selectEl.insertBefore(opt, selectEl.firstChild);
+}
+
+function resolveWorkbenchSelectedModel(modelSel, effortSel) {
+  const baseId = (modelSel?.value || '').trim();
+  const eff = effortSel && !effortSel.disabled ? (effortSel.value || '').trim() : '';
+  const fullModel = baseId && eff ? `${baseId}-${eff}` : baseId;
+  return { model: fullModel, effort: eff || parseAgyModelId(fullModel).effort || 'low' };
+}
+
+async function runWorkbenchPasskeyStepUp(purpose) {
+  if (!window.PublicKeyCredential || !navigator.credentials) {
+    throw new Error('当前浏览器或非 HTTPS 环境不支持 Passkey 二次验证');
   }
+  const optRes = await fetch('/api/workbench/passkey/options', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ purpose }),
+  });
+  const optData = await optRes.json();
+  if (!optData.ok) {
+    throw new Error(optData.error || '获取 Passkey 验证挑战失败');
+  }
+  const opts = optData.options;
+  const publicKey = {
+    ...opts,
+    challenge: b64uToBuf(opts.challenge),
+    allowCredentials: (opts.allowCredentials || []).map((c) => ({
+      ...c,
+      id: b64uToBuf(c.id),
+    })),
+  };
+  const cred = await navigator.credentials.get({ publicKey });
+  if (!cred) {
+    throw new Error('已取消 Passkey 验证');
+  }
+  const assertion = {
+    id: cred.id,
+    rawId: bufToB64u(cred.rawId),
+    type: cred.type,
+    response: {
+      authenticatorData: bufToB64u(cred.response.authenticatorData),
+      clientDataJSON: bufToB64u(cred.response.clientDataJSON),
+      signature: bufToB64u(cred.response.signature),
+      userHandle: cred.response.userHandle ? bufToB64u(cred.response.userHandle) : undefined,
+    },
+    clientExtensionResults: cred.getClientExtensionResults?.() || {},
+  };
+  return {
+    passkeyChallengeId: optData.challengeId,
+    passkeyResponse: assertion,
+  };
 }
 
 function playWorkbenchAlertSound() {
@@ -3885,22 +3968,24 @@ function renderWorkbench() {
     activeRuns: [],
     sandboxes: [],
     auditLogs: [],
+    recentErrors: [],
   };
   const pending = wb.pendingRequests || [];
   const grants = wb.activeGrants || [];
   const runs = wb.activeRuns || [];
   const sandboxes = wb.sandboxes || [];
   const audits = wb.auditLogs || [];
+  const recentErrors = wb.recentErrors || [];
   const expiringSandboxes = sandboxes.filter((s) => s.pendingExpiryNotice);
 
   maybeNotifyNewWorkbenchRequests(pending);
 
-  // 1. 导航徽章与顶部高优先级工作台授权提醒横幅
+  // 1. 导航徽章与顶部高优先级工作台授权/异常提醒横幅
   const badge = document.getElementById('tab-workbench-count');
   if (badge) {
-    const count = pending.length + expiringSandboxes.length;
+    const count = pending.length + expiringSandboxes.length + recentErrors.length;
     badge.textContent = String(count);
-    badge.style.background = count > 0 ? 'var(--accent)' : '';
+    badge.style.background = recentErrors.length > 0 ? 'var(--red)' : count > 0 ? 'var(--accent)' : '';
     badge.style.color = count > 0 ? '#fff' : '';
   }
 
@@ -3908,19 +3993,64 @@ function renderWorkbench() {
   const bannerTitle = document.getElementById('wb-banner-title');
   const bannerDesc = document.getElementById('wb-banner-desc');
   if (banner && bannerTitle && bannerDesc) {
-    if (pending.length > 0 || expiringSandboxes.length > 0) {
+    if (pending.length > 0 || expiringSandboxes.length > 0 || recentErrors.length > 0) {
       banner.style.display = 'flex';
+      banner.classList.toggle('is-error', pending.length === 0 && recentErrors.length > 0);
       if (pending.length > 0) {
         const first = pending[0];
-        bannerTitle.textContent = `工作台授权提醒（${pending.length} 条待审批）`;
+        bannerTitle.style.color = 'var(--accent)';
+        bannerTitle.textContent = `工作台授权提醒（${pending.length} 条待审批${recentErrors.length > 0 ? ` · ${recentErrors.length} 条异常` : ''}）`;
         bannerDesc.textContent = `私聊「${first.chatName}」(${first.senderName})：${first.triggerSummary || '请求工作台处理文件'} · Decision 外网建议：${first.networkRecommended ? '开' : '关'} (${Math.round((first.networkProb || 0) * 100)}%)`;
+      } else if (recentErrors.length > 0) {
+        const err0 = recentErrors[0];
+        bannerTitle.style.color = 'var(--red)';
+        bannerTitle.textContent = `工作台执行异常报告（${recentErrors.length} 条）`;
+        bannerDesc.textContent = `私聊「${err0.chatName}」(${err0.model})：${err0.error}`;
       } else {
         const sb = expiringSandboxes[0];
+        bannerTitle.style.color = 'var(--accent)';
         bannerTitle.textContent = `沙箱即将到期续期提醒（${expiringSandboxes.length} 个）`;
         bannerDesc.textContent = `私聊「${sb.chatName}」的工作区在任务期间已满 6 小时，请前往工作台决定是否续期`;
       }
     } else {
       banner.style.display = 'none';
+      banner.classList.remove('is-error');
+    }
+  }
+
+  // 1b. 工作台执行异常报告卡片
+  const errCard = document.getElementById('wb-errors-card');
+  const errList = document.getElementById('wb-errors-list');
+  if (errCard && errList) {
+    if (!recentErrors.length) {
+      errCard.style.display = 'none';
+    } else {
+      errCard.style.display = 'block';
+      errList.textContent = '';
+      for (const e of recentErrors.slice(0, 15)) {
+        const row = document.createElement('div');
+        row.className = 'passkey-item';
+        row.style.borderColor = 'var(--red-border)';
+        const left = document.createElement('div');
+        const tag = document.createElement('span');
+        tag.className = 'log-tag error';
+        tag.style.marginRight = '6px';
+        tag.textContent = e.isSecurityViolation ? '安全拦截' : '执行异常';
+        left.appendChild(tag);
+        const cn = document.createElement('strong');
+        cn.style.marginRight = '6px';
+        cn.textContent = `[${e.chatName}] (${e.model})`;
+        left.appendChild(cn);
+        const msg = document.createElement('span');
+        msg.textContent = e.error || '';
+        left.appendChild(msg);
+        const right = document.createElement('span');
+        right.className = 'subtext';
+        right.style.flexShrink = '0';
+        right.textContent = fmtTime(e.timestamp);
+        row.append(left, right);
+        errList.appendChild(row);
+      }
     }
   }
 
@@ -4007,29 +4137,22 @@ function renderWorkbench() {
         const controls = document.createElement('div');
         controls.className = 'wb-req-controls';
 
-        // 模型选择
+        // 模型与思考强度（完全复用监听会话内本线程模型的分组联动逻辑）
         const mWrap = document.createElement('div');
         const mLbl = document.createElement('div');
         mLbl.className = 'subtext';
         mLbl.textContent = '指定模型';
         const mSel = document.createElement('select');
-        populateWorkbenchModelSelect(mSel, wbCfg.defaultModel || snapshot.agyModel);
         mWrap.append(mLbl, mSel);
 
-        // 思考强度
         const eWrap = document.createElement('div');
         const eLbl = document.createElement('div');
         eLbl.className = 'subtext';
         eLbl.textContent = '思考强度';
         const eSel = document.createElement('select');
-        for (const lv of ['low', 'medium', 'high', 'xhigh', 'max']) {
-          const opt = document.createElement('option');
-          opt.value = lv;
-          opt.textContent = lv;
-          if (lv === (wbCfg.defaultEffort || 'medium')) opt.selected = true;
-          eSel.appendChild(opt);
-        }
         eWrap.append(eLbl, eSel);
+
+        populateWorkbenchModelEffortPair(mSel, eSel, wbCfg.defaultModel || snapshot.agyModel, wbCfg.defaultEffort);
 
         // 临时提升时间（分钟）+ 快捷档位
         const dWrap = document.createElement('div');
@@ -4083,26 +4206,29 @@ function renderWorkbench() {
         const btnOk = document.createElement('button');
         btnOk.type = 'button';
         btnOk.className = 'primary';
-        btnOk.textContent = '批准并执行';
+        btnOk.textContent = 'Passkey 验证并批准';
         btnOk.addEventListener('click', async () => {
           btnOk.disabled = true;
           try {
+            const stepUp = await runWorkbenchPasskeyStepUp(`approve:${req.id}`);
+            const resolved = resolveWorkbenchSelectedModel(mSel, eSel);
             const res = await fetch(`/api/workbench/requests/${encodeURIComponent(req.id)}/approve`, {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
               body: JSON.stringify({
-                model: mSel.value,
-                effort: eSel.value,
+                model: resolved.model,
+                effort: resolved.effort,
                 durationMinutes: Number(dInput.value) || 30,
                 maxTurns: Number(tInput.value) || 5,
                 allowNetwork: nChk.checked,
+                ...stepUp,
               }),
             });
             const data = await res.json();
             if (!data.ok) throw new Error(data.error || '审批失败');
             if (data.snapshot) snapshot = data.snapshot;
             renderWorkbench();
-            toast(`已批准「${req.chatName}」工作台临时授权，正在自动补跑任务`);
+            toast(`Passkey 验证通过！已批准「${req.chatName}」(${resolved.model})，正在自动补跑任务`);
           } catch (err) {
             toast('批准失败: ' + err.message);
             btnOk.disabled = false;
@@ -4252,8 +4378,13 @@ function renderWorkbench() {
       }
     }
   }
-  if (manModelSel && manModelSel.options.length === 0) {
-    populateWorkbenchModelSelect(manModelSel, currentSettings?.workbench?.defaultModel || snapshot.agyModel);
+  const manEffortSel = document.getElementById('wb-manual-effort');
+  if (manModelSel && manEffortSel && (manModelSel.options.length === 0 || (agyModels.length > 0 && manModelSel.dataset.wbModelsCount !== String(agyModels.length)))) {
+    const prevBase = manModelSel.value;
+    const prevEff = manEffortSel.value;
+    const initFull = prevBase && prevEff ? `${prevBase}-${prevEff}` : (currentSettings?.workbench?.defaultModel || snapshot.agyModel);
+    populateWorkbenchModelEffortPair(manModelSel, manEffortSel, initFull, prevEff || currentSettings?.workbench?.defaultEffort);
+    manModelSel.dataset.wbModelsCount = String(agyModels.length);
   }
 
   // 4. 6 小时独立隔离沙箱列表与文件浏览
@@ -4430,8 +4561,12 @@ function fillWorkbenchSettingsForm() {
   setVal('wb-cfg-detect-th', wb.detectThreshold ?? 0.65);
   setVal('wb-cfg-net-th', wb.networkRecommendThreshold ?? 0.6);
   setVal('wb-cfg-attach-debounce', wb.directAttachmentDebounceMs ?? 3000);
-  populateWorkbenchModelSelect(document.getElementById('wb-cfg-default-model'), wb.defaultModel || currentSettings.agy?.model);
-  setVal('wb-cfg-default-effort', wb.defaultEffort || 'medium');
+  populateWorkbenchModelEffortPair(
+    document.getElementById('wb-cfg-default-model'),
+    document.getElementById('wb-cfg-default-effort'),
+    wb.defaultModel || currentSettings.agy?.model,
+    wb.defaultEffort,
+  );
   setVal('wb-cfg-default-min', wb.defaultDurationMinutes ?? 30);
   setVal('wb-cfg-default-turns', wb.defaultMaxTurns ?? 5);
   setVal('wb-cfg-pending-exp', wb.pendingExpireMinutes ?? 30);
@@ -4515,6 +4650,10 @@ async function saveWorkbenchSettings() {
     .map((s) => s.trim().toLowerCase())
     .filter(Boolean);
 
+  const resolvedDefault = resolveWorkbenchSelectedModel(
+    document.getElementById('wb-cfg-default-model'),
+    document.getElementById('wb-cfg-default-effort'),
+  );
   next.workbench = {
     ...(next.workbench || {}),
     enabled: chkVal('wb-cfg-enabled'),
@@ -4522,8 +4661,8 @@ async function saveWorkbenchSettings() {
     detectThreshold: numVal('wb-cfg-detect-th', 0.65),
     networkRecommendThreshold: numVal('wb-cfg-net-th', 0.6),
     directAttachmentDebounceMs: numVal('wb-cfg-attach-debounce', 3000),
-    defaultModel: strVal('wb-cfg-default-model') || next.agy?.model || 'gemini-helium-low',
-    defaultEffort: strVal('wb-cfg-default-effort') || 'medium',
+    defaultModel: resolvedDefault.model || next.agy?.model || 'gemini-helium-low',
+    defaultEffort: resolvedDefault.effort || 'low',
     defaultDurationMinutes: numVal('wb-cfg-default-min', 30),
     defaultMaxTurns: numVal('wb-cfg-default-turns', 5),
     pendingExpireMinutes: numVal('wb-cfg-pending-exp', 30),
@@ -4613,32 +4752,56 @@ document.getElementById('btn-wb-test-notify')?.addEventListener('click', async (
   toast('外推测试结果: ' + msg);
 });
 
+document.getElementById('btn-wb-clear-errors')?.addEventListener('click', async () => {
+  const res = await fetch('/api/workbench/errors/clear', { method: 'POST' });
+  const data = await res.json();
+  if (data.ok && snapshot) {
+    snapshot.workbench = data.workbench;
+    renderWorkbench();
+    toast('已清空工作台异常报告');
+  }
+});
+
 document.getElementById('btn-wb-manual-grant')?.addEventListener('click', async () => {
   const chatId = document.getElementById('wb-manual-chat')?.value || '';
   if (!chatId) {
     toast('请先选择一个私聊会话');
     return;
   }
-  const res = await fetch('/api/workbench/grants/manual', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      chatId,
-      model: document.getElementById('wb-manual-model')?.value,
-      effort: document.getElementById('wb-manual-effort')?.value,
-      durationMinutes: Number(document.getElementById('wb-manual-minutes')?.value) || 30,
-      maxTurns: Number(document.getElementById('wb-manual-turns')?.value) || 5,
-      allowNetwork: Boolean(document.getElementById('wb-manual-net')?.checked),
-      triggerNow: Boolean(document.getElementById('wb-manual-trigger')?.checked),
-    }),
-  });
-  const data = await res.json();
-  if (data.ok) {
-    if (data.snapshot) snapshot = data.snapshot;
-    renderWorkbench();
-    toast('已手动开启工作台临时授权');
-  } else {
-    toast('手动授权失败: ' + data.error);
+  const btn = document.getElementById('btn-wb-manual-grant');
+  if (btn) btn.disabled = true;
+  try {
+    const stepUp = await runWorkbenchPasskeyStepUp(`manual_grant:${chatId}`);
+    const resolved = resolveWorkbenchSelectedModel(
+      document.getElementById('wb-manual-model'),
+      document.getElementById('wb-manual-effort'),
+    );
+    const res = await fetch('/api/workbench/grants/manual', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        chatId,
+        model: resolved.model,
+        effort: resolved.effort,
+        durationMinutes: Number(document.getElementById('wb-manual-minutes')?.value) || 30,
+        maxTurns: Number(document.getElementById('wb-manual-turns')?.value) || 5,
+        allowNetwork: Boolean(document.getElementById('wb-manual-net')?.checked),
+        triggerNow: Boolean(document.getElementById('wb-manual-trigger')?.checked),
+        ...stepUp,
+      }),
+    });
+    const data = await res.json();
+    if (data.ok) {
+      if (data.snapshot) snapshot = data.snapshot;
+      renderWorkbench();
+      toast(`Passkey 验证通过！已主动开启工作台 (${resolved.model})`);
+    } else {
+      toast('手动授权失败: ' + data.error);
+    }
+  } catch (err) {
+    toast('Passkey 验证或授权失败: ' + err.message);
+  } finally {
+    if (btn) btn.disabled = false;
   }
 });
 

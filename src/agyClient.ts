@@ -102,6 +102,43 @@ export interface AgyModelInfo {
   label: string;
 }
 
+const VALID_EFFORT_SUFFIXES = new Set(['none', 'low', 'medium', 'high', 'xhigh', 'max']);
+
+/**
+ * 解析并规范化 agy 模型 ID 与思考强度（遵循 `baseModel-effort` 约定，如 `gemini-helium-medium`）：
+ * 防止出现 `--model gemini-helium-low --effort medium` 这类冲突报错。
+ */
+export function normalizeAgyModelAndEffort(
+  rawModel: string,
+  rawEffort?: string | null,
+): { model: string; effort: string; baseModel: string; hasEmbeddedEffort: boolean } {
+  const trimmedModel = String(rawModel || '').trim() || 'gemini-helium-low';
+  const trimmedEffort = String(rawEffort || '').trim().toLowerCase();
+  const lastDash = trimmedModel.lastIndexOf('-');
+  let baseModel = trimmedModel;
+  let embeddedEffort = '';
+  if (lastDash > 0) {
+    const tail = trimmedModel.slice(lastDash + 1).toLowerCase();
+    if (VALID_EFFORT_SUFFIXES.has(tail)) {
+      baseModel = trimmedModel.slice(0, lastDash);
+      embeddedEffort = tail;
+    }
+  }
+
+  const effectiveEffort = VALID_EFFORT_SUFFIXES.has(trimmedEffort)
+    ? trimmedEffort
+    : embeddedEffort || 'low';
+
+  // 若原模型带 effort 后缀，按指定 effort 替换最后一个横杠后的后缀（与监听会话线程模型逻辑完全一致）
+  const model = embeddedEffort ? `${baseModel}-${effectiveEffort}` : trimmedModel;
+  return {
+    model,
+    effort: effectiveEffort,
+    baseModel,
+    hasEmbeddedEffort: Boolean(embeddedEffort),
+  };
+}
+
 // F-08: 聊天场景工具白名单（仅允许受限沙箱文件读写与基础搜索，严格禁止终端/浏览器/MCP/子智能体/Notebook）
 export const DEFAULT_CHAT_ALLOWED_TOOLS = [
   'view_file',
@@ -1557,14 +1594,15 @@ export class AgyClient {
       },
     });
 
+    const resolved = normalizeAgyModelAndEffort(options.model, options.effort);
     const args: string[] = [
       '--sandbox',
       '--mode',
       'accept-edits',
       '--model',
-      options.model,
+      resolved.model,
       '--effort',
-      options.effort,
+      resolved.effort,
       '--settings',
       sessionPermJson,
       '--output-format',

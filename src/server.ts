@@ -820,10 +820,38 @@ export function createServer(
     });
   });
 
-  app.post('/api/workbench/requests/:id/approve', (req: Request, res: Response) => {
+  app.post('/api/workbench/passkey/options', async (req: Request, res: Response) => {
+    try {
+      const purpose = String(req.body?.purpose || '').trim();
+      if (!purpose) {
+        res.status(400).json({ ok: false, error: '缺少验证用途标识' });
+        return;
+      }
+      const result = await auth.createStepUpPasskeyOptions(req, purpose);
+      res.json({ ok: true, ...result });
+    } catch (err) {
+      res.status(400).json({ ok: false, error: (err as Error).message });
+    }
+  });
+
+  app.post('/api/workbench/errors/clear', (_req: Request, res: Response) => {
+    engine.getWorkbenchManager().clearRunErrors();
+    res.json({
+      ok: true,
+      workbench: engine.getWorkbenchManager().getSnapshot(),
+      snapshot: engine.getSnapshot(),
+    });
+  });
+
+  app.post('/api/workbench/requests/:id/approve', async (req: Request, res: Response) => {
     try {
       const id = decodeURIComponent(String(req.params.id || ''));
       const body = req.body || {};
+      const passkeyRes = await auth.verifyStepUpPasskey(
+        String(body.passkeyChallengeId || ''),
+        body.passkeyResponse,
+        `approve:${id}`,
+      );
       const wbCfg = config.getWorkbenchSettings();
       const model = typeof body.model === 'string' && body.model.trim() ? body.model.trim() : wbCfg.defaultModel;
       const effort = (
@@ -841,6 +869,7 @@ export function createServer(
         durationMinutes,
         maxTurns,
         allowNetwork,
+        approvedBy: `passkey:${passkeyRes.passkeyName}`,
       });
       res.json({
         ok: true,
@@ -868,7 +897,7 @@ export function createServer(
     }
   });
 
-  app.post('/api/workbench/grants/manual', (req: Request, res: Response) => {
+  app.post('/api/workbench/grants/manual', async (req: Request, res: Response) => {
     try {
       const body = req.body || {};
       const chatId = String(body.chatId || '').trim();
@@ -876,6 +905,11 @@ export function createServer(
         res.status(400).json({ ok: false, error: '请选择一个私聊会话' });
         return;
       }
+      const passkeyRes = await auth.verifyStepUpPasskey(
+        String(body.passkeyChallengeId || ''),
+        body.passkeyResponse,
+        `manual_grant:${chatId}`,
+      );
       const wbCfg = config.getWorkbenchSettings();
       const model = typeof body.model === 'string' && body.model.trim() ? body.model.trim() : wbCfg.defaultModel;
       const effort = (
@@ -896,6 +930,7 @@ export function createServer(
         maxTurns,
         allowNetwork,
         triggerNow,
+        approvedBy: `passkey:${passkeyRes.passkeyName}`,
       });
       res.json({
         ok: true,

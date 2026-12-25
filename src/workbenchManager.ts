@@ -18,11 +18,13 @@ import type {
   WorkbenchActiveRun,
   WorkbenchApprovalRequest,
   WorkbenchAuditEntry,
+  WorkbenchErrorReport,
   WorkbenchGrant,
   WorkbenchSandboxFileInfo,
   WorkbenchSandboxMeta,
   WorkbenchSnapshot,
 } from './types.js';
+import { normalizeAgyModelAndEffort } from './agyClient.js';
 import { WorkbenchEgressProxy } from './workbenchEgressProxy.js';
 import { WorkbenchNotifier, type WorkbenchPushChannelResult } from './workbenchNotifier.js';
 import { computeWorkspaceUsage, executeInWorkbenchSandbox } from './workbenchSandbox.js';
@@ -32,6 +34,7 @@ interface PersistedWorkbenchState {
   activeGrants: Record<string, WorkbenchGrant>;
   sandboxes: Record<string, WorkbenchSandboxMeta>;
   auditLogs: WorkbenchAuditEntry[];
+  recentErrors?: WorkbenchErrorReport[];
 }
 
 export interface WorkbenchFileSnapshotEntry {
@@ -218,6 +221,7 @@ export class WorkbenchManager extends EventEmitter {
   private activeGrants = new Map<string, WorkbenchGrant>();
   private sandboxes = new Map<string, WorkbenchSandboxMeta>();
   private auditLogs: WorkbenchAuditEntry[] = [];
+  private recentErrors: WorkbenchErrorReport[] = [];
 
   private activeRuns = new Map<
     string,
@@ -275,6 +279,9 @@ export class WorkbenchManager extends EventEmitter {
       if (Array.isArray(parsed.auditLogs)) {
         this.auditLogs = parsed.auditLogs.slice(0, MAX_AUDIT_ENTRIES);
       }
+      if (Array.isArray(parsed.recentErrors)) {
+        this.recentErrors = parsed.recentErrors.slice(0, 30);
+      }
     } catch (err) {
       this.logger.warn(`[Workbench] 读取持久化状态失败: ${(err as Error).message}`);
     }
@@ -286,6 +293,7 @@ export class WorkbenchManager extends EventEmitter {
       activeGrants: Object.fromEntries(this.activeGrants.entries()),
       sandboxes: Object.fromEntries(this.sandboxes.entries()),
       auditLogs: this.auditLogs.slice(0, MAX_AUDIT_ENTRIES),
+      recentErrors: this.recentErrors.slice(0, 30),
     };
     try {
       writeFileSecureAtomic(this.statePath, JSON.stringify(payload, null, 2) + '\n', 0o600);
@@ -318,6 +326,44 @@ export class WorkbenchManager extends EventEmitter {
     this.saveState();
     this.emitChanged();
     return entry;
+  }
+
+  recordRunError(
+    chatId: string,
+    chatName: string,
+    model: string,
+    effort: EffortLevel,
+    error: string,
+    isSecurityViolation = false,
+  ): WorkbenchErrorReport {
+    const report: WorkbenchErrorReport = {
+      id: `wbe_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
+      timestamp: Date.now(),
+      chatId,
+      chatName,
+      model,
+      effort,
+      error: String(error || '未知异常').slice(0, 600),
+      isSecurityViolation,
+    };
+    this.recentErrors.unshift(report);
+    if (this.recentErrors.length > 30) {
+      this.recentErrors.length = 30;
+    }
+    this.saveState();
+    this.emitChanged();
+
+    void this.notifier.sendAlert({
+      title: `❌ 工作台执行异常：${chatName}`,
+      body: `模型：${model} (${effort})\n异常原因：${report.error}\n（本次异常未扣减用户授权轮数）`,
+    });
+    return report;
+  }
+
+  clearRunErrors(): void {
+    this.recentErrors = [];
+    this.saveState();
+    this.emitChanged();
   }
 
   private scheduleAt(
@@ -863,10 +909,13 @@ export class WorkbenchManager extends EventEmitter {
     approvedBy?: string;
   }): WorkbenchGrant {
     const wbCfg = this.config.getWorkbenchSettings();
-    const model = String(opts.model || wbCfg.defaultModel || this.config.getSettings().agy.model).trim();
-    const effort: EffortLevel = ['none', 'low', 'medium', 'high', 'xhigh', 'max'].includes(opts.effort)
+    const rawModel = String(opts.model || wbCfg.defaultModel || this.config.getSettings().agy.model).trim();
+    const rawEffort = ['none', 'low', 'medium', 'high', 'xhigh', 'max'].includes(opts.effort)
       ? opts.effort
       : wbCfg.defaultEffort;
+    const normalized = normalizeAgyModelAndEffort(rawModel, rawEffort);
+    const model = normalized.model;
+    const effort = normalized.effort as EffortLevel;
     const durationMinutes = Math.min(1440, Math.max(1, Math.floor(Number(opts.durationMinutes) || wbCfg.defaultDurationMinutes)));
     const maxTurns = Math.min(50, Math.max(1, Math.floor(Number(opts.maxTurns) || wbCfg.defaultMaxTurns)));
     const now = Date.now();
@@ -1291,6 +1340,7 @@ export class WorkbenchManager extends EventEmitter {
       activeRuns: Array.from(this.activeRuns.values()).map((r) => ({ ...r.info })),
       sandboxes: Array.from(this.sandboxes.values()).map((s) => ({ ...s })),
       auditLogs: this.auditLogs.slice(0, 120),
+      recentErrors: this.recentErrors.slice(0, 30),
     };
   }
 

@@ -2,7 +2,7 @@ import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import path from 'node:path';
 import { Worker } from 'node:worker_threads';
-import { AgyFastReplyPool, type AgyClient } from './agyClient.js';
+import { AgyFastReplyPool, DisallowedToolCallError, type AgyClient } from './agyClient.js';
 import type { AiStudioClient } from './aiStudioClient.js';
 import { cleanExpiredSandboxCache, msUntilNextLocalTime, type CacheCleanupResult } from './cacheCleaner.js';
 import type { ConfigManager } from './config.js';
@@ -121,30 +121,11 @@ export class BotEngine extends EventEmitter {
     this.memoryStore = new DiaryMemoryStore(config.rootDir);
     this.identityStore = new IdentityStore(config.rootDir);
     this.workbench = new WorkbenchManager(config.rootDir, config, logger);
+    // 正常的工作台授权申请和到期续期提醒仅通过工作台专属横幅与面板展示，不污染安全告警栏；
+    // 仅在检测到提示词注入/越权调用终端工具/沙箱符号链接违例/高危附件时才记入安全告警。
     this.workbench.on('change', () => {
       this.emitState();
     });
-    this.workbench.on('request_created', (req: WorkbenchApprovalRequest) => {
-      this.recordSecurityAlert(
-        'workbench_alert',
-        `工作台授权提醒：私聊「${req.chatName}」(${req.senderName}) 请求处理文件/写稿（置信度 ${(req.decisionProb * 100).toFixed(0)}%）`,
-        {
-          chatId: req.chatId,
-          chatName: req.chatName,
-          senderName: req.senderName,
-          detail: req.triggerSummary,
-        },
-      );
-    });
-    this.workbench.on(
-      'sandbox_expiring',
-      (evt: { chatId: string; chatName: string; summary: string }) => {
-        this.recordSecurityAlert('workbench_sandbox_expiring', evt.summary, {
-          chatId: evt.chatId,
-          chatName: evt.chatName,
-        });
-      },
-    );
   }
 
   getWorkbenchManager(): WorkbenchManager {
@@ -420,7 +401,7 @@ export class BotEngine extends EventEmitter {
           break;
         }
 
-        this.workbench.upsertPendingRequest({
+        const { isNew } = this.workbench.upsertPendingRequest({
           chatId,
           chatName,
           senderId,
@@ -433,6 +414,29 @@ export class BotEngine extends EventEmitter {
           networkRecommended,
           networkProb,
         });
+        // 需要审批时主动告知私聊用户（仅首次创建申请时提示，避免刷屏）
+        if (isNew) {
+          const waitNotice =
+            '收到啦，这个处理文件/写稿的任务需要启用独立工作台，我已经向管理员发出了临时授权提醒，等管理员在后台通过验证批准后会马上帮你处理~';
+          void this.wx
+            .sendText(chatId, waitNotice)
+            .then(() => {
+              const workerHandle = this.workers.get(chatId);
+              if (workerHandle) {
+                return this.sendWorkerCommand(chatId, {
+                  type: 'record_manual_outgoing',
+                  text: waitNotice,
+                }).catch(() => undefined);
+              }
+              return undefined;
+            })
+            .catch((err) => {
+              this.logger.warn(
+                `[工作台] 向私聊用户发送等待审批提示失败 (${chatName}): ${(err as Error).message}`,
+                { chatId, chatName },
+              );
+            });
+        }
         break;
       }
     }
@@ -812,7 +816,7 @@ export class BotEngine extends EventEmitter {
           break;
         }
 
-        this.workbench.upsertPendingRequest({
+        const { isNew } = this.workbench.upsertPendingRequest({
           chatId,
           chatName,
           senderId,
@@ -825,6 +829,29 @@ export class BotEngine extends EventEmitter {
           networkRecommended,
           networkProb,
         });
+        // 需要审批时主动告知私聊用户（仅首次创建申请时提示，避免刷屏）
+        if (isNew) {
+          const waitNotice =
+            '收到啦，这个处理文件/写稿的任务需要启用独立工作台，我已经向管理员发出了临时授权提醒，等管理员在后台通过验证批准后会马上帮你处理~';
+          void this.wx
+            .sendText(chatId, waitNotice)
+            .then(() => {
+              const workerHandle = this.workers.get(chatId);
+              if (workerHandle) {
+                return this.sendWorkerCommand(chatId, {
+                  type: 'record_manual_outgoing',
+                  text: waitNotice,
+                }).catch(() => undefined);
+              }
+              return undefined;
+            })
+            .catch((err) => {
+              this.logger.warn(
+                `[工作台] 向私聊用户发送等待审批提示失败 (${chatName}): ${(err as Error).message}`,
+                { chatId, chatName },
+              );
+            });
+        }
         break;
       }
     }
@@ -1481,11 +1508,12 @@ export class BotEngine extends EventEmitter {
       durationMinutes: number;
       maxTurns: number;
       allowNetwork: boolean;
+      approvedBy?: string;
     },
   ): { request: WorkbenchApprovalRequest; grant: WorkbenchGrant } {
     const res = this.workbench.approveRequest(requestId, {
       ...opts,
-      approvedBy: 'web_admin',
+      approvedBy: opts.approvedBy || 'web_admin',
     });
     // Q3：管理员批准后立刻异步自动补跑该私聊最新请求
     void this.triggerApprovedWorkbenchRerun(res.grant.chatId, res.grant);
@@ -1500,6 +1528,7 @@ export class BotEngine extends EventEmitter {
     maxTurns: number;
     allowNetwork: boolean;
     triggerNow?: boolean;
+    approvedBy?: string;
   }): WorkbenchGrant {
     const watchCfg = this.config.getSettings().watchChats.find((c) => c.chatId === opts.chatId);
     if (!watchCfg || watchCfg.type !== 'direct') {
@@ -1513,7 +1542,7 @@ export class BotEngine extends EventEmitter {
       durationMinutes: opts.durationMinutes,
       maxTurns: opts.maxTurns,
       allowNetwork: opts.allowNetwork,
-      approvedBy: 'web_admin',
+      approvedBy: opts.approvedBy || 'web_admin',
     });
     if (opts.triggerNow) {
       void this.triggerApprovedWorkbenchRerun(grant.chatId, grant);
@@ -1644,7 +1673,14 @@ export class BotEngine extends EventEmitter {
       );
 
       // 4. 对比前后快照筛选安全交付文件并自动回传
-      sanitizeSandboxTree(runCtx.workspaceDir, { removeUnsafe: true });
+      const postSanitize = sanitizeSandboxTree(runCtx.workspaceDir, { removeUnsafe: true });
+      if (postSanitize.rejected.length > 0) {
+        this.recordSecurityAlert(
+          'sandbox_violation',
+          `[工作台] 检测到沙箱内非法符号链接/特殊文件并已清除: ${postSanitize.rejected.join(', ')}`,
+          { chatId, chatName },
+        );
+      }
       const diff = diffWorkbenchDeliverables(runCtx.workspaceDir, beforeSnapshot, originalNameMap);
 
       for (const blk of diff.blocked) {
@@ -1707,6 +1743,27 @@ export class BotEngine extends EventEmitter {
       };
     } catch (err) {
       const errMsg = (err as Error).message;
+      const isSecurityViolation = err instanceof DisallowedToolCallError;
+      if (isSecurityViolation) {
+        this.recordSecurityAlert(
+          'disallowed_tool_blocked',
+          `[工作台安全拦截] 检测到越权调用原生终端/禁用工具 (${err.toolName})，已强制中止`,
+          { chatId, chatName, detail: errMsg },
+        );
+      }
+      this.logger.error(`[工作台异常] ${chatName} (${grant.model}/${grant.effort}): ${errMsg}`, {
+        chatId,
+        chatName,
+        detail: errMsg,
+      });
+      this.workbench.recordRunError(
+        chatId,
+        chatName,
+        grant.model,
+        grant.effort,
+        errMsg,
+        isSecurityViolation,
+      );
       this.workbench.recordAudit(
         chatId,
         chatName,
