@@ -4,9 +4,12 @@ import path from 'node:path';
 import { Worker } from 'node:worker_threads';
 import { AgyFastReplyPool, type AgyClient } from './agyClient.js';
 import type { AiStudioClient } from './aiStudioClient.js';
+import { cleanExpiredSandboxCache, msUntilNextLocalTime, type CacheCleanupResult } from './cacheCleaner.js';
 import type { ConfigManager } from './config.js';
 import type { GeminiDecisionClient } from './decisionClient.js';
 import type { DshClient } from './dshClient.js';
+import { IdentityStore } from './identityStore.js';
+import { sanitizeOutboundGroundingLinks } from './linkSafety.js';
 import type { BotLogger } from './logger.js';
 import { DiaryMemoryStore } from './memoryStore.js';
 import type { StateStore } from './stateStore.js';
@@ -51,6 +54,7 @@ export class BotEngine extends EventEmitter {
   private readonly store: StateStore;
   private readonly fastReplyPool: AgyFastReplyPool;
   private readonly memoryStore: DiaryMemoryStore;
+  private readonly identityStore: IdentityStore;
 
   private running = false;
   private wxConnected = false;
@@ -63,6 +67,7 @@ export class BotEngine extends EventEmitter {
     geminiExhausted: false,
   };
   private usagePollTimer: NodeJS.Timeout | null = null;
+  private cacheCleanupTimer: NodeJS.Timeout | null = null;
 
   private resolvedChats = new Map<string, WatchChatConfig>();
   private workers = new Map<string, WorkerHandle>();
@@ -93,6 +98,7 @@ export class BotEngine extends EventEmitter {
     this.store = store;
     this.fastReplyPool = new AgyFastReplyPool(agy, config, logger);
     this.memoryStore = new DiaryMemoryStore(config.rootDir);
+    this.identityStore = new IdentityStore(config.rootDir);
   }
 
   getMemoryStore(): DiaryMemoryStore {
@@ -107,6 +113,36 @@ export class BotEngine extends EventEmitter {
     }
     void this.refreshAccountUsage();
     this.startUsagePoller();
+    this.startCacheCleanupScheduler();
+  }
+
+  private startCacheCleanupScheduler(fromDate = new Date()): void {
+    if (this.cacheCleanupTimer) {
+      clearTimeout(this.cacheCleanupTimer);
+      this.cacheCleanupTimer = null;
+    }
+    const waitMs = msUntilNextLocalTime(0, 20, fromDate);
+    this.cacheCleanupTimer = setTimeout(() => {
+      this.cacheCleanupTimer = null;
+      try {
+        const res = this.runCacheCleanupNow();
+        const mb = (res.freedBytes / (1024 * 1024)).toFixed(2);
+        this.logger.info(
+          `[定时缓存清理 00:20] 已清理 ${res.deletedFiles} 个过期文件、${res.deletedDirs} 个空目录（释放 ${mb} MB）`,
+        );
+      } catch (err) {
+        this.logger.warn(`[定时缓存清理 00:20] 清理异常: ${(err as Error).message}`);
+      }
+      this.startCacheCleanupScheduler(new Date(Date.now() + 2000));
+    }, waitMs);
+  }
+
+  runCacheCleanupNow(): CacheCleanupResult & { retentionDays: number; sandboxDir: string } {
+    const settings = this.config.getSettings();
+    const sandboxDir = this.config.resolvePath(settings.agy.sandboxDir || '.agy-sandbox');
+    const retentionDays = Math.max(1, Number(settings.media?.cacheRetentionDays ?? 14));
+    const res = cleanExpiredSandboxCache(sandboxDir, retentionDays);
+    return { ...res, retentionDays, sandboxDir };
   }
 
   private startUsagePoller(): void {
@@ -753,6 +789,10 @@ export class BotEngine extends EventEmitter {
       clearInterval(this.usagePollTimer);
       this.usagePollTimer = null;
     }
+    if (this.cacheCleanupTimer) {
+      clearTimeout(this.cacheCleanupTimer);
+      this.cacheCleanupTimer = null;
+    }
     this.fastReplyPool.dispose();
     for (const h of this.workers.values()) {
       h.worker.postMessage({ type: 'shutdown' });
@@ -773,6 +813,7 @@ export class BotEngine extends EventEmitter {
     this.fastReplyPool.ensureWarmed();
     await this.syncWatchChats();
     this.startUsagePoller();
+    this.startCacheCleanupScheduler();
     this.logger.info('配置与人设提示词已热重载（已同步至全部独立聊天线程）');
     this.emitState();
   }
@@ -904,10 +945,116 @@ export class BotEngine extends EventEmitter {
   async manualSendMessage(chatId: string, text: string): Promise<void> {
     const chatCfg = this.resolvedChats.get(chatId);
     if (!chatCfg) throw new Error(`未找到监听会话: ${chatId}`);
-    await this.wx.sendText(chatId, text);
+    const linkSafe = await sanitizeOutboundGroundingLinks(text, this.config.getSettings(), {
+      logger: (lvl, summary, detail) =>
+        this.logger.log(lvl, summary, { chatId, chatName: chatCfg.name, detail }),
+    });
+    for (const a of linkSafe.blockedAlerts) {
+      const entry: SecurityAlert = {
+        id: `alert-${Date.now()}-${++this.alertSeq}`,
+        timestamp: Date.now(),
+        kind: 'unsafe_link_blocked',
+        chatId,
+        chatName: chatCfg.name,
+        message: `已拦截不安全外链: ${a.url}（${a.reason}）`,
+        detail: `原始跳转: ${a.originalUrl}`,
+      };
+      this.securityAlerts.unshift(entry);
+      if (this.securityAlerts.length > 50) this.securityAlerts.length = 50;
+      this.emitState();
+    }
+    const safeText = linkSafe.text;
+    if (!safeText) {
+      throw new Error('外链安全清洗后消息内容为空，已取消发送');
+    }
+    await this.wx.sendText(chatId, safeText);
     const handle = this.workers.get(chatId);
-    handle?.worker.postMessage({ type: 'record_manual_outgoing', text });
-    this.logger.message(`[仪表盘手动发送] ${text}`, { chatId, chatName: chatCfg.name });
+    handle?.worker.postMessage({ type: 'record_manual_outgoing', text: safeText });
+    this.logger.message(`[仪表盘手动发送] ${safeText}`, { chatId, chatName: chatCfg.name });
+  }
+
+  async getChatMembers(
+    chatId: string,
+    forceRefresh = false,
+  ): Promise<
+    Array<{
+      id: string;
+      displayName: string;
+      aliases: string[];
+      hasOverride: boolean;
+      overrides: Record<string, unknown>;
+    }>
+  > {
+    const settings = this.config.getSettings();
+    const chatCfg = settings.watchChats.find((c) => c.chatId === chatId);
+    if (!chatCfg) {
+      throw new Error(`未找到监听会话: ${chatId}`);
+    }
+
+    const membersMap = new Map<string, string>();
+
+    if (chatCfg.type === 'group') {
+      try {
+        const liveMembers = await this.wx.getGroupMembers(chatId, forceRefresh);
+        for (const [uid, name] of liveMembers.entries()) {
+          if (uid && uid !== this.me?.username) {
+            membersMap.set(uid, name);
+          }
+        }
+      } catch {
+        // wx 离线时回退历史记录与已配置覆写
+      }
+
+      const history = this.store.getRecentHistory(chatId, 300);
+      for (const r of history) {
+        if (r.direction !== 'incoming') continue;
+        if (!r.senderId || r.senderId === 'self' || r.senderId === this.me?.username) continue;
+        if (!membersMap.has(r.senderId) || !membersMap.get(r.senderId)) {
+          membersMap.set(r.senderId, r.senderName || r.senderId);
+        }
+      }
+    } else {
+      membersMap.set(chatCfg.chatId, chatCfg.name || chatCfg.chatId);
+    }
+
+    const overridesMap = chatCfg.memberThresholds || {};
+    for (const [uid, ov] of Object.entries(overridesMap)) {
+      if (!uid) continue;
+      if (!membersMap.has(uid)) {
+        membersMap.set(uid, ov?.displayName || uid);
+      }
+    }
+
+    const items = Array.from(membersMap.entries()).map(([id, rawName]) => {
+      const idRec = this.identityStore.get(id);
+      const ov = overridesMap[id];
+      const displayName = rawName || idRec?.currentName || ov?.displayName || id;
+      const aliases = (idRec?.aliases || []).filter((a) => a && a !== displayName);
+      const hasOverride = Boolean(
+        ov &&
+          [
+            ov.chimeInThreshold,
+            ov.periodicChimeInThreshold,
+            ov.lateNightChimeInThreshold,
+            ov.webSearchThreshold,
+            ov.memorizeThreshold,
+            ov.secondaryMemorizeThreshold,
+          ].some((v) => typeof v === 'number' && Number.isFinite(v)),
+      );
+      return {
+        id,
+        displayName,
+        aliases,
+        hasOverride,
+        overrides: ov ? { ...ov } : {},
+      };
+    });
+
+    items.sort((a, b) => {
+      if (a.hasOverride !== b.hasOverride) return a.hasOverride ? -1 : 1;
+      return a.displayName.localeCompare(b.displayName, 'zh-CN');
+    });
+    return items;
   }
 
   async setChatEnabled(chatId: string, enabled: boolean): Promise<void> {

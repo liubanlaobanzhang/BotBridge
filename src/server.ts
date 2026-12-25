@@ -290,6 +290,26 @@ export function createServer(
     res.json({ ok: true, items: engine.getChatHistory(chatId, limit) });
   });
 
+  app.get('/api/sessions/:chatId/members', async (req: Request, res: Response) => {
+    try {
+      const chatId = decodeURIComponent(String(req.params.chatId));
+      const force = req.query.refresh === '1' || req.query.refresh === 'true';
+      const items = await engine.getChatMembers(chatId, force);
+      res.json({ ok: true, items });
+    } catch (err) {
+      res.status(400).json({ ok: false, error: (err as Error).message });
+    }
+  });
+
+  app.post('/api/cache/cleanup', (_req: Request, res: Response) => {
+    try {
+      const result = engine.runCacheCleanupNow();
+      res.json({ ok: true, ...result });
+    } catch (err) {
+      res.status(500).json({ ok: false, error: (err as Error).message });
+    }
+  });
+
   app.post('/api/sessions/:chatId/toggle', async (req: Request, res: Response) => {
     try {
       const chatId = decodeURIComponent(String(req.params.chatId));
