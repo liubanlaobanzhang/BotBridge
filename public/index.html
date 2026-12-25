@@ -1580,22 +1580,122 @@
       display: grid;
       grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
       gap: 14px 16px;
+      align-items: stretch;
+    }
+
+    .form-grid > div:not(.check-row) {
+      display: flex;
+      flex-direction: column;
+      min-width: 0;
+    }
+
+    .form-grid > div:not(.check-row) > .subtext:first-child {
+      margin-bottom: auto !important;
+      padding-bottom: 6px;
+      line-height: 1.4;
+    }
+
+    .form-grid > div:not(.check-row) > input,
+    .form-grid > div:not(.check-row) > select {
+      height: 40px;
+    }
+
+    .form-grid .label-with-preview {
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+      margin-bottom: auto;
+      padding-bottom: 6px;
     }
 
     .check-row {
       display: flex;
       align-items: center;
+      align-self: end;
       gap: 8px;
       font-size: var(--text-body);
       color: var(--text);
       min-height: 40px;
-      padding-top: 18px;
+      padding-top: 0;
     }
     .check-row input[type="checkbox"] {
       width: 18px;
       height: 18px;
       accent-color: var(--accent);
       cursor: pointer;
+    }
+
+    .member-th-toolbar {
+      display: flex;
+      gap: 10px;
+      align-items: center;
+      flex-wrap: wrap;
+      margin-bottom: 14px;
+    }
+    .member-th-list {
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    .member-th-row {
+      border: 1px solid var(--border);
+      border-radius: var(--radius-md);
+      background: var(--panel-2);
+      padding: 12px 14px;
+    }
+    .member-th-row.has-override {
+      border-color: var(--accent-border);
+      background: var(--accent-soft);
+    }
+    .member-th-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+      margin-bottom: 10px;
+    }
+    .member-th-name {
+      font-weight: 600;
+      font-size: var(--text-body);
+      color: var(--text);
+    }
+    .member-th-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
+      gap: 10px;
+      align-items: end;
+    }
+    .member-th-field {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      min-width: 0;
+    }
+    .member-th-field .subtext {
+      line-height: 1.3;
+    }
+    .member-th-field input {
+      height: 38px;
+    }
+
+    #btn-toggle .icon-pause { display: none; }
+    #btn-toggle.is-running .icon-play { display: none; }
+    #btn-toggle.is-running .icon-pause { display: inline-block; }
+
+    .topbar-inner .actions button {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      position: relative;
+    }
+    .topbar-inner .actions button svg {
+      flex: none;
+    }
+    .topbar-inner .actions .btn-icon-wrap {
+      display: inline-flex;
+      align-items: center;
     }
 
     .wx-chat-list {
@@ -1775,6 +1875,22 @@
 
     .anchor-section {
       scroll-margin-top: 112px;
+      animation: panelEnter var(--dur-med) var(--ease-out);
+    }
+
+    .anchor-section[hidden] {
+      display: none !important;
+    }
+
+    @keyframes panelEnter {
+      from {
+        opacity: 0;
+        transform: translateY(4px);
+      }
+      to {
+        opacity: 1;
+        transform: translateY(0);
+      }
     }
 
     .wx-modal-backdrop {
@@ -1863,8 +1979,28 @@
       .status-sep { display: none; }
       .status-strip { gap: 4px 10px; }
       .actions { width: 100%; justify-content: flex-start; gap: 8px; flex-wrap: wrap; }
-      .topbar-inner .actions { gap: 6px; flex-wrap: wrap; }
-      .topbar-inner .actions button { padding: 0 10px; font-size: var(--text-xs); }
+      .topbar-inner .actions { gap: 8px; flex-wrap: nowrap; justify-content: space-between; }
+      .topbar-inner .actions button {
+        width: 44px;
+        min-width: 44px;
+        height: 44px;
+        min-height: 44px;
+        padding: 0;
+        font-size: var(--text-xs);
+        flex: 0 0 auto;
+      }
+      .topbar-inner .actions .btn-label,
+      .topbar-inner .actions .runtime-trigger .chevron {
+        display: none;
+      }
+      .topbar-inner .actions .runtime-trigger #dot-runtime {
+        position: absolute;
+        top: 6px;
+        right: 6px;
+        width: 8px;
+        height: 8px;
+        margin: 0;
+      }
       .tabs {
         margin-bottom: 18px;
         -webkit-mask-image: linear-gradient(to right, #000 0, #000 calc(100% - 28px), transparent 100%);
@@ -1969,9 +2105,12 @@
           </div>
         </div>
         <div class="actions">
-          <button type="button" id="btn-runtime-popover" class="runtime-trigger" popovertarget="runtime-popover" aria-haspopup="dialog" aria-expanded="false">
+          <button type="button" id="btn-runtime-popover" class="runtime-trigger" popovertarget="runtime-popover" aria-haspopup="dialog" aria-expanded="false" aria-label="运行详情" title="运行详情">
             <span id="dot-runtime" class="dot ok"></span>
-            <span>运行详情</span>
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M22 12h-4l-3 9L9 3l-3 9H2"/>
+            </svg>
+            <span class="btn-label">运行详情</span>
             <svg class="chevron" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <path d="m6 9 6 6 6-6"/>
             </svg>
@@ -2018,9 +2157,33 @@
               <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/>
             </svg>
           </button>
-          <button type="button" id="btn-refresh">刷新状态</button>
-          <button type="button" id="btn-logout" class="danger" style="display:none;">退出登录</button>
-          <button type="button" id="btn-toggle" class="primary">启动监听</button>
+          <button type="button" id="btn-refresh" aria-label="刷新状态" title="刷新状态">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/>
+              <path d="M3 3v5h5"/>
+              <path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/>
+              <path d="M16 16h5v5"/>
+            </svg>
+            <span class="btn-label">刷新状态</span>
+          </button>
+          <button type="button" id="btn-logout" class="danger" style="display:none;" aria-label="退出登录" title="退出登录">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/>
+              <polyline points="16 17 21 12 16 7"/>
+              <line x1="21" x2="9" y1="12" y2="12"/>
+            </svg>
+            <span class="btn-label">退出登录</span>
+          </button>
+          <button type="button" id="btn-toggle" class="primary" aria-label="启动监听" title="启动监听">
+            <svg class="icon-play" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <polygon points="6 3 20 12 6 21 6 3"/>
+            </svg>
+            <svg class="icon-pause" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <rect x="6" y="4" width="4" height="16" rx="1"/>
+              <rect x="14" y="4" width="4" height="16" rx="1"/>
+            </svg>
+            <span class="btn-label">启动监听</span>
+          </button>
         </div>
       </div>
     </div>
@@ -2033,7 +2196,7 @@
         <div class="sheet-header" style="margin-bottom:8px;">
           <div>
             <h2 class="sheet-title" style="color:var(--red);">安全与权限墙实时告警</h2>
-            <div class="subtext">检测到触碰权限墙或发送可执行文件附件时将立即上报</div>
+            <div class="subtext">检测到触碰权限墙、可执行文件附件或不安全外链时将立即上报</div>
           </div>
           <button type="button" class="danger compact" id="btn-clear-alerts">清空告警</button>
         </div>
@@ -2047,6 +2210,7 @@
       <button type="button" class="tab" role="tab" id="nav-logs" aria-selected="false" data-tab="logs">实时日志</button>
       <button type="button" class="tab" role="tab" id="nav-memory" aria-selected="false" data-tab="memory">记忆与人设</button>
       <button type="button" class="tab" role="tab" id="nav-engine" aria-selected="false" data-tab="engine">引擎与策略</button>
+      <button type="button" class="tab" role="tab" id="nav-thresholds" aria-selected="false" data-tab="thresholds">阈值设置</button>
       <button type="button" class="tab" role="tab" id="nav-system" aria-selected="false" data-tab="system">系统与安全</button>
     </div>
 
@@ -2133,9 +2297,12 @@
       <div class="anchor-layout">
         <nav class="anchor-nav" aria-label="记忆与人设目录">
           <div class="anchor-nav-title">目录导航</div>
-          <button type="button" class="anchor-link active" onclick="scrollToAnchor('sec-mem-diary', this)">diary.md 记忆库</button>
+          <button type="button" class="anchor-link active" aria-current="page" onclick="scrollToAnchor('sec-mem-diary', this)">diary.md 记忆库</button>
           <button type="button" class="anchor-link" onclick="scrollToAnchor('sec-mem-params', this)">记忆参数</button>
           <button type="button" class="anchor-link" onclick="scrollToAnchor('sec-mem-persona', this)">人设系统提示词</button>
+          <div class="anchor-nav-action">
+            <button type="button" class="primary btn-save-all-visual" style="width:100%;">保存全部设置</button>
+          </div>
         </nav>
         <div class="anchor-content">
           <div id="sec-mem-diary" class="anchor-section">
@@ -2181,26 +2348,21 @@
         </div>
       </div>
           </div>
-          <div id="sec-mem-params" class="anchor-section">
+          <div id="sec-mem-params" class="anchor-section" hidden>
             <div class="card" >
           <div class="card-header">
             <div>
-              <h3 class="card-title">长期记忆参数 (memory / diary.md)</h3>
-              <div class="subtext">由独立记忆巡检线程扫描近窗口内的纯文本聊天记录，Decision 分档判定：达到高档及以上写入长期记忆；介于低档与高档之间写入二级记忆，并在提炼总结后再次调用 Decision 判定保留时长（按 sigmoid((p-0.5)*5)*84 计算有效期小时数）</div>
+              <h3 class="card-title">长期记忆开关与提炼引擎 (memory / diary.md)</h3>
+              <div class="subtext">双档记忆阈值、扫描间隔、有效期与容量上限已集中迁移至「阈值设置」标签页</div>
             </div>
-            <button class="primary" onclick="saveVisualSettings('长期记忆参数已保存并热重载')">保存记忆配置</button>
+            <div class="actions">
+              <button type="button" onclick="switchTab('thresholds'); scrollToAnchor('sec-th-memory');">前往记忆阈值</button>
+              <button class="primary" onclick="saveVisualSettings('长期记忆参数已保存并热重载')">保存记忆配置</button>
+            </div>
           </div>
           <div class="form-grid">
             <div class="check-row"><input id="mem-enabled" type="checkbox" /><label for="mem-enabled">启用长期记忆功能总开关 (memory.enabled)</label></div>
             <div class="check-row"><input id="mem-daily-organize" type="checkbox" /><label for="mem-daily-organize">新一天启动时自动整理 diary.md (dailyOrganizeEnabled)</label></div>
-            <div><div class="subtext" style="margin-bottom:4px;">独立记忆线程扫描间隔（秒） (scanIntervalSeconds)</div><input id="mem-scan-interval" type="text" /></div>
-            <div><div class="subtext" style="margin-bottom:4px;">低档阈值 · 进入二级记忆 0~1 (secondaryMemorizeThreshold)</div><input id="mem-secondary-threshold" type="text" /></div>
-            <div><div class="subtext" style="margin-bottom:4px;">高档阈值 · 进入长期记忆 0~1 (memorizeThreshold)</div><input id="mem-threshold" type="text" /></div>
-            <div><div class="subtext" style="margin-bottom:4px;">二级记忆默认/手动有效期（小时） (secondaryTtlHours)</div><input id="mem-secondary-ttl-hours" type="text" /></div>
-            <div><div class="subtext" style="margin-bottom:4px;">单会话记忆上限条数 (maxEntriesPerChat)</div><input id="mem-max-chat" type="text" /></div>
-            <div><div class="subtext" style="margin-bottom:4px;">全局核心记忆上限条数 (maxGlobalEntries)</div><input id="mem-max-global" type="text" /></div>
-            <div><div class="subtext" style="margin-bottom:4px;">新会话开场注入的核心记忆条数 (coreInjectCount)</div><input id="mem-core-inject" type="text" /></div>
-            <div><div class="subtext" style="margin-bottom:4px;">每轮按相关性动态检索召回条数 (recallTopK)</div><input id="mem-recall-k" type="text" /></div>
             <div>
               <div class="subtext" style="margin-bottom:4px;">后台提炼引擎 (autoExtractProvider)</div>
               <select id="mem-provider">
@@ -2211,7 +2373,7 @@
           </div>
         </div>
           </div>
-          <div id="sec-mem-persona" class="anchor-section">
+          <div id="sec-mem-persona" class="anchor-section" hidden>
             <div class="sheet">
         <div class="sheet-header">
           <div>
@@ -2239,14 +2401,14 @@
       <div class="anchor-layout">
         <nav class="anchor-nav" aria-label="引擎与策略目录">
           <div class="anchor-nav-title">目录导航</div>
-          <button type="button" class="anchor-link active" onclick="scrollToAnchor('sec-eng-agy', this)">AGY 主引擎</button>
+          <button type="button" class="anchor-link active" aria-current="page" onclick="scrollToAnchor('sec-eng-agy', this)">AGY 主引擎</button>
           <button type="button" class="anchor-link" onclick="scrollToAnchor('sec-eng-decision', this)">Gemini Decision</button>
           <button type="button" class="anchor-link" onclick="scrollToAnchor('sec-eng-aistudio', this)">AI Studio API</button>
           <button type="button" class="anchor-link" onclick="scrollToAnchor('sec-eng-dsh', this)">dsh-tui 替班</button>
           <button type="button" class="anchor-link" onclick="scrollToAnchor('sec-eng-context', this)">上下文与巡检</button>
           <button type="button" class="anchor-link" onclick="scrollToAnchor('sec-eng-concurrency', this)">并发调度</button>
           <div class="anchor-nav-action">
-            <button type="button" class="primary" id="btn-save-all-visual" style="width:100%;">保存全部设置</button>
+            <button type="button" class="primary btn-save-all-visual" id="btn-save-all-visual" style="width:100%;">保存全部设置</button>
           </div>
         </nav>
         <div class="anchor-content">
@@ -2265,9 +2427,11 @@
           </div>
           <div class="form-grid">
             <div style="grid-column:span 2;">
-              <div class="subtext" style="margin-bottom:4px;">选择基座模型（已按后缀合并并隐藏 orchestrator）</div>
+              <div class="label-with-preview">
+                <div class="subtext">选择基座模型（已按后缀合并并隐藏 orchestrator）</div>
+                <div class="subtext mono" id="agy-resolved-model-preview"></div>
+              </div>
               <select id="agy-model-select"></select>
-              <div class="subtext mono" id="agy-resolved-model-preview" style="margin-top:4px;"></div>
             </div>
             <div id="agy-effort-wrap">
               <div class="subtext" style="margin-bottom:4px;">思考强度（对应模型最后一个「-」后缀，同步 agy.effort）</div>
@@ -2316,15 +2480,16 @@
           </div>
         </div>
           </div>
-          <div id="sec-eng-decision" class="anchor-section">
+          <div id="sec-eng-decision" class="anchor-section" hidden>
             <!-- 2. Gemini Decision API -->
         <div class="card" >
           <div class="card-header">
             <div>
               <h3 class="card-title">Gemini Decision API (decision)</h3>
-              <div class="subtext">填写 Google AI Studio API Key 后即启用 0 输出 token 极速概率判定，代理仅对 Decision 请求生效</div>
+              <div class="subtext">填写 Google AI Studio API Key 后即启用 0 输出 token 极速概率判定；概率阈值与传图策略请前往「阈值设置」</div>
             </div>
             <div class="actions">
+              <button type="button" onclick="switchTab('thresholds'); scrollToAnchor('sec-th-decision');">前往决策阈值</button>
               <button id="btn-test-decision">测试连通性</button>
               <button class="primary" id="btn-save-decision">保存 Decision 配置</button>
             </div>
@@ -2353,14 +2518,6 @@
               <input id="dec-proxy" type="text" placeholder="例如 http://127.0.0.1:7890" />
             </div>
             <div>
-              <div class="subtext" style="margin-bottom:4px;">群聊主动插话概率阈值 (0~1，越高越克制)</div>
-              <input id="dec-chime-th" type="text" value="0.6" />
-            </div>
-            <div>
-              <div class="subtext" style="margin-bottom:4px;">联网搜索概率阈值 (0~1，越高越少触发联网)</div>
-              <input id="dec-search-th" type="text" value="0.65" />
-            </div>
-            <div>
               <div class="subtext" style="margin-bottom:4px;">连通性测试超时 ms (testTimeoutMs)</div>
               <input id="dec-test-timeout" type="text" value="5000" />
             </div>
@@ -2369,7 +2526,7 @@
           </div>
         </div>
           </div>
-          <div id="sec-eng-aistudio" class="anchor-section">
+          <div id="sec-eng-aistudio" class="anchor-section" hidden>
             <!-- 3. AI Studio API -->
         <div class="card" >
           <div class="card-header">
@@ -2412,7 +2569,7 @@
           </div>
         </div>
           </div>
-          <div id="sec-eng-dsh" class="anchor-section">
+          <div id="sec-eng-dsh" class="anchor-section" hidden>
             <!-- 4. dsh-tui 替班设置 -->
         <div class="card" >
           <div class="card-header">
@@ -2457,66 +2614,50 @@
           </div>
         </div>
           </div>
-          <div id="sec-eng-context" class="anchor-section">
-            <!-- 5. 上下文压缩 / 深夜模式 / 定时巡检 / 额度巡检 -->
+          <div id="sec-eng-context" class="anchor-section" hidden>
+            <!-- 5. 上下文开关 / 深夜模式 / 定时巡检 / 额度巡检 -->
         <div class="card" >
           <div class="card-header">
             <div>
-              <h3 class="card-title">上下文、深夜巡逻与定时巡检策略</h3>
-              <div class="subtext">对应 settings.json 中的 context / lateNight / periodicChimeIn / quota 字段</div>
+              <h3 class="card-title">上下文开关、深夜时段与巡检周期</h3>
+              <div class="subtext">压缩轮数、消息窗口、空闲换新及接话阈值等数值已集中迁移至「阈值设置」标签页</div>
             </div>
-            <button class="primary" onclick="saveVisualSettings('上下文与调度策略已保存并热重载')">保存策略配置</button>
+            <div class="actions">
+              <button type="button" onclick="switchTab('thresholds'); scrollToAnchor('sec-th-context');">前往上下文阈值</button>
+              <button class="primary" onclick="saveVisualSettings('上下文与调度策略已保存并热重载')">保存策略配置</button>
+            </div>
           </div>
           <div class="form-grid">
             <div class="check-row"><input id="ctx-enable-compaction" type="checkbox" /><label for="ctx-enable-compaction">启用上下文压缩 (enableCompaction)</label></div>
-            <div><div class="subtext" style="margin-bottom:4px;">压缩触发轮数 (maxTurnsBeforeCompact)</div><input id="ctx-max-turns" type="text" /></div>
-            <div><div class="subtext" style="margin-bottom:4px;">压缩触发累计字符数（仅启用压缩时生效，按字符计，非 Token）</div><input id="ctx-max-chars" type="text" /></div>
-            <div><div class="subtext" style="margin-bottom:4px;">换新会话前压缩次数 (maxCompactionsBeforeReset)</div><input id="ctx-max-comp" type="text" /></div>
-            <div><div class="subtext" style="margin-bottom:4px;">总结回溯小时 (summaryLookbackHours)</div><input id="ctx-summary-h" type="text" /></div>
-            <div><div class="subtext" style="margin-bottom:4px;">历史保留小时 (historyRetentionHours)</div><input id="ctx-retain-h" type="text" /></div>
-            <div><div class="subtext" style="margin-bottom:4px;">无应答自动换新分钟数（0 关闭；需与右侧最小 Token 同时满足）</div><input id="ctx-idle-min" type="text" /></div>
-            <div><div class="subtext" style="margin-bottom:4px;">换新最小输入 Token（达到此值且超过左侧分钟数无回复时换新）</div><input id="ctx-idle-tok" type="text" /></div>
-            <div><div class="subtext" style="margin-bottom:4px;">上下文窗口大小 (contextWindowTokens)</div><input id="ctx-window" type="text" /></div>
-            <div><div class="subtext" style="margin-bottom:4px;">被@触发附带上下文条数 (mentionContextMessages)</div><input id="ctx-mention-bg" type="text" /></div>
-            <div><div class="subtext" style="margin-bottom:4px;">群聊普通回复背景条数 (groupBackgroundMessages)</div><input id="ctx-group-bg" type="text" /></div>
             <div class="check-row"><input id="ctx-quote-enabled" type="checkbox" /><label for="ctx-quote-enabled">引用消息展开前后上下文 (enableQuoteContext)</label></div>
-            <div><div class="subtext" style="margin-bottom:4px;">引用前读取条数 (quoteContextBefore)</div><input id="ctx-quote-before" type="text" /></div>
-            <div><div class="subtext" style="margin-bottom:4px;">引用后读取条数 (quoteContextAfter)</div><input id="ctx-quote-after" type="text" /></div>
-            <div><div class="subtext" style="margin-bottom:4px;">定时巡检单次读取上限（条） (periodicBufferMaxMessages)</div><input id="ctx-periodic-max" type="text" /></div>
-            <div><div class="subtext" style="margin-bottom:4px;">忙碌期间排队合并上限（条） (queuedMergeMaxMessages)</div><input id="ctx-queued-max" type="text" /></div>
-            <div><div class="subtext" style="margin-bottom:4px;">总结回溯最大读取条数（回溯小时数内最多读取的历史条数）</div><input id="ctx-summary-max" type="text" /></div>
-            <div><div class="subtext" style="margin-bottom:4px;">私聊快反副槽位附带最近消息条数 (fastReplyDirectContextMessages)</div><input id="ctx-direct-fast-bg" type="text" /></div>
-          </div>
-          <div class="form-grid" style="margin-top:14px;padding-top:14px;border-top:1px solid var(--border);">
             <div class="check-row"><input id="ln-enabled" type="checkbox" /><label for="ln-enabled">启用深夜独立巡逻参数 (lateNight)</label></div>
             <div><div class="subtext" style="margin-bottom:4px;">深夜开始 (startTime)</div><input id="ln-start" type="text" /></div>
             <div><div class="subtext" style="margin-bottom:4px;">深夜结束 (endTime)</div><input id="ln-end" type="text" /></div>
             <div><div class="subtext" style="margin-bottom:4px;">深夜巡逻间隔 秒 (intervalSeconds)</div><input id="ln-interval" type="text" /></div>
-            <div><div class="subtext" style="margin-bottom:4px;">深夜时段插话阈值 (0~1，深夜内覆盖默认插话阈值)</div><input id="ln-threshold" type="text" /></div>
             <div class="check-row"><input id="pc-enabled" type="checkbox" /><label for="pc-enabled">启用平时定时巡检 (periodicChimeIn)</label></div>
             <div><div class="subtext" style="margin-bottom:4px;">巡检周期 秒 (intervalSeconds)</div><input id="pc-interval" type="text" /></div>
-            <div><div class="subtext" style="margin-bottom:4px;">平时定时巡检接话阈值 (0~1，安静群聊定时扫描时的接话门槛)</div><input id="pc-threshold" type="text" /></div>
             <div><div class="subtext" style="margin-bottom:4px;">额度巡检间隔 秒 (quota.pollIntervalSeconds)</div><input id="quota-interval" type="text" /></div>
           </div>
         </div>
           </div>
-          <div id="sec-eng-concurrency" class="anchor-section">
-            <!-- 5.5 并发调度与长期记忆参数 -->
+          <div id="sec-eng-concurrency" class="anchor-section" hidden>
+            <!-- 5.5 并发调度与引用策略 -->
         <div class="card" >
           <div class="card-header">
             <div>
               <h3 class="card-title">并发调度与引用策略 (concurrency)</h3>
-              <div class="subtext">独立 Decision 线程与 AGY 生成线程分离；高优消息并发走共享预热副槽位，普通插话排队合并并支持过时放弃</div>
+              <div class="subtext">独立 Decision 线程与 AGY 生成线程分离；排队过时放弃阈值已迁移至「阈值设置」标签页</div>
             </div>
-            <button class="primary" onclick="saveVisualSettings('并发与引用策略已保存并热重载')">保存并发配置</button>
+            <div class="actions">
+              <button type="button" onclick="switchTab('thresholds'); scrollToAnchor('sec-th-context');">前往队列阈值</button>
+              <button class="primary" onclick="saveVisualSettings('并发与引用策略已保存并热重载')">保存并发配置</button>
+            </div>
           </div>
           <div class="form-grid">
             <div class="check-row"><input id="conc-enabled" type="checkbox" /><label for="conc-enabled">启用智能混合并发调度 (enabled)</label></div>
             <div class="check-row"><input id="conc-quote-busy" type="checkbox" /><label for="conc-quote-busy">主 AGY 忙碌期间触发回复强制引用 (quoteWhenBusy)</label></div>
             <div class="check-row"><input id="conc-sync-main" type="checkbox" /><label for="conc-sync-main">副槽位并发回复后同步回主对话上下文 (syncFastReplyToMain)</label></div>
             <div><div class="subtext" style="margin-bottom:4px;">预热快反副槽位数量 (0~4，主线程忙碌时并行响应 @ 与私聊)</div><input id="conc-pool-size" type="text" /></div>
-            <div><div class="subtext" style="margin-bottom:4px;">排队普通插话超时放弃秒数（0 关闭；需与右侧新增消息数同时满足）</div><input id="conc-stale-sec" type="text" /></div>
-            <div><div class="subtext" style="margin-bottom:4px;">放弃所需群聊新增消息数（等待超时且新增达此条数时放弃）</div><input id="conc-stale-msgs" type="text" /></div>
           </div>
         </div>
           </div>
@@ -2524,14 +2665,172 @@
       </div>
     </section>
 
-    <!-- Tab 5: System & Security (sticky left anchor nav + right form stream) -->
+    <!-- Tab 5: Dedicated Threshold Settings -->
+    <section id="tab-thresholds" class="tab-pane" role="tabpanel" aria-labelledby="nav-thresholds">
+      <div class="anchor-layout">
+        <nav class="anchor-nav" aria-label="阈值设置目录">
+          <div class="anchor-nav-title">目录导航</div>
+          <button type="button" class="anchor-link active" aria-current="page" onclick="scrollToAnchor('sec-th-decision', this)">决策与巡检阈值</button>
+          <button type="button" class="anchor-link" onclick="scrollToAnchor('sec-th-memory', this)">记忆与容量阈值</button>
+          <button type="button" class="anchor-link" onclick="scrollToAnchor('sec-th-context', this)">上下文与缓存阈值</button>
+          <button type="button" class="anchor-link" onclick="scrollToAnchor('sec-th-chats', this)">单会话覆盖阈值</button>
+          <button type="button" class="anchor-link" onclick="scrollToAnchor('sec-th-members', this)">群聊单成员阈值</button>
+          <div class="anchor-nav-action">
+            <button type="button" class="primary btn-save-all-visual" style="width:100%;">保存全部设置</button>
+          </div>
+        </nav>
+        <div class="anchor-content">
+          <div id="sec-th-decision" class="anchor-section">
+            <div class="card">
+              <div class="card-header">
+                <div>
+                  <h3 class="card-title">决策、巡检与额度全局阈值</h3>
+                  <div class="subtext">概率阈值范围 0~1，越高越克制；群聊单成员若已单独覆写，将优先使用成员阈值</div>
+                </div>
+                <button type="button" class="primary btn-save-all-visual">保存阈值设置</button>
+              </div>
+              <div class="form-grid">
+                <div><div class="subtext" style="margin-bottom:4px;">群聊活跃窗口插话阈值 (decision.chimeInThreshold)</div><input id="dec-chime-th" type="text" value="0.6" /></div>
+                <div><div class="subtext" style="margin-bottom:4px;">联网搜索判定阈值 (decision.webSearchThreshold)</div><input id="dec-search-th" type="text" value="0.65" /></div>
+                <div><div class="subtext" style="margin-bottom:4px;">平时定时巡检接话阈值 (periodicChimeIn.threshold)</div><input id="pc-threshold" type="text" value="0.65" /></div>
+                <div><div class="subtext" style="margin-bottom:4px;">深夜时段插话阈值 (lateNight.chimeInThreshold)</div><input id="ln-threshold" type="text" value="0.55" /></div>
+                <div><div class="subtext" style="margin-bottom:4px;">额度耗尽判定阈值 (quota.exhaustedThreshold)</div><input id="quota-exhausted-th" type="text" value="0.001" /></div>
+                <div class="check-row"><input id="dec-include-images" type="checkbox" /><label for="dec-include-images">接话与联网 Decision 判定也附带图片（默认关闭以保持低延迟）</label></div>
+              </div>
+            </div>
+          </div>
+
+          <div id="sec-th-memory" class="anchor-section" hidden>
+            <div class="card">
+              <div class="card-header">
+                <div>
+                  <h3 class="card-title">记忆双档阈值、TTL 与容量上限</h3>
+                  <div class="subtext">记忆巡检默认携带窗口内全部图片与表情包；低档阈值不能高于高档阈值</div>
+                </div>
+                <button type="button" class="primary btn-save-all-visual">保存阈值设置</button>
+              </div>
+              <div class="form-grid">
+                <div><div class="subtext" style="margin-bottom:4px;">低档阈值 / 进入二级记忆 0~1 (secondaryMemorizeThreshold)</div><input id="mem-secondary-threshold" type="text" /></div>
+                <div><div class="subtext" style="margin-bottom:4px;">高档阈值 / 进入长期记忆 0~1 (memorizeThreshold)</div><input id="mem-threshold" type="text" /></div>
+                <div><div class="subtext" style="margin-bottom:4px;">二级记忆默认/手动有效期（小时） (secondaryTtlHours)</div><input id="mem-secondary-ttl-hours" type="text" /></div>
+                <div><div class="subtext" style="margin-bottom:4px;">独立记忆线程扫描间隔（秒） (scanIntervalSeconds)</div><input id="mem-scan-interval" type="text" /></div>
+                <div><div class="subtext" style="margin-bottom:4px;">单会话记忆上限条数 (maxEntriesPerChat)</div><input id="mem-max-chat" type="text" /></div>
+                <div><div class="subtext" style="margin-bottom:4px;">全局核心记忆上限条数 (maxGlobalEntries)</div><input id="mem-max-global" type="text" /></div>
+                <div><div class="subtext" style="margin-bottom:4px;">新会话开场注入的核心记忆条数 (coreInjectCount)</div><input id="mem-core-inject" type="text" /></div>
+                <div><div class="subtext" style="margin-bottom:4px;">每轮按相关性动态检索召回条数 (recallTopK)</div><input id="mem-recall-k" type="text" /></div>
+              </div>
+            </div>
+          </div>
+
+          <div id="sec-th-context" class="anchor-section" hidden>
+            <div class="card">
+              <div class="card-header">
+                <div>
+                  <h3 class="card-title">上下文、并发队列与缓存清理阈值</h3>
+                  <div class="subtext">系统每天本地时间 00:20 自动清理沙箱 media/、_outbox/ 及根目录中超过保留天数的非隐藏缓存文件</div>
+                </div>
+                <div class="actions">
+                  <button type="button" id="btn-run-cache-cleanup">立即清理过期缓存</button>
+                  <button type="button" class="primary btn-save-all-visual">保存阈值设置</button>
+                </div>
+              </div>
+              <div class="form-grid">
+                <div><div class="subtext" style="margin-bottom:4px;">压缩触发轮数 (maxTurnsBeforeCompact)</div><input id="ctx-max-turns" type="text" /></div>
+                <div><div class="subtext" style="margin-bottom:4px;">压缩触发累计字符数（仅启用压缩时生效）</div><input id="ctx-max-chars" type="text" /></div>
+                <div><div class="subtext" style="margin-bottom:4px;">换新会话前压缩次数 (maxCompactionsBeforeReset)</div><input id="ctx-max-comp" type="text" /></div>
+                <div><div class="subtext" style="margin-bottom:4px;">总结回溯小时 (summaryLookbackHours)</div><input id="ctx-summary-h" type="text" /></div>
+                <div><div class="subtext" style="margin-bottom:4px;">历史保留小时 (historyRetentionHours)</div><input id="ctx-retain-h" type="text" /></div>
+                <div><div class="subtext" style="margin-bottom:4px;">无应答自动换新分钟数（0 关闭）</div><input id="ctx-idle-min" type="text" /></div>
+                <div><div class="subtext" style="margin-bottom:4px;">换新最小输入 Token (idleResetMinInputTokens)</div><input id="ctx-idle-tok" type="text" /></div>
+                <div><div class="subtext" style="margin-bottom:4px;">上下文窗口大小 (contextWindowTokens)</div><input id="ctx-window" type="text" /></div>
+                <div><div class="subtext" style="margin-bottom:4px;">被@触发附带上下文条数 (mentionContextMessages)</div><input id="ctx-mention-bg" type="text" /></div>
+                <div><div class="subtext" style="margin-bottom:4px;">群聊普通回复背景条数 (groupBackgroundMessages)</div><input id="ctx-group-bg" type="text" /></div>
+                <div><div class="subtext" style="margin-bottom:4px;">引用前读取条数 (quoteContextBefore)</div><input id="ctx-quote-before" type="text" /></div>
+                <div><div class="subtext" style="margin-bottom:4px;">引用后读取条数 (quoteContextAfter)</div><input id="ctx-quote-after" type="text" /></div>
+                <div><div class="subtext" style="margin-bottom:4px;">定时巡检单次读取上限（条） (periodicBufferMaxMessages)</div><input id="ctx-periodic-max" type="text" /></div>
+                <div><div class="subtext" style="margin-bottom:4px;">忙碌期间排队合并上限（条） (queuedMergeMaxMessages)</div><input id="ctx-queued-max" type="text" /></div>
+                <div><div class="subtext" style="margin-bottom:4px;">总结回溯最大读取条数 (summaryMaxMessages)</div><input id="ctx-summary-max" type="text" /></div>
+                <div><div class="subtext" style="margin-bottom:4px;">私聊快反副槽位附带最近消息条数 (fastReplyDirectContextMessages)</div><input id="ctx-direct-fast-bg" type="text" /></div>
+                <div><div class="subtext" style="margin-bottom:4px;">排队普通插话超时放弃秒数（0 关闭）</div><input id="conc-stale-sec" type="text" /></div>
+                <div><div class="subtext" style="margin-bottom:4px;">放弃所需群聊新增消息数 (staleQueueMinNewMessages)</div><input id="conc-stale-msgs" type="text" /></div>
+                <div><div class="subtext" style="margin-bottom:4px;">媒体最大缓存文件数（0 仅按天数清理）</div><input id="media-cache" type="text" /></div>
+                <div><div class="subtext" style="margin-bottom:4px;">文件缓存保留天数（每天 00:20 清理，默认 14）</div><input id="media-retention-days" type="text" /></div>
+              </div>
+            </div>
+          </div>
+
+          <div id="sec-th-chats" class="anchor-section" hidden>
+            <div class="card">
+              <div class="card-header">
+                <div>
+                  <h3 class="card-title">单会话覆盖阈值 (watchChats[])</h3>
+                  <div class="subtext">留空表示继承全局默认阈值；修改后点击保存即可热重载生效</div>
+                </div>
+                <button type="button" class="primary btn-save-all-visual">保存阈值设置</button>
+              </div>
+              <div class="member-th-toolbar">
+                <select id="th-chat-select" aria-label="选择监听会话" style="max-width:360px;"></select>
+                <button type="button" id="btn-th-chat-clear">清空该会话覆写</button>
+              </div>
+              <div class="form-grid" id="th-chat-form-grid">
+                <div><div class="subtext" style="margin-bottom:4px;">被@后活跃窗口秒数 (activeWindowSeconds)</div><input id="th-chat-active-win" type="text" placeholder="继承全局 (60)" /></div>
+                <div><div class="subtext" style="margin-bottom:4px;">活跃窗口最大插话次数 (maxChimeInsPerWindow)</div><input id="th-chat-max-chime" type="text" placeholder="继承全局 (3)" /></div>
+                <div><div class="subtext" style="margin-bottom:4px;">消息防抖合并毫秒数 (debounceMs)</div><input id="th-chat-debounce" type="text" placeholder="群5000 / 私2000" /></div>
+                <div><div class="subtext" style="margin-bottom:4px;">近期上下文参考条数 (recentContextMessages)</div><input id="th-chat-recent-ctx" type="text" placeholder="继承全局 (10)" /></div>
+                <div><div class="subtext" style="margin-bottom:4px;">群聊白天巡检间隔秒数 (periodicChimeInIntervalSeconds)</div><input id="th-chat-pc-interval" type="text" placeholder="继承全局" /></div>
+                <div><div class="subtext" style="margin-bottom:4px;">群聊白天巡检接话阈值 0~1 (periodicChimeInThreshold)</div><input id="th-chat-pc-th" type="text" placeholder="继承全局" /></div>
+                <div><div class="subtext" style="margin-bottom:4px;">空闲自动换新分钟数 (idleResetMinutes)</div><input id="th-chat-idle-min" type="text" placeholder="继承全局" /></div>
+                <div><div class="subtext" style="margin-bottom:4px;">空闲换新最小输入 Token (idleResetMinInputTokens)</div><input id="th-chat-idle-tok" type="text" placeholder="继承全局" /></div>
+              </div>
+            </div>
+          </div>
+
+          <div id="sec-th-members" class="anchor-section" hidden>
+            <div class="card">
+              <div class="card-header">
+                <div>
+                  <h3 class="card-title">群聊单成员专属阈值</h3>
+                  <div class="subtext">可针对群聊内每位成员覆写 6 项概率阈值（留空则继承群级 / 全局）；同一批次多人发言时取有效阈值最低值（最易触发者）</div>
+                </div>
+                <div class="actions">
+                  <button type="button" id="btn-th-members-refresh">刷新群成员</button>
+                  <button type="button" class="primary btn-save-all-visual">保存阈值设置</button>
+                </div>
+              </div>
+              <div class="member-th-toolbar">
+                <select id="th-member-group-select" aria-label="选择群聊" style="max-width:300px;"></select>
+                <input id="th-member-search" type="text" placeholder="搜索昵称 / 曾用名 / wxid..." style="max-width:240px;" />
+                <label class="check-row" style="min-height:40px;align-self:center;margin:0;padding:0 4px;">
+                  <input id="th-member-only-custom" type="checkbox" />
+                  <span>仅显示已自定义</span>
+                </label>
+              </div>
+              <div class="member-th-toolbar" style="padding-top:10px;border-top:1px solid var(--border);">
+                <input id="th-member-manual-id" type="text" placeholder="离线手动添加成员 wxid..." style="max-width:260px;" />
+                <input id="th-member-manual-name" type="text" placeholder="备注昵称（可选）" style="max-width:200px;" />
+                <button type="button" id="btn-th-member-add">添加成员</button>
+              </div>
+              <div id="th-members-list" class="member-th-list">
+                <div class="subtext" style="padding:12px;">请先选择监听中的群聊</div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Tab 6: System & Security (sticky left anchor nav + right form stream) -->
     <section id="tab-system" class="tab-pane" role="tabpanel" aria-labelledby="nav-system">
       <div class="anchor-layout">
         <nav class="anchor-nav" aria-label="系统与安全目录">
           <div class="anchor-nav-title">目录导航</div>
-          <button type="button" class="anchor-link active" onclick="scrollToAnchor('sec-sys-wx', this)">微信与媒体</button>
+          <button type="button" class="anchor-link active" aria-current="page" onclick="scrollToAnchor('sec-sys-wx', this)">微信与媒体</button>
+          <button type="button" class="anchor-link" onclick="scrollToAnchor('sec-sys-links', this)">外链安全检测</button>
           <button type="button" class="anchor-link" onclick="scrollToAnchor('sec-sys-auth', this)">认证与 Passkey</button>
           <button type="button" class="anchor-link" onclick="scrollToAnchor('sec-sys-json', this)">settings.json 源码</button>
+          <div class="anchor-nav-action">
+            <button type="button" class="primary btn-save-all-visual" style="width:100%;">保存全部设置</button>
+          </div>
         </nav>
         <div class="anchor-content">
           <div id="sec-sys-wx" class="anchor-section">
@@ -2567,11 +2866,55 @@
             <div class="check-row"><input id="media-files" type="checkbox" /><label for="media-files">接收附件文件（仅沙箱内读取，自动拦截可执行文件）</label></div>
             <div style="grid-column:span 2;"><div class="subtext" style="margin-bottom:4px;">ffmpeg 路径 (media.ffmpegPath)</div><input id="media-ffmpeg" type="text" /></div>
             <div><div class="subtext" style="margin-bottom:4px;">下载等待超时 秒 (downloadWaitSeconds)</div><input id="media-wait" type="text" /></div>
-            <div><div class="subtext" style="margin-bottom:4px;">最大缓存文件数 (maxCacheFiles)</div><input id="media-cache" type="text" /></div>
+            <div class="check-row"><button type="button" onclick="switchTab('thresholds'); scrollToAnchor('sec-th-context');">前往缓存保留阈值</button></div>
           </div>
         </div>
           </div>
-          <div id="sec-sys-auth" class="anchor-section">
+          <div id="sec-sys-links" class="anchor-section" hidden>
+            <div class="card">
+              <div class="card-header">
+                <div>
+                  <h3 class="card-title">外链安全检测 (grounding-api-redirect)</h3>
+                  <div class="subtext">发出的消息含 Google grounding-api-redirect 跳转链接时，先在降权沙箱子进程内用 curl 单跳提取 302 真实链接，并执行本地安全检测与可选外部威胁情报扫描</div>
+                </div>
+                <button type="button" class="primary" onclick="saveVisualSettings('外链安全检测配置已保存并热重载')">保存外链配置</button>
+              </div>
+              <div class="form-grid">
+                <div class="check-row"><input id="link-safety-enabled" type="checkbox" /><label for="link-safety-enabled">启用沙箱解析与安全检测 (linkSafety.enabled)</label></div>
+                <div><div class="subtext" style="margin-bottom:4px;">curl 解析超时 秒 (curlTimeoutSeconds)</div><input id="link-curl-timeout" type="text" value="8" /></div>
+                <div>
+                  <div class="subtext" style="margin-bottom:4px;">外部威胁情报引擎（第 2 层，超时自动降级至本地检测）</div>
+                  <select id="link-scanner-provider">
+                    <option value="none">仅本地第 1 层检测（零外部依赖）</option>
+                    <option value="google_safe_browsing">Google Safe Browsing v4（低延迟）</option>
+                    <option value="cloudflare_url_scanner">Cloudflare URL Scanner v2（深度异步扫描）</option>
+                  </select>
+                </div>
+                <div><div class="subtext" style="margin-bottom:4px;">外部扫描超时 秒 (scannerTimeoutSeconds)</div><input id="link-scanner-timeout" type="text" value="15" /></div>
+                <div style="grid-column:span 2;"><div class="subtext" style="margin-bottom:4px;">代理地址（留空自动复用 AI Studio / Decision 代理）</div><input id="link-proxy" type="text" placeholder="留空自动复用代理配置" /></div>
+                <div id="link-gsb-wrap" style="grid-column:span 2;">
+                  <div class="subtext" style="margin-bottom:4px;">Google Safe Browsing API Key</div>
+                  <input id="link-gsb-key" type="password" placeholder="填写 Safe Browsing Key 后自动启用第 2 层查库" />
+                </div>
+                <div id="link-cf-account-wrap">
+                  <div class="subtext" style="margin-bottom:4px;">Cloudflare Account ID</div>
+                  <input id="link-cf-account" type="text" placeholder="Account ID" />
+                </div>
+                <div id="link-cf-token-wrap">
+                  <div class="subtext" style="margin-bottom:4px;">Cloudflare API Token</div>
+                  <input id="link-cf-token" type="password" placeholder="URL Scanner API Token" />
+                </div>
+                <div id="link-cf-vis-wrap">
+                  <div class="subtext" style="margin-bottom:4px;">Cloudflare 扫描可见性 (cloudflareVisibility)</div>
+                  <select id="link-cf-vis">
+                    <option value="public">public（免费版默认）</option>
+                    <option value="unlisted">unlisted（需要付费版）</option>
+                  </select>
+                </div>
+              </div>
+            </div>
+          </div>
+          <div id="sec-sys-auth" class="anchor-section" hidden>
             <!-- 7. 访问密码与 Passkey 管理 -->
         <div class="card" >
           <div class="card-header">
@@ -2600,7 +2943,7 @@
           </div>
         </div>
           </div>
-          <div id="sec-sys-json" class="anchor-section">
+          <div id="sec-sys-json" class="anchor-section" hidden>
             <div class="card">
           <div class="card-header">
             <div>
@@ -2670,23 +3013,39 @@
       }
     };
 
-    window.scrollToAnchor = function(sectionId, btnEl) {
+    window.activateAnchorSection = function(sectionId, btnEl) {
       const target = document.getElementById(sectionId);
       if (!target) return;
-      target.scrollIntoView({ behavior: 'smooth', block: 'start' });
-      const nav = btnEl ? btnEl.closest('.anchor-nav') : target.closest('.anchor-layout')?.querySelector('.anchor-nav');
-      if (nav) {
-        nav.querySelectorAll('.anchor-link').forEach(a => a.classList.remove('active'));
-        if (btnEl) {
-          btnEl.classList.add('active');
-        } else {
-          const matched = Array.from(nav.querySelectorAll('.anchor-link')).find(a =>
+      const layout = target.closest('.anchor-layout');
+      if (layout) {
+        layout.querySelectorAll(':scope > .anchor-content > .anchor-section').forEach(sec => {
+          sec.hidden = sec.id !== sectionId;
+        });
+        const nav = btnEl ? btnEl.closest('.anchor-nav') : layout.querySelector('.anchor-nav');
+        if (nav) {
+          nav.querySelectorAll('.anchor-link').forEach(a => {
+            a.classList.remove('active');
+            a.removeAttribute('aria-current');
+          });
+          const activeBtn = btnEl || Array.from(nav.querySelectorAll('.anchor-link')).find(a =>
             (a.getAttribute('onclick') || '').includes("'" + sectionId + "'")
           );
-          if (matched) matched.classList.add('active');
+          if (activeBtn) {
+            activeBtn.classList.add('active');
+            activeBtn.setAttribute('aria-current', 'page');
+          }
         }
+      } else {
+        target.hidden = false;
+      }
+      if (sectionId === 'sec-th-members' && typeof window.loadThresholdMembers === 'function') {
+        window.loadThresholdMembers(false);
+      }
+      if (sectionId === 'sec-th-chats' && typeof window.renderChatThresholdEditor === 'function') {
+        window.renderChatThresholdEditor();
       }
     };
+    window.scrollToAnchor = window.activateAnchorSection;
 
     window.openWxDiscoverModal = function() {
       const modal = document.getElementById('wx-discover-modal');
@@ -3115,6 +3474,14 @@
       if (name === 'memory' && typeof window.loadMemoryScopes === 'function') {
         window.loadMemoryScopes();
       }
+      if (name === 'thresholds') {
+        if (typeof window.renderChatThresholdEditor === 'function') window.renderChatThresholdEditor();
+        if (typeof window.populateMemberGroupSelect === 'function') window.populateMemberGroupSelect();
+        const memSec = document.getElementById('sec-th-members');
+        if (memSec && !memSec.hidden && typeof window.loadThresholdMembers === 'function') {
+          window.loadThresholdMembers(false);
+        }
+      }
       if (name === 'system' && currentSettings) {
         const ed = document.getElementById('settings-editor');
         if (ed && document.activeElement !== ed) {
@@ -3263,8 +3630,13 @@
       if (popLn) popLn.textContent = snapshot.lateNightWindow || '未启用';
 
       const btnToggle = document.getElementById('btn-toggle');
-      btnToggle.textContent = snapshot.running ? '暂停监听' : '启动监听';
-      btnToggle.className = snapshot.running ? 'danger' : 'primary';
+      const toggleLabel = snapshot.running ? '暂停监听' : '启动监听';
+      const labelSpan = btnToggle.querySelector('.btn-label');
+      if (labelSpan) labelSpan.textContent = toggleLabel;
+      else btnToggle.textContent = toggleLabel;
+      btnToggle.className = snapshot.running ? 'danger is-running' : 'primary';
+      btnToggle.setAttribute('aria-label', toggleLabel);
+      btnToggle.title = toggleLabel;
     }
 
     function renderUsage() {
@@ -3869,7 +4241,11 @@
         alertsCard.style.display = 'none';
       } else {
         alertsCard.style.display = 'block';
-        const kindLabel = (k) => k === 'executable_blocked' ? '可执行文件拦截' : '触碰权限墙';
+        const kindLabel = (k) => {
+          if (k === 'executable_blocked') return '可执行文件拦截';
+          if (k === 'unsafe_link_blocked') return '外链安全拦截';
+          return '触碰权限墙';
+        };
         alertsList.innerHTML = alerts.slice(0, 15).map(a => `
           <div class="passkey-item" style="border-color:var(--red-border);">
             <div>
@@ -3990,6 +4366,8 @@
       document.getElementById('dec-test-timeout').value = String(d.testTimeoutMs ?? 5000);
       document.getElementById('dec-enable-search').checked = d.enableWebSearchDecision !== false;
       document.getElementById('dec-fallback-agy').checked = d.fallbackToAgy !== false;
+      const decIncImgEl = document.getElementById('dec-include-images');
+      if (decIncImgEl) decIncImgEl.checked = d.includeImages === true;
 
       const a = settings?.aiStudio || {};
       document.getElementById('ais-model').value = a.model || 'gemini-4-hydrogen';
@@ -4046,6 +4424,8 @@
 
       const q = settings?.quota || {};
       document.getElementById('quota-interval').value = String(q.pollIntervalSeconds ?? 300);
+      const qExEl = document.getElementById('quota-exhausted-th');
+      if (qExEl) qExEl.value = String(q.exhaustedThreshold ?? 0.001);
 
       const conc = settings?.concurrency || {};
       document.getElementById('conc-enabled').checked = conc.enabled !== false;
@@ -4097,6 +4477,33 @@
       document.getElementById('media-ffmpeg').value = m.ffmpegPath || '';
       document.getElementById('media-wait').value = String(m.downloadWaitSeconds ?? 20);
       document.getElementById('media-cache').value = String(m.maxCacheFiles ?? 100);
+      const mRetEl = document.getElementById('media-retention-days');
+      if (mRetEl) mRetEl.value = String(m.cacheRetentionDays ?? 14);
+
+      const ls = settings?.linkSafety || {};
+      const lsEnabled = document.getElementById('link-safety-enabled');
+      if (lsEnabled) lsEnabled.checked = ls.enabled !== false;
+      const lsCurl = document.getElementById('link-curl-timeout');
+      if (lsCurl) lsCurl.value = String(ls.curlTimeoutSeconds ?? 8);
+      const lsProv = document.getElementById('link-scanner-provider');
+      if (lsProv) lsProv.value = ls.scannerProvider || 'none';
+      const lsScanT = document.getElementById('link-scanner-timeout');
+      if (lsScanT) lsScanT.value = String(ls.scannerTimeoutSeconds ?? 15);
+      const lsProxy = document.getElementById('link-proxy');
+      if (lsProxy) lsProxy.value = ls.proxyUrl || '';
+      const lsGsb = document.getElementById('link-gsb-key');
+      if (lsGsb) lsGsb.value = ls.googleSafeBrowsingApiKey || '';
+      const lsCfAcc = document.getElementById('link-cf-account');
+      if (lsCfAcc) lsCfAcc.value = ls.cloudflareAccountId || '';
+      const lsCfTok = document.getElementById('link-cf-token');
+      if (lsCfTok) lsCfTok.value = ls.cloudflareApiToken || '';
+      const lsCfVis = document.getElementById('link-cf-vis');
+      if (lsCfVis) lsCfVis.value = ls.cloudflareVisibility || 'public';
+      syncLinkScannerFields();
+
+      initThresholdDraftsFromSettings(settings);
+      window.renderChatThresholdEditor();
+      window.populateMemberGroupSelect();
     }
 
     function parseLines(id) {
@@ -4158,6 +4565,7 @@
           webSearchThreshold: numOr('dec-search-th', 0.65),
           enableWebSearchDecision: document.getElementById('dec-enable-search').checked,
           fallbackToAgy: document.getElementById('dec-fallback-agy').checked,
+          includeImages: Boolean(document.getElementById('dec-include-images')?.checked),
         };
 
         const aisModel = document.getElementById('ais-model').value.trim() || 'gemini-4-hydrogen';
@@ -4228,6 +4636,7 @@
         base.quota = {
           ...(base.quota || {}),
           pollIntervalSeconds: numOr('quota-interval', 300),
+          exhaustedThreshold: numOr('quota-exhausted-th', 0.001),
         };
 
         base.concurrency = {
@@ -4309,8 +4718,29 @@
           enableFiles: document.getElementById('media-files').checked,
           ffmpegPath: document.getElementById('media-ffmpeg').value.trim(),
           downloadWaitSeconds: numOr('media-wait', 20),
-          maxCacheFiles: numOr('media-cache', 100),
+          maxCacheFiles: Math.max(0, Math.floor(numOr('media-cache', 100))),
+          cacheRetentionDays: Math.max(1, numOr('media-retention-days', 14)),
         };
+
+        base.linkSafety = {
+          ...(base.linkSafety || {}),
+          enabled: document.getElementById('link-safety-enabled')?.checked !== false,
+          curlTimeoutSeconds: Math.max(2, Math.min(30, numOr('link-curl-timeout', 8))),
+          scannerProvider: document.getElementById('link-scanner-provider')?.value || 'none',
+          scannerTimeoutSeconds: Math.max(3, Math.min(60, numOr('link-scanner-timeout', 15))),
+          proxyUrl: (document.getElementById('link-proxy')?.value || '').trim(),
+          googleSafeBrowsingApiKey: (document.getElementById('link-gsb-key')?.value || '').trim(),
+          cloudflareAccountId: (document.getElementById('link-cf-account')?.value || '').trim(),
+          cloudflareApiToken: (document.getElementById('link-cf-token')?.value || '').trim(),
+          cloudflareVisibility: document.getElementById('link-cf-vis')?.value === 'unlisted' ? 'unlisted' : 'public',
+        };
+
+        // 合并单会话覆盖阈值与群聊单成员阈值草稿
+        const chatThError = applyThresholdDraftsToSettings(base);
+        if (chatThError) {
+          toast(chatThError);
+          return;
+        }
 
         const res = await fetch('/api/settings', {
           method: 'PUT',
@@ -4698,8 +5128,390 @@
       toast('日志已清空');
     });
 
-    document.getElementById('btn-save-all-visual').addEventListener('click', () => {
-      void saveVisualSettings('全部可视化设置已保存并热重载');
+    document.querySelectorAll('.btn-save-all-visual').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        void saveVisualSettings('全部设置已保存并热重载');
+      });
+    });
+
+    // --- Link Safety conditional field visibility ---
+    function syncLinkScannerFields() {
+      const prov = document.getElementById('link-scanner-provider')?.value || 'none';
+      const gsbWrap = document.getElementById('link-gsb-wrap');
+      const cfAcc = document.getElementById('link-cf-account-wrap');
+      const cfTok = document.getElementById('link-cf-token-wrap');
+      const cfVis = document.getElementById('link-cf-vis-wrap');
+      if (gsbWrap) gsbWrap.style.display = prov === 'google_safe_browsing' ? '' : 'none';
+      const showCf = prov === 'cloudflare_url_scanner';
+      if (cfAcc) cfAcc.style.display = showCf ? '' : 'none';
+      if (cfTok) cfTok.style.display = showCf ? '' : 'none';
+      if (cfVis) cfVis.style.display = showCf ? '' : 'none';
+    }
+    document.getElementById('link-scanner-provider')?.addEventListener('change', syncLinkScannerFields);
+
+    // --- Manual Cache Cleanup ---
+    document.getElementById('btn-run-cache-cleanup')?.addEventListener('click', async () => {
+      const btn = document.getElementById('btn-run-cache-cleanup');
+      if (btn) { btn.disabled = true; btn.textContent = '清理中...'; }
+      try {
+        const res = await fetch('/api/cache/cleanup', { method: 'POST' });
+        const data = await res.json();
+        if (!data.ok) throw new Error(data.error || '清理失败');
+        const mb = ((data.freedBytes || 0) / (1024 * 1024)).toFixed(2);
+        toast(`已清理 ${data.deletedFiles} 个过期文件、${data.deletedDirs} 个空目录（释放 ${mb} MB，保留 ${data.retentionDays} 天）`);
+      } catch (err) {
+        toast('清理缓存失败: ' + err.message);
+      } finally {
+        if (btn) { btn.disabled = false; btn.textContent = '立即清理过期缓存'; }
+      }
+    });
+
+    // --- Per-Chat & Per-Member Threshold Drafts ---
+    const MEMBER_TH_FIELDS = [
+      { key: 'chimeInThreshold', label: '活跃插话' },
+      { key: 'periodicChimeInThreshold', label: '白天巡检' },
+      { key: 'lateNightChimeInThreshold', label: '深夜巡检' },
+      { key: 'webSearchThreshold', label: '联网搜索' },
+      { key: 'memorizeThreshold', label: '长期记忆' },
+      { key: 'secondaryMemorizeThreshold', label: '二级记忆' },
+    ];
+    let chatThresholdDrafts = {}; // chatId -> override fields
+    let memberThresholdDrafts = {}; // chatId -> { [wxid]: { displayName?, ...fields } }
+    let memberDirectoryCache = {}; // chatId -> Array<{ id, displayName, aliases }>
+
+    function initThresholdDraftsFromSettings(settings) {
+      chatThresholdDrafts = {};
+      memberThresholdDrafts = {};
+      const chats = Array.isArray(settings?.watchChats) ? settings.watchChats : [];
+      for (const c of chats) {
+        if (!c || !c.chatId) continue;
+        chatThresholdDrafts[c.chatId] = {
+          activeWindowSeconds: c.activeWindowSeconds ?? '',
+          maxChimeInsPerWindow: c.maxChimeInsPerWindow ?? '',
+          debounceMs: c.debounceMs ?? '',
+          recentContextMessages: c.recentContextMessages ?? '',
+          periodicChimeInIntervalSeconds: c.periodicChimeInIntervalSeconds ?? '',
+          periodicChimeInThreshold: c.periodicChimeInThreshold ?? '',
+          idleResetMinutes: c.idleResetMinutes ?? '',
+          idleResetMinInputTokens: c.idleResetMinInputTokens ?? '',
+        };
+        const mt = c.memberThresholds && typeof c.memberThresholds === 'object' ? c.memberThresholds : {};
+        memberThresholdDrafts[c.chatId] = JSON.parse(JSON.stringify(mt));
+      }
+    }
+
+    function applyThresholdDraftsToSettings(base) {
+      const chats = Array.isArray(base?.watchChats) ? base.watchChats : [];
+      const parseOptNum = (v) => {
+        const s = String(v ?? '').trim();
+        if (!s) return undefined;
+        const n = Number(s);
+        return Number.isFinite(n) ? n : NaN;
+      };
+      for (const c of chats) {
+        if (!c || !c.chatId) continue;
+        const cd = chatThresholdDrafts[c.chatId];
+        if (cd) {
+          const keys = [
+            'activeWindowSeconds',
+            'maxChimeInsPerWindow',
+            'debounceMs',
+            'recentContextMessages',
+            'periodicChimeInIntervalSeconds',
+            'periodicChimeInThreshold',
+            'idleResetMinutes',
+            'idleResetMinInputTokens',
+          ];
+          for (const k of keys) {
+            const parsed = parseOptNum(cd[k]);
+            if (Number.isNaN(parsed)) return `会话「${c.name || c.chatId}」的 ${k} 必须是数字`;
+            if (parsed === undefined) delete c[k];
+            else {
+              if (k === 'periodicChimeInThreshold' && (parsed < 0 || parsed > 1)) {
+                return `会话「${c.name || c.chatId}」的白天巡检阈值必须在 0~1 之间`;
+              }
+              c[k] = parsed;
+            }
+          }
+        }
+        const md = memberThresholdDrafts[c.chatId];
+        if (md && typeof md === 'object') {
+          const clean = {};
+          for (const [uid, ov] of Object.entries(md)) {
+            if (!uid || !ov || typeof ov !== 'object') continue;
+            const entry = {};
+            let hasVal = false;
+            for (const f of MEMBER_TH_FIELDS) {
+              const parsed = parseOptNum(ov[f.key]);
+              if (Number.isNaN(parsed)) return `成员 ${ov.displayName || uid} 的「${f.label}」阈值必须是 0~1 的数字`;
+              if (parsed !== undefined) {
+                if (parsed < 0 || parsed > 1) return `成员 ${ov.displayName || uid} 的「${f.label}」阈值必须在 0~1 之间`;
+                entry[f.key] = parsed;
+                hasVal = true;
+              }
+            }
+            if (entry.secondaryMemorizeThreshold !== undefined && entry.memorizeThreshold !== undefined && entry.secondaryMemorizeThreshold > entry.memorizeThreshold) {
+              return `成员 ${ov.displayName || uid} 的二级记忆阈值不能大于长期记忆阈值`;
+            }
+            if (hasVal) {
+              if (ov.displayName) entry.displayName = String(ov.displayName);
+              clean[uid] = entry;
+            }
+          }
+          if (Object.keys(clean).length > 0) c.memberThresholds = clean;
+          else delete c.memberThresholds;
+        }
+      }
+      return null;
+    }
+
+    const CHAT_TH_INPUT_MAP = [
+      ['th-chat-active-win', 'activeWindowSeconds'],
+      ['th-chat-max-chime', 'maxChimeInsPerWindow'],
+      ['th-chat-debounce', 'debounceMs'],
+      ['th-chat-recent-ctx', 'recentContextMessages'],
+      ['th-chat-pc-interval', 'periodicChimeInIntervalSeconds'],
+      ['th-chat-pc-th', 'periodicChimeInThreshold'],
+      ['th-chat-idle-min', 'idleResetMinutes'],
+      ['th-chat-idle-tok', 'idleResetMinInputTokens'],
+    ];
+
+    window.renderChatThresholdEditor = function() {
+      const sel = document.getElementById('th-chat-select');
+      if (!sel) return;
+      const chats = Array.isArray(currentSettings?.watchChats) ? currentSettings.watchChats : [];
+      const prev = sel.value;
+      if (!chats.length) {
+        sel.innerHTML = '<option value="">暂无监听会话</option>';
+        return;
+      }
+      sel.innerHTML = chats.map(c =>
+        `<option value="${escapeHtml(c.chatId)}">${escapeHtml(c.name || c.chatId)} (${c.type === 'group' ? '群聊' : '私聊'})</option>`
+      ).join('');
+      if (prev && chats.some(c => c.chatId === prev)) sel.value = prev;
+      const curId = sel.value;
+      const draft = chatThresholdDrafts[curId] || {};
+      for (const [elId, field] of CHAT_TH_INPUT_MAP) {
+        const el = document.getElementById(elId);
+        if (el) el.value = draft[field] !== undefined && draft[field] !== '' ? String(draft[field]) : '';
+      }
+    };
+
+    document.getElementById('th-chat-select')?.addEventListener('change', () => {
+      window.renderChatThresholdEditor();
+    });
+    for (const [elId, field] of CHAT_TH_INPUT_MAP) {
+      document.getElementById(elId)?.addEventListener('input', (e) => {
+        const chatId = document.getElementById('th-chat-select')?.value;
+        if (!chatId) return;
+        if (!chatThresholdDrafts[chatId]) chatThresholdDrafts[chatId] = {};
+        chatThresholdDrafts[chatId][field] = e.target.value;
+      });
+    }
+    document.getElementById('btn-th-chat-clear')?.addEventListener('click', () => {
+      const chatId = document.getElementById('th-chat-select')?.value;
+      if (!chatId) return;
+      chatThresholdDrafts[chatId] = {};
+      window.renderChatThresholdEditor();
+      toast('已清空当前会话覆写草稿，点击保存后生效');
+    });
+
+    function getInheritedPlaceholder(chatId, fieldKey) {
+      const chat = (currentSettings?.watchChats || []).find(c => c.chatId === chatId);
+      const d = currentSettings?.decision || {};
+      const pc = currentSettings?.periodicChimeIn || {};
+      const ln = currentSettings?.lateNight || {};
+      const mem = currentSettings?.memory || {};
+      if (fieldKey === 'chimeInThreshold') return `默认 ${d.chimeInThreshold ?? 0.6}`;
+      if (fieldKey === 'periodicChimeInThreshold') return `默认 ${chat?.periodicChimeInThreshold ?? pc.threshold ?? d.chimeInThreshold ?? 0.65}`;
+      if (fieldKey === 'lateNightChimeInThreshold') return `默认 ${ln.chimeInThreshold ?? d.chimeInThreshold ?? 0.55}`;
+      if (fieldKey === 'webSearchThreshold') return `默认 ${d.webSearchThreshold ?? 0.65}`;
+      if (fieldKey === 'memorizeThreshold') return `默认 ${mem.memorizeThreshold ?? 0.67}`;
+      if (fieldKey === 'secondaryMemorizeThreshold') return `默认 ${mem.secondaryMemorizeThreshold ?? 0.43}`;
+      return '继承默认';
+    }
+
+    window.populateMemberGroupSelect = function() {
+      const sel = document.getElementById('th-member-group-select');
+      if (!sel) return;
+      const groups = (currentSettings?.watchChats || []).filter(c => c.type === 'group' && c.chatId);
+      const prev = sel.value;
+      if (!groups.length) {
+        sel.innerHTML = '<option value="">暂无监听群聊</option>';
+        return;
+      }
+      sel.innerHTML = groups.map(g =>
+        `<option value="${escapeHtml(g.chatId)}">${escapeHtml(g.name || g.chatId)}</option>`
+      ).join('');
+      if (prev && groups.some(g => g.chatId === prev)) sel.value = prev;
+    };
+
+    function renderThresholdMembersList() {
+      const container = document.getElementById('th-members-list');
+      const groupId = document.getElementById('th-member-group-select')?.value;
+      if (!container) return;
+      if (!groupId) {
+        container.innerHTML = '<div class="subtext" style="padding:12px;">请先选择监听中的群聊</div>';
+        return;
+      }
+      const query = (document.getElementById('th-member-search')?.value || '').trim().toLowerCase();
+      const onlyCustom = Boolean(document.getElementById('th-member-only-custom')?.checked);
+      const drafts = memberThresholdDrafts[groupId] || {};
+      const dir = memberDirectoryCache[groupId] || [];
+      const mergedMap = new Map();
+      for (const m of dir) {
+        mergedMap.set(m.id, { id: m.id, displayName: m.displayName || m.id, aliases: m.aliases || [] });
+      }
+      for (const [uid, ov] of Object.entries(drafts)) {
+        if (!mergedMap.has(uid)) {
+          mergedMap.set(uid, { id: uid, displayName: ov?.displayName || uid, aliases: [] });
+        }
+      }
+
+      const items = Array.from(mergedMap.values()).map(m => {
+        const ov = drafts[m.id] || {};
+        const hasOverride = MEMBER_TH_FIELDS.some(f => ov[f.key] !== undefined && String(ov[f.key]).trim() !== '');
+        return { ...m, ov, hasOverride };
+      }).filter(item => {
+        if (onlyCustom && !item.hasOverride) return false;
+        if (!query) return true;
+        const hay = [item.displayName, item.id, ...(item.aliases || [])].join(' ').toLowerCase();
+        return hay.includes(query);
+      });
+
+      items.sort((a, b) => {
+        if (a.hasOverride !== b.hasOverride) return a.hasOverride ? -1 : 1;
+        return a.displayName.localeCompare(b.displayName, 'zh-CN');
+      });
+
+      if (!items.length) {
+        container.innerHTML = `<div class="subtext" style="padding:12px;">${onlyCustom ? '暂无已自定义阈值的成员' : '未匹配到群成员（可点击「刷新群成员」或手动输入 wxid 添加）'}</div>`;
+        return;
+      }
+
+      container.innerHTML = items.map(item => `
+        <div class="member-th-row ${item.hasOverride ? 'has-override' : ''}" data-uid="${escapeHtml(item.id)}">
+          <div class="member-th-head">
+            <div>
+              <span class="member-th-name">${escapeHtml(item.displayName)}</span>
+              ${item.aliases && item.aliases.length ? `<span class="subtext" style="margin-left:8px;">曾用名: ${escapeHtml(item.aliases.slice(0, 3).join('/'))}</span>` : ''}
+              <div class="subtext mono">${escapeHtml(item.id)}</div>
+            </div>
+            <button type="button" class="compact" onclick="resetMemberThreshold('${escapeHtml(groupId)}', '${escapeHtml(item.id)}')">恢复继承</button>
+          </div>
+          <div class="member-th-grid">
+            ${MEMBER_TH_FIELDS.map(f => {
+              const val = item.ov[f.key] !== undefined && item.ov[f.key] !== null ? String(item.ov[f.key]) : '';
+              return `
+                <div class="member-th-field">
+                  <span class="subtext">${escapeHtml(f.label)}</span>
+                  <input type="text"
+                    value="${escapeHtml(val)}"
+                    placeholder="${escapeHtml(getInheritedPlaceholder(groupId, f.key))}"
+                    data-group-id="${escapeHtml(groupId)}"
+                    data-uid="${escapeHtml(item.id)}"
+                    data-uname="${escapeHtml(item.displayName)}"
+                    data-field="${f.key}"
+                    oninput="onMemberThresholdInput(this)" />
+                </div>
+              `;
+            }).join('')}
+          </div>
+        </div>
+      `).join('');
+    }
+
+    window.onMemberThresholdInput = function(el) {
+      const groupId = el.dataset.groupId;
+      const uid = el.dataset.uid;
+      const uname = el.dataset.uname;
+      const field = el.dataset.field;
+      if (!groupId || !uid || !field) return;
+      if (!memberThresholdDrafts[groupId]) memberThresholdDrafts[groupId] = {};
+      if (!memberThresholdDrafts[groupId][uid]) memberThresholdDrafts[groupId][uid] = { displayName: uname };
+      const val = el.value.trim();
+      if (val === '') {
+        delete memberThresholdDrafts[groupId][uid][field];
+      } else {
+        memberThresholdDrafts[groupId][uid][field] = val;
+        if (uname) memberThresholdDrafts[groupId][uid].displayName = uname;
+      }
+      const row = el.closest('.member-th-row');
+      if (row) {
+        const ov = memberThresholdDrafts[groupId][uid];
+        const hasAny = MEMBER_TH_FIELDS.some(f => ov[f.key] !== undefined && String(ov[f.key]).trim() !== '');
+        row.classList.toggle('has-override', hasAny);
+      }
+    };
+
+    window.resetMemberThreshold = function(groupId, uid) {
+      if (memberThresholdDrafts[groupId]) {
+        delete memberThresholdDrafts[groupId][uid];
+      }
+      renderThresholdMembersList();
+      toast('已恢复该成员继承默认阈值，点击保存后生效');
+    };
+
+    window.loadThresholdMembers = async function(force = false) {
+      const groupId = document.getElementById('th-member-group-select')?.value;
+      const container = document.getElementById('th-members-list');
+      const btn = document.getElementById('btn-th-members-refresh');
+      if (!groupId) {
+        renderThresholdMembersList();
+        return;
+      }
+      if (!force && memberDirectoryCache[groupId]) {
+        renderThresholdMembersList();
+        return;
+      }
+      if (btn) { btn.disabled = true; btn.textContent = '拉取中...'; }
+      if (container && !memberDirectoryCache[groupId]) {
+        container.innerHTML = '<div class="subtext" style="padding:12px;">正在拉取群成员列表...</div>';
+      }
+      try {
+        const res = await fetch(`/api/sessions/${encodeURIComponent(groupId)}/members${force ? '?refresh=1' : ''}`);
+        const data = await res.json();
+        if (!data.ok) throw new Error(data.error || '拉取失败');
+        memberDirectoryCache[groupId] = Array.isArray(data.items) ? data.items : [];
+        if (force) toast(`已刷新 ${memberDirectoryCache[groupId].length} 位群成员`);
+        renderThresholdMembersList();
+      } catch (err) {
+        if (container) container.innerHTML = `<div class="subtext" style="padding:12px;color:var(--red);">拉取群成员失败: ${escapeHtml(err.message)}</div>`;
+      } finally {
+        if (btn) { btn.disabled = false; btn.textContent = '刷新群成员'; }
+      }
+    };
+
+    document.getElementById('th-member-group-select')?.addEventListener('change', () => {
+      void window.loadThresholdMembers(false);
+    });
+    document.getElementById('btn-th-members-refresh')?.addEventListener('click', () => {
+      void window.loadThresholdMembers(true);
+    });
+    document.getElementById('th-member-search')?.addEventListener('input', renderThresholdMembersList);
+    document.getElementById('th-member-only-custom')?.addEventListener('change', renderThresholdMembersList);
+    document.getElementById('btn-th-member-add')?.addEventListener('click', () => {
+      const groupId = document.getElementById('th-member-group-select')?.value;
+      const uid = (document.getElementById('th-member-manual-id')?.value || '').trim();
+      const uname = (document.getElementById('th-member-manual-name')?.value || '').trim() || uid;
+      if (!groupId || !uid) {
+        toast('请选择群聊并填写成员 wxid');
+        return;
+      }
+      if (!memberThresholdDrafts[groupId]) memberThresholdDrafts[groupId] = {};
+      if (!memberThresholdDrafts[groupId][uid]) {
+        memberThresholdDrafts[groupId][uid] = { displayName: uname };
+      } else if (uname) {
+        memberThresholdDrafts[groupId][uid].displayName = uname;
+      }
+      if (!memberDirectoryCache[groupId]) memberDirectoryCache[groupId] = [];
+      if (!memberDirectoryCache[groupId].some(m => m.id === uid)) {
+        memberDirectoryCache[groupId].unshift({ id: uid, displayName: uname, aliases: [] });
+      }
+      document.getElementById('th-member-manual-id').value = '';
+      document.getElementById('th-member-manual-name').value = '';
+      renderThresholdMembersList();
+      toast(`已添加成员 ${uname}，请填写阈值后保存`);
     });
 
     document.getElementById('btn-refresh-agy-models').addEventListener('click', () => {
