@@ -1,8 +1,16 @@
-import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import { spawn, spawnSync, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { ConfigManager } from './config.js';
 import type { BotLogger } from './logger.js';
+import {
+  assertPathInsideRoot,
+  assertRegularFileInSandbox,
+  ensureIsolatedSandboxDir,
+  ensureSecureDir,
+  sanitizeSandboxTree,
+} from './securityUtils.js';
 
 export interface AgyUsage {
   input_tokens?: number;
@@ -10,6 +18,14 @@ export interface AgyUsage {
   thinking_tokens?: number;
   cache_read_tokens?: number;
   total_tokens?: number;
+}
+
+export interface AgyToolAuditEvent {
+  tool: string;
+  state: string;
+  parameters?: Record<string, unknown> | null;
+  blocked?: boolean;
+  reason?: string;
 }
 
 export interface AgyPromptResult {
@@ -20,10 +36,16 @@ export interface AgyPromptResult {
   usage: AgyUsage;
   permissionWallNotice?: string;
   hotMounted?: boolean;
+  exposedTools?: string[];
+  disallowedExposedTools?: string[];
+  toolAuditEvents?: AgyToolAuditEvent[];
+  modifiedFilePaths?: string[];
 }
 
 export interface AgyPromptOptions {
   prompt: string;
+  chatId?: string;
+  sandboxDir?: string;
   conversationId?: string | null;
   jsonSchema?: Record<string, unknown>;
   timeoutSeconds?: number;
@@ -46,9 +68,130 @@ export class QuotaExhaustedError extends Error {
   }
 }
 
+export class DisallowedToolsExposedError extends Error {
+  readonly disallowedTools: string[];
+  constructor(disallowedTools: string[]) {
+    super(`agy init.tools 暴露了禁止的工具（fail-closed）: ${disallowedTools.slice(0, 12).join(', ')}`);
+    this.name = 'DisallowedToolsExposedError';
+    this.disallowedTools = disallowedTools;
+  }
+}
+
+export class DisallowedToolCallError extends Error {
+  readonly toolName: string;
+  constructor(toolName: string, reason: string) {
+    super(`宿主已拦截禁止的工具调用 (${toolName}): ${reason}`);
+    this.name = 'DisallowedToolCallError';
+    this.toolName = toolName;
+  }
+}
+
 export interface AgyModelInfo {
   id: string;
   label: string;
+}
+
+// F-08: 聊天场景工具白名单（仅允许受限沙箱文件读写与基础搜索，严格禁止终端/浏览器/MCP/子智能体/Notebook）
+export const DEFAULT_CHAT_ALLOWED_TOOLS = [
+  'view_file',
+  'read_file',
+  'write_to_file',
+  'write_file',
+  'replace_file_content',
+  'multi_replace_file_content',
+  'sed_file',
+  'list_dir',
+  'find_by_name',
+  'grep_search',
+  'search_web',
+  'finish',
+  'wait',
+  'wait_5_seconds',
+  'ask_question',
+];
+
+const ALWAYS_FORBIDDEN_TOOLS = new Set([
+  'run_command',
+  'send_command_input',
+  'command_status',
+  'call_mcp_tool',
+  'read_resource',
+  'list_resources',
+  'list_plugin_accounts',
+  'invoke_subagent',
+  'define_subagent',
+  'manage_subagents',
+  'browser_subagent',
+  'run_workflow',
+  'notebook_execution',
+  'notebook_edit',
+  'schedule',
+  'manage_task',
+  'manage_inbox',
+  'open_browser_url',
+  'read_browser_page',
+  'read_url_content',
+  'execute_browser_javascript',
+  'capture_browser_screenshot',
+  'capture_browser_console_logs',
+  'click_browser_pixel',
+  'list_browser_pages',
+  'delete_knowledge',
+  'search_marketplace',
+  'ask_custom_permission',
+  'ask_permission',
+  'list_permissions',
+]);
+
+const WRITE_TOOL_NAMES = new Set([
+  'write_file',
+  'write_to_file',
+  'replace_file_content',
+  'multi_replace_file_content',
+  'sed_file',
+]);
+
+const TERMINAL_TOOL_NAMES = new Set([
+  'run_command',
+  'send_command_input',
+  'command_status',
+]);
+
+export function isToolAllowedInChat(
+  toolName: string,
+  opts?: { allowedTools?: string[]; disableTerminal?: boolean },
+): { allowed: boolean; reason?: string } {
+  const clean = (toolName || '').trim().toLowerCase();
+  if (!clean) return { allowed: false, reason: '空工具名' };
+  if (opts?.disableTerminal !== false && TERMINAL_TOOL_NAMES.has(clean)) {
+    return { allowed: false, reason: 'disableTerminal 已启用，禁止终端工具' };
+  }
+  if (clean.startsWith('browser_') || clean.includes('browser') || ALWAYS_FORBIDDEN_TOOLS.has(clean)) {
+    return { allowed: false, reason: '属于聊天场景高危禁用工具' };
+  }
+  const allowSet = new Set(
+    (opts?.allowedTools && opts.allowedTools.length > 0 ? opts.allowedTools : DEFAULT_CHAT_ALLOWED_TOOLS)
+      .map((t) => t.trim().toLowerCase())
+      .filter(Boolean),
+  );
+  if (!allowSet.has(clean)) {
+    return { allowed: false, reason: '不在聊天工具白名单中' };
+  }
+  return { allowed: true };
+}
+
+export function evaluateInitToolsPolicy(
+  tools: string[],
+  opts?: { allowedTools?: string[]; disableTerminal?: boolean },
+): { ok: boolean; disallowed: string[]; allowed: string[] } {
+  const disallowed: string[] = [];
+  const allowed: string[] = [];
+  for (const t of tools) {
+    const check = isToolAllowedInChat(t, opts);
+    if (check.allowed) allowed.push(t);
+    else disallowed.push(t);
+  }
+  return { ok: disallowed.length === 0, disallowed, allowed };
 }
 
 const PERMISSION_WALL_RE =
@@ -66,28 +209,235 @@ function sanitizePrompt(prompt: string): string {
     : prompt;
 }
 
+/**
+ * 构造传递给 agy 子进程的最小化安全环境变量：
+ * 严禁透传 GEMINI_API_KEY、AGENT_WECHAT_TOKEN、SESSION_SECRET 等宿主机敏感凭据。
+ */
+export function buildMinimalAgyEnv(): NodeJS.ProcessEnv {
+  const allowedKeys = [
+    'PATH',
+    'HOME',
+    'USER',
+    'LOGNAME',
+    'LANG',
+    'LC_ALL',
+    'TERM',
+    'TZ',
+    'TMPDIR',
+    'TEMP',
+    'TMP',
+    'SYSTEMROOT',
+    'COMSPEC',
+    'USERPROFILE',
+    'APPDATA',
+    'LOCALAPPDATA',
+    'HTTP_PROXY',
+    'HTTPS_PROXY',
+    'ALL_PROXY',
+    'NO_PROXY',
+    'http_proxy',
+    'https_proxy',
+    'all_proxy',
+    'no_proxy',
+    'SSL_CERT_FILE',
+    'NODE_EXTRA_CA_CERTS',
+  ];
+  const env: NodeJS.ProcessEnv = {};
+  for (const k of allowedKeys) {
+    if (process.env[k] !== undefined) {
+      env[k] = process.env[k];
+    }
+  }
+  return env;
+}
+
+let cachedUnshareSupport: boolean | null = null;
+
+/**
+ * 探测当前 Linux 环境是否支持 `unshare -U -r -m` 用户+挂载命名空间隔离。
+ */
+export function detectLinuxMountNamespaceIsolation(): boolean {
+  if (process.platform !== 'linux') return false;
+  if (cachedUnshareSupport !== null) return cachedUnshareSupport;
+  try {
+    const res = spawnSync('unshare', ['-U', '-r', '-m', 'true'], {
+      stdio: 'ignore',
+      timeout: 3000,
+    });
+    cachedUnshareSupport = res.status === 0;
+  } catch {
+    cachedUnshareSupport = false;
+  }
+  return cachedUnshareSupport;
+}
+
+/**
+ * 在 Linux 上构建基于 `unshare -U -r -m` 的一次性进程隔离启动命令（F-01）：
+ * - 在独立挂载命名空间中将本会话沙箱目录 bind-mount 到 /tmp/agy-ws-<id>
+ * - 将项目根目录（settings.json/data/prompts）、NAS 挂载根、/var/lib/wx-data、/etc/supervisor、/root 用只读空 tmpfs 遮蔽
+ * - 仅在 tmpfs HOME 中提供 agy 自身运行所需的 .gemini 凭据副本，绝不暴露宿主机其他文件
+ * - 强制追加 --no-server，避免 agy 逃逸至宿主机共享 server 进程执行文件读取
+ */
+export function buildAgySpawnCommand(opts: {
+  binPath: string;
+  args: string[];
+  sandboxDir: string;
+  rootDir: string;
+  isolateProcess: boolean;
+}): {
+  command: string;
+  args: string[];
+  cwd: string;
+  env: NodeJS.ProcessEnv;
+  isolatedWorkspaceMount: string | null;
+} {
+  const env = buildMinimalAgyEnv();
+
+  if (opts.isolateProcess && detectLinuxMountNamespaceIsolation()) {
+    // 每个 unshare -m 子进程拥有独立的挂载表，复用固定挂载点不会在 /tmp 遗留空目录
+    const jailBase = '/tmp/.agy-ns-jail';
+    const wsMount = `${jailBase}/workspace`;
+    const effectiveArgs = opts.args.includes('--no-server')
+      ? [...opts.args]
+      : ['--no-server', ...opts.args];
+
+    // 独立命名空间脚本：先绑定二进制与本会话沙箱，再遮蔽敏感宿主路径，最后 exec agy
+    const script = [
+      'set -euo pipefail',
+      'JAIL="$1"; shift',
+      'BIN_IN="$1"; shift',
+      'SANDBOX="$1"; shift',
+      'ROOTDIR="$1"; shift',
+      'WS="$JAIL/workspace"',
+      'HOME_NEW="$JAIL/home"',
+      'BIN_DIR="$JAIL/bin"',
+      'mkdir -p "$JAIL"',
+      'mount -t tmpfs -o size=64m tmpfs "$JAIL"',
+      'mkdir -p "$WS" "$HOME_NEW" "$BIN_DIR"',
+      'mount --bind "$SANDBOX" "$WS"',
+      // 绑定 agy 可执行文件（若存在同级 agy.real 则直接绑定 agy.real，并继承包装脚本中的代理环境变量）
+      'RESOLVED_BIN="$(command -v "$BIN_IN" 2>/dev/null || echo "$BIN_IN")"',
+      'REAL_BIN="$(readlink -f "$RESOLVED_BIN" 2>/dev/null || echo "$RESOLVED_BIN")"',
+      'SIBLING_REAL="$(dirname "$RESOLVED_BIN")/agy.real"',
+      'if [ -e "$SIBLING_REAL" ]; then',
+      '  if [ -f "$RESOLVED_BIN" ] && head -c 2 "$RESOLVED_BIN" 2>/dev/null | grep -q "^#!"; then',
+      '    while IFS= read -r line; do',
+      '      case "$line" in',
+      '        export\\ HTTP_PROXY=*|export\\ HTTPS_PROXY=*|export\\ ALL_PROXY=*|export\\ NO_PROXY=*|export\\ http_proxy=*|export\\ https_proxy=*|export\\ all_proxy=*|export\\ no_proxy=*) eval "$line" ;;',
+      '      esac',
+      '    done < "$RESOLVED_BIN"',
+      '  fi',
+      '  REAL_BIN="$(readlink -f "$SIBLING_REAL" 2>/dev/null || echo "$SIBLING_REAL")"',
+      'fi',
+      'touch "$BIN_DIR/agy.real"',
+      'mount --bind "$REAL_BIN" "$BIN_DIR/agy.real"',
+      'mount -o remount,bind,ro "$BIN_DIR/agy.real" 2>/dev/null || true',
+      // 仅绑定 agy 自身认证与会话所需的最小目录（.gemini 与 .config/antigravity），绝不暴露宿主机其余文件
+      'SRC_GEMINI="$(readlink -f "${HOME:-/root}/.gemini" 2>/dev/null || echo "${HOME:-/root}/.gemini")"',
+      'if [ -d "$SRC_GEMINI" ]; then',
+      '  mkdir -p "$HOME_NEW/.gemini"',
+      '  mount --bind "$SRC_GEMINI" "$HOME_NEW/.gemini"',
+      'fi',
+      'SRC_CFG_AGY="$(readlink -f "${HOME:-/root}/.config/antigravity" 2>/dev/null || echo "${HOME:-/root}/.config/antigravity")"',
+      'if [ -d "$SRC_CFG_AGY" ]; then',
+      '  mkdir -p "$HOME_NEW/.config/antigravity"',
+      '  mount --bind "$SRC_CFG_AGY" "$HOME_NEW/.config/antigravity"',
+      'fi',
+      // 遮蔽所有宿主机敏感目录（项目根、NAS、微信数据、supervisor、/root）
+      'mask_dir() { [ -d "$1" ] && mount -t tmpfs -o size=1m,ro tmpfs "$1" 2>/dev/null || true; }',
+      'mask_dir "$ROOTDIR"',
+      'mask_dir "/run/csi/mount-root"',
+      'mask_dir "/app/working"',
+      'mask_dir "/var/lib/wx-data"',
+      'mask_dir "/etc/supervisor"',
+      'mask_dir "/root"',
+      'export HOME="$HOME_NEW"',
+      'export XDG_CONFIG_HOME="$HOME_NEW/.config"',
+      'cd "$WS"',
+      'exec "$BIN_DIR/agy.real" "$@"',
+    ].join('\n');
+
+    return {
+      command: 'unshare',
+      args: [
+        '-U',
+        '-r',
+        '-m',
+        '/bin/bash',
+        '-c',
+        script,
+        '--',
+        jailBase,
+        opts.binPath,
+        opts.sandboxDir,
+        opts.rootDir,
+        ...effectiveArgs,
+      ],
+      cwd: opts.sandboxDir,
+      env,
+      isolatedWorkspaceMount: wsMount,
+    };
+  }
+
+  return {
+    command: opts.binPath,
+    args: opts.args,
+    cwd: opts.sandboxDir,
+    env,
+    isolatedWorkspaceMount: null,
+  };
+}
+
+function mapToolPathToHostSandbox(
+  rawPath: unknown,
+  sandboxDir: string,
+  isolatedWorkspaceMount: string | null,
+): string | null {
+  if (typeof rawPath !== 'string' || !rawPath.trim()) return null;
+  const p = rawPath.trim();
+  if (isolatedWorkspaceMount && p.startsWith(isolatedWorkspaceMount)) {
+    const rel = p.slice(isolatedWorkspaceMount.length).replace(/^\/+/, '');
+    if (!rel || rel.startsWith('..')) return null;
+    return path.resolve(sandboxDir, rel);
+  }
+  const abs = path.isAbsolute(p) ? path.resolve(p) : path.resolve(sandboxDir, p);
+  const rel = path.relative(path.resolve(sandboxDir), abs);
+  if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) return null;
+  return abs;
+}
+
 interface PendingTurn {
   startedAt: number;
   timer: NodeJS.Timeout;
   resolve: (res: AgyPromptResult) => void;
   reject: (err: Error) => void;
+  toolAuditEvents: AgyToolAuditEvent[];
+  modifiedFilePaths: Set<string>;
+  permDenyTimer?: NodeJS.Timeout;
 }
 
 /**
- * 常驻热挂载的 agy stream-json 子进程会话：
- * 进程启动后立即完成语言服务初始化（event=init），后续每轮直接经 stdin 发送 NDJSON，
- * 实现 0ms 进程冷启动并复用 Prompt Cache。
+ * 按会话隔离的热挂载 agy stream-json 子进程会话：
+ * - 每个聊天会话拥有独立的私有沙箱目录，绝不跨会话共享
+ * - 实时审计 init.tools 与 step_update 工具调用，遇到禁止工具或越界操作立即 fail-closed 终止
+ * - 遇到 permission_request 在 <2s 内自动拒绝，不挂死至 90s 超时
  */
 export class AgyHotSession {
   readonly model: string;
   readonly effort: string;
+  readonly sandboxDir: string;
+  private readonly rootDir: string;
   private readonly binPath: string;
-  private readonly sandboxDir: string;
   private readonly disableSlashCommands: boolean;
+  private readonly disableTerminal: boolean;
   private readonly printTimeoutSeconds: number;
   private readonly permFile: string | null;
+  private readonly isolateProcess: boolean;
+  private readonly enforceStrictToolAllowlist: boolean;
+  private readonly allowedTools?: string[];
 
   private proc: ChildProcessWithoutNullStreams | null = null;
+  private isolatedWorkspaceMount: string | null = null;
   private stdoutBuf = '';
   private stderrBuf = '';
   private _conversationId: string | null = null;
@@ -95,28 +445,40 @@ export class AgyHotSession {
   private _disposed = false;
   private _turnsSent = 0;
   private prevOutputTokens = 0;
+  private exposedTools: string[] = [];
+  private disallowedExposedTools: string[] = [];
   private initPromise: Promise<string> | null = null;
   private initResolve: ((convId: string) => void) | null = null;
   private initReject: ((err: Error) => void) | null = null;
   private pendingTurn: PendingTurn | null = null;
 
   constructor(opts: {
+    rootDir: string;
     binPath: string;
     sandboxDir: string;
     model: string;
     effort: string;
     disableSlashCommands: boolean;
+    disableTerminal: boolean;
     printTimeoutSeconds: number;
     permFile: string | null;
+    isolateProcess: boolean;
+    enforceStrictToolAllowlist: boolean;
+    allowedTools?: string[];
     resumeConversationId?: string | null;
   }) {
+    this.rootDir = opts.rootDir;
     this.binPath = opts.binPath;
     this.sandboxDir = opts.sandboxDir;
     this.model = opts.model;
     this.effort = opts.effort;
     this.disableSlashCommands = opts.disableSlashCommands;
+    this.disableTerminal = opts.disableTerminal;
     this.printTimeoutSeconds = opts.printTimeoutSeconds;
     this.permFile = opts.permFile;
+    this.isolateProcess = opts.isolateProcess;
+    this.enforceStrictToolAllowlist = opts.enforceStrictToolAllowlist;
+    this.allowedTools = opts.allowedTools;
     this._conversationId = opts.resumeConversationId || null;
   }
 
@@ -146,6 +508,9 @@ export class AgyHotSession {
       return Promise.reject(new Error('AgyHotSession 已销毁'));
     }
 
+    // 启动前清洗沙箱目录中的符号链接、FIFO、设备文件 (F-01)
+    sanitizeSandboxTree(this.sandboxDir, { removeUnsafe: true });
+
     const args: string[] = [
       '--sandbox',
       '--model',
@@ -170,10 +535,16 @@ export class AgyHotSession {
       args.push('--conversation', this._conversationId);
     }
 
-    this.initPromise = new Promise<string>((resolve, reject) => {
-      this.initResolve = resolve;
-      this.initReject = reject;
+    const spawnSpec = buildAgySpawnCommand({
+      binPath: this.binPath,
+      args,
+      sandboxDir: this.sandboxDir,
+      rootDir: this.rootDir,
+      isolateProcess: this.isolateProcess,
+    });
+    this.isolatedWorkspaceMount = spawnSpec.isolatedWorkspaceMount;
 
+    this.initPromise = new Promise<string>((resolve, reject) => {
       const initTimer = setTimeout(() => {
         if (!this._ready) {
           this.dispose();
@@ -181,21 +552,20 @@ export class AgyHotSession {
         }
       }, initTimeoutMs);
 
-      const wrappedResolve = (cid: string) => {
+      this.initResolve = (cid: string) => {
         clearTimeout(initTimer);
         resolve(cid);
       };
-      const wrappedReject = (err: Error) => {
+      this.initReject = (err: Error) => {
         clearTimeout(initTimer);
         reject(err);
       };
-      this.initResolve = wrappedResolve;
-      this.initReject = wrappedReject;
 
       const inheritSilentConhost =
         process.platform === 'win32' && process.env.BOT_SILENT_CONHOST === '1';
-      const child = spawn(this.binPath, args, {
-        cwd: this.sandboxDir,
+      const child = spawn(spawnSpec.command, spawnSpec.args, {
+        cwd: spawnSpec.cwd,
+        env: spawnSpec.env,
         shell: false,
         windowsHide: !inheritSilentConhost,
         stdio: ['pipe', 'pipe', 'pipe'],
@@ -253,7 +623,36 @@ export class AgyHotSession {
       const turn = this.pendingTurn;
       this.pendingTurn = null;
       clearTimeout(turn.timer);
+      if (turn.permDenyTimer) clearTimeout(turn.permDenyTimer);
       turn.reject(err);
+    }
+  }
+
+  private denyPermissionImmediately(reqId?: string): void {
+    if (!this.proc || !this.isAlive()) return;
+    try {
+      const payload = JSON.stringify({
+        event: 'permission_response',
+        ...(reqId ? { id: reqId, request_id: reqId } : {}),
+        approved: false,
+        allow: false,
+        decision: 'deny',
+      });
+      this.proc.stdin.write(payload + '\n', 'utf-8');
+    } catch {
+      // ignore write errors
+    }
+    // 若 1.5 秒内进程仍未自行结束拒绝分支，直接终止，绝不挂死 90 秒 (F-08)
+    if (this.pendingTurn && !this.pendingTurn.permDenyTimer) {
+      this.pendingTurn.permDenyTimer = setTimeout(() => {
+        if (this.pendingTurn) {
+          const turn = this.pendingTurn;
+          this.pendingTurn = null;
+          clearTimeout(turn.timer);
+          this.dispose();
+          turn.reject(new DisallowedToolCallError('permission_request', '权限请求已由宿主自动拒绝（<2s）'));
+        }
+      }, 1500);
     }
   }
 
@@ -268,6 +667,26 @@ export class AgyHotSession {
 
     const evt = String(obj.event || '');
     if (evt === 'init') {
+      const initObj = (obj.init && typeof obj.init === 'object' ? obj.init : {}) as {
+        tools?: unknown[];
+      };
+      const tools = Array.isArray(initObj.tools)
+        ? initObj.tools.map((t) => String(t)).filter(Boolean)
+        : [];
+      this.exposedTools = tools;
+      const policy = evaluateInitToolsPolicy(tools, {
+        allowedTools: this.allowedTools,
+        disableTerminal: this.disableTerminal,
+      });
+      this.disallowedExposedTools = policy.disallowed;
+
+      if (!policy.ok && this.enforceStrictToolAllowlist) {
+        const err = new DisallowedToolsExposedError(policy.disallowed);
+        this.failAll(err);
+        this.dispose();
+        return;
+      }
+
       const cid = typeof obj.conversation_id === 'string' ? obj.conversation_id : this._conversationId;
       if (cid) this._conversationId = cid;
       this._ready = true;
@@ -280,11 +699,73 @@ export class AgyHotSession {
       return;
     }
 
+    if (evt === 'permission_request' || evt === 'tool_permission_request') {
+      const reqId = typeof obj.id === 'string' ? obj.id : typeof obj.request_id === 'string' ? obj.request_id : undefined;
+      this.denyPermissionImmediately(reqId);
+      return;
+    }
+
+    if (evt === 'step_update' && this.pendingTurn) {
+      const u = (obj.step_update && typeof obj.step_update === 'object' ? obj.step_update : obj) as {
+        state?: string;
+        step_type?: string;
+        tool_name?: string;
+        tool_info?: { name?: string; parameters?: Record<string, unknown> };
+      };
+      const state = String(u.state || '');
+      if (state === 'WAITING' || state === 'WAITING_FOR_USER') {
+        this.denyPermissionImmediately();
+        return;
+      }
+      if (u.step_type === 'tool') {
+        const toolName = String(u.tool_name || u.tool_info?.name || '').trim();
+        const params = u.tool_info?.parameters || null;
+        const check = isToolAllowedInChat(toolName, {
+          allowedTools: this.allowedTools,
+          disableTerminal: this.disableTerminal,
+        });
+        this.pendingTurn.toolAuditEvents.push({
+          tool: toolName,
+          state,
+          parameters: params,
+          blocked: !check.allowed,
+          reason: check.reason,
+        });
+
+        if (!check.allowed) {
+          const turn = this.pendingTurn;
+          this.pendingTurn = null;
+          clearTimeout(turn.timer);
+          if (turn.permDenyTimer) clearTimeout(turn.permDenyTimer);
+          this.dispose();
+          turn.reject(new DisallowedToolCallError(toolName, check.reason || '禁止调用'));
+          return;
+        }
+
+        // 记录本轮写文件工具明确改动的文件路径 (F-02 / F-08)
+        if (WRITE_TOOL_NAMES.has(toolName.toLowerCase()) && params) {
+          const rawPath =
+            params.Path ??
+            params.path ??
+            params.TargetFile ??
+            params.target_file ??
+            params.file_path ??
+            params.filename;
+          const mapped = mapToolPathToHostSandbox(rawPath, this.sandboxDir, this.isolatedWorkspaceMount);
+          if (mapped) {
+            this.pendingTurn.modifiedFilePaths.add(mapped);
+          }
+        }
+      }
+      return;
+    }
+
     if (evt === 'result') {
       const turn = this.pendingTurn;
       if (!turn) return;
       this.pendingTurn = null;
       clearTimeout(turn.timer);
+      if (turn.permDenyTimer) clearTimeout(turn.permDenyTimer);
 
       const resObj = (obj.result && typeof obj.result === 'object' ? obj.result : obj) as {
         conversation_id?: string;
@@ -340,11 +821,18 @@ export class AgyHotSession {
         },
         permissionWallNotice: permMatch ? permMatch[0] : undefined,
         hotMounted: true,
+        exposedTools: [...this.exposedTools],
+        disallowedExposedTools: [...this.disallowedExposedTools],
+        toolAuditEvents: turn.toolAuditEvents,
+        modifiedFilePaths: Array.from(turn.modifiedFilePaths),
       });
     }
   }
 
   async sendTurn(prompt: string, timeoutSeconds = 90): Promise<AgyPromptResult> {
+    // 每轮执行前再次清洗沙箱内的符号链接 / 非普通文件 (F-01)
+    sanitizeSandboxTree(this.sandboxDir, { removeUnsafe: true });
+
     if (!this._ready) {
       await this.start();
     }
@@ -381,6 +869,8 @@ export class AgyHotSession {
         timer,
         resolve,
         reject,
+        toolAuditEvents: [],
+        modifiedFilePaths: new Set<string>(),
       };
 
       try {
@@ -407,6 +897,13 @@ export class AgyHotSession {
       }
       try {
         if (!p.killed) p.kill('SIGTERM');
+        setTimeout(() => {
+          try {
+            if (!p.killed && p.exitCode === null) p.kill('SIGKILL');
+          } catch {
+            // ignore
+          }
+        }, 1500).unref();
       } catch {
         // ignore
       }
@@ -450,9 +947,15 @@ export class AgyClient {
     return this.serverRunning;
   }
 
+  private isProcessIsolationActive(): boolean {
+    const agy = this.config.getSettings().agy;
+    return agy.isolateProcess !== false && detectLinuxMountNamespaceIsolation();
+  }
+
   async ensureSharedServerRunning(): Promise<boolean> {
     const agy = this.config.getSettings().agy;
-    if (agy.useSharedServer === false) {
+    // 开启 Linux 命名空间隔离时禁用宿主机共享 server，防止文件工具脱离挂载命名空间 (F-01)
+    if (agy.useSharedServer === false || this.isProcessIsolationActive()) {
       this.serverRunning = false;
       return false;
     }
@@ -512,11 +1015,19 @@ export class AgyClient {
     return items;
   }
 
-  ensureSandboxDir(): string {
-    const agy = this.config.getSettings().agy;
-    const dir = this.config.resolvePath(agy.sandboxDir || '.agy-sandbox');
-    fs.mkdirSync(dir, { recursive: true });
-    return dir;
+  /**
+   * 为特定会话（或特定轮次）返回独立隔离的沙箱目录（F-02）。
+   * 若未指定 chatId（如拉取 models/usage 等管理命令），返回独立的空系统元数据目录，绝不再复用全局聊天沙箱。
+   */
+  ensureSandboxDir(chatId?: string, turnId?: string): string {
+    if (chatId && chatId.trim()) {
+      const dir = ensureIsolatedSandboxDir(this.config.rootDir, chatId.trim(), turnId);
+      sanitizeSandboxTree(dir, { removeUnsafe: true });
+      return dir;
+    }
+    const sysDir = path.join(this.config.rootDir, 'data', 'agent-sandboxes', '_system');
+    ensureSecureDir(sysDir, 0o700);
+    return sysDir;
   }
 
   ensurePermissionsSettingsFile(): string | null {
@@ -542,36 +1053,45 @@ export class AgyClient {
         deny,
       },
     };
-    fs.writeFileSync(filePath, JSON.stringify(payload, null, 2) + '\n', 'utf-8');
+    fs.writeFileSync(filePath, JSON.stringify(payload, null, 2) + '\n', { encoding: 'utf-8', mode: 0o600 });
     return filePath;
   }
 
   createHotSession(opts?: {
+    chatId?: string;
+    sandboxDir?: string;
     conversationId?: string | null;
     overrideModel?: string;
     overrideEffort?: string;
     timeoutSeconds?: number;
   }): AgyHotSession {
     const agy = this.config.getSettings().agy;
-    const sandboxDir = this.ensureSandboxDir();
+    const sandboxDir = opts?.sandboxDir || this.ensureSandboxDir(opts?.chatId);
     const model = opts?.overrideModel?.trim() || agy.model || 'gemini-helium-low';
     const effort = opts?.overrideEffort?.trim() || agy.effort || 'low';
     const timeoutSec = opts?.timeoutSeconds ?? agy.printTimeoutSeconds ?? 90;
     const permFile = this.ensurePermissionsSettingsFile();
 
     return new AgyHotSession({
+      rootDir: this.config.rootDir,
       binPath: agy.binPath,
       sandboxDir,
       model,
       effort,
       disableSlashCommands: agy.disableSlashCommands !== false,
+      disableTerminal: agy.disableTerminal !== false,
       printTimeoutSeconds: timeoutSec,
       permFile,
+      isolateProcess: agy.isolateProcess !== false,
+      enforceStrictToolAllowlist: agy.enforceStrictToolAllowlist === true,
+      allowedTools: agy.allowedTools,
       resumeConversationId: opts?.conversationId || null,
     });
   }
 
   async warmupSession(opts?: {
+    chatId?: string;
+    sandboxDir?: string;
     conversationId?: string | null;
     overrideModel?: string;
     overrideEffort?: string;
@@ -582,10 +1102,12 @@ export class AgyClient {
     const model = opts?.overrideModel?.trim() || agy.model || 'gemini-helium-low';
     const effort = opts?.overrideEffort?.trim() || agy.effort || 'low';
     const targetConvId = opts?.conversationId || null;
+    const targetSandbox = opts?.sandboxDir || this.ensureSandboxDir(opts?.chatId);
 
     if (
       this.primarySession &&
       this.primarySession.isAlive() &&
+      this.primarySession.sandboxDir === targetSandbox &&
       this.primarySession.model === model &&
       this.primarySession.effort === effort &&
       ((targetConvId && this.primarySession.conversationId === targetConvId) ||
@@ -603,6 +1125,8 @@ export class AgyClient {
 
     this.closeHotSession();
     const session = this.createHotSession({
+      chatId: opts?.chatId,
+      sandboxDir: targetSandbox,
       conversationId: targetConvId,
       overrideModel: model,
       overrideEffort: effort,
@@ -634,6 +1158,7 @@ export class AgyClient {
     const timeoutSec = options.timeoutSeconds ?? agy.printTimeoutSeconds ?? 90;
     const model = options.overrideModel?.trim() || agy.model || 'gemini-helium-low';
     const effort = options.overrideEffort?.trim() || agy.effort || 'low';
+    const targetSandbox = options.sandboxDir || this.ensureSandboxDir(options.chatId);
 
     const useHotMount =
       agy.hotMount !== false && !options.jsonSchema && !options.ephemeral;
@@ -644,6 +1169,7 @@ export class AgyClient {
         this.primarySession &&
         this.primarySession.isAlive() &&
         !this.primarySession.isBusy() &&
+        this.primarySession.sandboxDir === targetSandbox &&
         this.primarySession.model === model &&
         this.primarySession.effort === effort &&
         ((targetConvId && this.primarySession.conversationId === targetConvId) ||
@@ -652,6 +1178,8 @@ export class AgyClient {
       if (!canReuse) {
         this.closeHotSession();
         this.primarySession = this.createHotSession({
+          chatId: options.chatId,
+          sandboxDir: targetSandbox,
           conversationId: targetConvId,
           overrideModel: model,
           overrideEffort: effort,
@@ -663,10 +1191,14 @@ export class AgyClient {
       try {
         return await active.sendTurn(options.prompt, timeoutSec);
       } catch (err) {
-        if (err instanceof QuotaExhaustedError || err instanceof ContextLimitError) {
+        if (
+          err instanceof QuotaExhaustedError ||
+          err instanceof ContextLimitError ||
+          err instanceof DisallowedToolsExposedError ||
+          err instanceof DisallowedToolCallError
+        ) {
           throw err;
         }
-        // 热进程意外断开时自动销毁，下一轮重新热挂
         if (this.primarySession === active && !active.isAlive()) {
           this.primarySession = null;
         }
@@ -674,7 +1206,7 @@ export class AgyClient {
       }
     }
 
-    return this.runOneShotPrompt(options, model, effort, timeoutSec);
+    return this.runOneShotPrompt(options, model, effort, timeoutSec, targetSandbox);
   }
 
   private async runOneShotPrompt(
@@ -682,11 +1214,11 @@ export class AgyClient {
     model: string,
     effort: string,
     timeoutSec: number,
+    sandboxDir: string,
   ): Promise<AgyPromptResult> {
     const agy = this.config.getSettings().agy;
-    const sandboxDir = this.ensureSandboxDir();
+    sanitizeSandboxTree(sandboxDir, { removeUnsafe: true });
 
-    // 严格遵守安全约束：强制 --sandbox、禁用 slash commands、在独立空沙箱目录运行、永不传 --dangerously-skip-permissions
     const args: string[] = [
       '--sandbox',
       '--model',
@@ -694,58 +1226,234 @@ export class AgyClient {
       '--effort',
       effort,
       '--output-format',
-      'json',
+      options.jsonSchema ? 'json' : 'stream-json',
     ];
 
     const permFile = this.ensurePermissionsSettingsFile();
     if (permFile) {
       args.push('--settings', permFile);
     }
-
     if (agy.disableSlashCommands !== false) {
       args.push('--disable-slash-commands');
     }
-
     if (timeoutSec > 0) {
       args.push('--print-timeout', `${timeoutSec}s`);
     }
-
     if (options.conversationId) {
       args.push('--conversation', options.conversationId);
     }
-
     if (options.jsonSchema) {
       args.push('--json-schema', JSON.stringify(options.jsonSchema));
     }
-
     args.push('-p', sanitizePrompt(options.prompt));
 
-    const raw = await this.execAgy(args, sandboxDir, (timeoutSec + 20) * 1000);
-    const parsed = this.parseJsonOutput(raw.stdout, raw.stderr, raw.code);
-
-    const responseText = (parsed.response ?? '').trim();
-    if (!parsed.conversation_id) {
-      throw new Error(`agy 未返回 conversation_id: ${raw.stdout.slice(0, 300)}`);
+    if (options.jsonSchema) {
+      const raw = await this.execAgy(args, sandboxDir, (timeoutSec + 20) * 1000, {
+        isolate: agy.isolateProcess !== false,
+      });
+      const parsed = this.parseJsonOutput(raw.stdout, raw.stderr, raw.code);
+      const responseText = (parsed.response ?? '').trim();
+      if (!parsed.conversation_id) {
+        throw new Error(`agy 未返回 conversation_id: ${raw.stdout.slice(0, 300)}`);
+      }
+      const combinedOut = `${raw.stderr}\n${responseText}`;
+      const permMatch = combinedOut.match(PERMISSION_WALL_RE);
+      return {
+        conversationId: parsed.conversation_id,
+        status: parsed.status || 'SUCCESS',
+        response: responseText,
+        durationSeconds: parsed.duration_seconds ?? 0,
+        usage: parsed.usage ?? {},
+        permissionWallNotice: permMatch ? permMatch[0] : undefined,
+        hotMounted: false,
+      };
     }
 
-    const combinedOut = `${raw.stderr}\n${responseText}`;
-    const permMatch = combinedOut.match(PERMISSION_WALL_RE);
+    // 非 schema 的一次性调用使用 stream-json，执行完整 init.tools + step_update 审计与权限自动拒绝
+    const spawnSpec = buildAgySpawnCommand({
+      binPath: agy.binPath,
+      args,
+      sandboxDir,
+      rootDir: this.config.rootDir,
+      isolateProcess: agy.isolateProcess !== false,
+    });
+    const inheritSilentConhost =
+      process.platform === 'win32' && process.env.BOT_SILENT_CONHOST === '1';
 
-    return {
-      conversationId: parsed.conversation_id,
-      status: parsed.status || 'SUCCESS',
-      response: responseText,
-      durationSeconds: parsed.duration_seconds ?? 0,
-      usage: parsed.usage ?? {},
-      permissionWallNotice: permMatch ? permMatch[0] : undefined,
-      hotMounted: false,
-    };
+    return new Promise<AgyPromptResult>((resolve, reject) => {
+      const startedAt = Date.now();
+      const child = spawn(spawnSpec.command, spawnSpec.args, {
+        cwd: spawnSpec.cwd,
+        env: spawnSpec.env,
+        shell: false,
+        windowsHide: !inheritSilentConhost,
+        stdio: ['pipe', 'pipe', 'pipe'],
+      });
+      child.stdin.end();
+
+      let stdoutBuf = '';
+      let stderr = '';
+      let settled = false;
+      let conversationId = options.conversationId || '';
+      let exposedTools: string[] = [];
+      let disallowedExposedTools: string[] = [];
+      const toolAuditEvents: AgyToolAuditEvent[] = [];
+      const modifiedFilePaths = new Set<string>();
+      const textDeltas: string[] = [];
+      let finalResultObj: {
+        conversation_id?: string;
+        status?: string;
+        response?: string;
+        error?: string;
+        duration_seconds?: number;
+        usage?: AgyUsage;
+      } | null = null;
+
+      const finishReject = (err: Error) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        try {
+          if (!child.killed) child.kill('SIGKILL');
+        } catch {
+          // ignore
+        }
+        reject(err);
+      };
+
+      const timer = setTimeout(() => {
+        finishReject(new Error(`agy 调用超时 (${Math.round((timeoutSec + 20))}s)`));
+      }, (timeoutSec + 20) * 1000);
+
+      child.stdout.setEncoding('utf-8');
+      child.stderr.setEncoding('utf-8');
+
+      child.stdout.on('data', (chunk: string) => {
+        stdoutBuf += chunk;
+        let idx: number;
+        while ((idx = stdoutBuf.indexOf('\n')) >= 0) {
+          const line = stdoutBuf.slice(0, idx).trim();
+          stdoutBuf = stdoutBuf.slice(idx + 1);
+          if (!line.startsWith('{')) continue;
+          let obj: Record<string, unknown>;
+          try {
+            obj = JSON.parse(line) as Record<string, unknown>;
+          } catch {
+            continue;
+          }
+          const evt = String(obj.event || '');
+          if (evt === 'init') {
+            if (typeof obj.conversation_id === 'string') conversationId = obj.conversation_id;
+            const initObj = (obj.init && typeof obj.init === 'object' ? obj.init : {}) as { tools?: unknown[] };
+            exposedTools = Array.isArray(initObj.tools) ? initObj.tools.map(String) : [];
+            const policy = evaluateInitToolsPolicy(exposedTools, {
+              allowedTools: agy.allowedTools,
+              disableTerminal: agy.disableTerminal !== false,
+            });
+            disallowedExposedTools = policy.disallowed;
+            if (!policy.ok && agy.enforceStrictToolAllowlist === true) {
+              finishReject(new DisallowedToolsExposedError(policy.disallowed));
+              return;
+            }
+          } else if (evt === 'permission_request' || evt === 'tool_permission_request') {
+            finishReject(new DisallowedToolCallError('permission_request', '一次性调用权限请求自动拒绝'));
+            return;
+          } else if (evt === 'step_update') {
+            const u = (obj.step_update && typeof obj.step_update === 'object' ? obj.step_update : obj) as {
+              state?: string;
+              step_type?: string;
+              tool_name?: string;
+              text_delta?: string;
+              tool_info?: { name?: string; parameters?: Record<string, unknown> };
+            };
+            if (u.step_type === 'agent_response' && typeof u.text_delta === 'string') {
+              textDeltas.push(u.text_delta);
+            } else if (u.step_type === 'tool') {
+              const toolName = String(u.tool_name || u.tool_info?.name || '').trim();
+              const params = u.tool_info?.parameters || null;
+              const check = isToolAllowedInChat(toolName, {
+                allowedTools: agy.allowedTools,
+                disableTerminal: agy.disableTerminal !== false,
+              });
+              toolAuditEvents.push({
+                tool: toolName,
+                state: String(u.state || ''),
+                parameters: params,
+                blocked: !check.allowed,
+                reason: check.reason,
+              });
+              if (!check.allowed) {
+                finishReject(new DisallowedToolCallError(toolName, check.reason || '禁止调用'));
+                return;
+              }
+              if (WRITE_TOOL_NAMES.has(toolName.toLowerCase()) && params) {
+                const rawPath =
+                  params.Path ??
+                  params.path ??
+                  params.TargetFile ??
+                  params.target_file ??
+                  params.file_path ??
+                  params.filename;
+                const mapped = mapToolPathToHostSandbox(rawPath, sandboxDir, spawnSpec.isolatedWorkspaceMount);
+                if (mapped) modifiedFilePaths.add(mapped);
+              }
+            }
+          } else if (evt === 'result') {
+            finalResultObj = (obj.result && typeof obj.result === 'object' ? obj.result : obj) as typeof finalResultObj;
+            if (finalResultObj?.conversation_id) conversationId = finalResultObj.conversation_id;
+          }
+        }
+      });
+
+      child.stderr.on('data', (chunk: string) => {
+        stderr += chunk;
+      });
+
+      child.on('error', (err) => finishReject(err));
+
+      child.on('close', (code) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+
+        const errText = String(finalResultObj?.error || '');
+        const responseText = String(finalResultObj?.response ?? textDeltas.join('')).trim();
+        const combined = `${errText}\n${stderr}\n${responseText}`;
+
+        if (QUOTA_EXHAUSTED_RE.test(combined) && (code !== 0 || errText)) {
+          reject(new QuotaExhaustedError(`agy 账户额度已用尽: ${combined.slice(0, 400)}`));
+          return;
+        }
+        if (CONTEXT_LIMIT_RE.test(combined) && (code !== 0 || errText)) {
+          reject(new ContextLimitError(`agy 上下文已满: ${combined.slice(0, 400)}`));
+          return;
+        }
+        if ((code !== 0 && !responseText) || (finalResultObj?.status && finalResultObj.status !== 'SUCCESS')) {
+          reject(new Error(`agy 执行失败 (code=${code}): ${(errText || stderr || responseText).slice(0, 400)}`));
+          return;
+        }
+
+        const permMatch = combined.match(PERMISSION_WALL_RE);
+        resolve({
+          conversationId,
+          status: finalResultObj?.status || 'SUCCESS',
+          response: responseText,
+          durationSeconds: finalResultObj?.duration_seconds ?? (Date.now() - startedAt) / 1000,
+          usage: finalResultObj?.usage ?? {},
+          permissionWallNotice: permMatch ? permMatch[0] : undefined,
+          hotMounted: false,
+          exposedTools,
+          disallowedExposedTools,
+          toolAuditEvents,
+          modifiedFilePaths: Array.from(modifiedFilePaths),
+        });
+      });
+    });
   }
 
-  async compactConversation(conversationId: string): Promise<string> {
-    // 压缩前先释放当前热进程，避免句柄冲突；压缩完成后由调用方或下轮无缝重连
+  async compactConversation(conversationId: string, chatId?: string): Promise<string> {
     this.closeHotSession();
-    const sandboxDir = this.ensureSandboxDir();
+    const sandboxDir = this.ensureSandboxDir(chatId);
     const args = ['conversations', 'compact', '--yes', conversationId];
     const res = await this.execAgy(args, sandboxDir, 60000);
     if (res.code !== 0) {
@@ -833,13 +1541,22 @@ export class AgyClient {
     args: string[],
     cwd: string,
     timeoutMs: number,
+    opts?: { isolate?: boolean },
   ): Promise<{ code: number | null; stdout: string; stderr: string }> {
     const agy = this.config.getSettings().agy;
+    const spawnSpec = buildAgySpawnCommand({
+      binPath: agy.binPath,
+      args,
+      sandboxDir: cwd,
+      rootDir: this.config.rootDir,
+      isolateProcess: opts?.isolate === true,
+    });
     const inheritSilentConhost =
       process.platform === 'win32' && process.env.BOT_SILENT_CONHOST === '1';
     return new Promise((resolve, reject) => {
-      const child = spawn(agy.binPath, args, {
-        cwd,
+      const child = spawn(spawnSpec.command, spawnSpec.args, {
+        cwd: spawnSpec.cwd,
+        env: spawnSpec.env,
         shell: false,
         windowsHide: !inheritSilentConhost,
         stdio: ['pipe', 'pipe', 'pipe'],
@@ -938,24 +1655,78 @@ export class AgyClient {
   }
 }
 
+export interface FastReplyStageFile {
+  srcPath: string;
+  relPath: string;
+  chatSandboxRoot: string;
+}
+
+interface PrewarmedFastSlot {
+  session: AgyHotSession;
+  slotDir: string;
+}
+
 /**
- * 全局预热共享「快反副槽位池」：
- * 始终在后台保活 N 个零轮次热挂载 agy stream-json 子进程。
- * 当某会话主 AGY 正在生成且收到高优消息（@我 / 私聊）时，直接从池中秒取热槽位并发回复，
- * 用完立即销毁并在后台补齐新的预热槽位。
+ * 方案 3：全局预热「每槽一次性空沙箱」快反副槽位池（F-01 / F-02 严格隔离 + 0ms 预热）：
+ * - 每个预热槽位独立运行在专属空目录 `data/agent-sandboxes/_fast_slots/slot_<随机ID>/` 与独立 unshare 挂载命名空间内；
+ * - 某会话触发并发快反时领走一个空槽，如有本轮附件则实时拷贝进该槽（bind-mount 立即可见，0ms 无需重启）；
+ * - 单轮结束后将本轮工具修改的文件拷回调用方临时目录，随后立即销毁进程并 `rm -rf` 删除整个槽目录，后台自动补齐新的空槽。
  */
 export class AgyFastReplyPool {
   private readonly agy: AgyClient;
   private readonly config: ConfigManager;
   private readonly logger: BotLogger;
-  private idleSlots: AgyHotSession[] = [];
+  private readonly onStatusChange?: () => void;
+  private readonly slotsRootDir: string;
+  private idleSlots: PrewarmedFastSlot[] = [];
   private busyCount = 0;
   private disposed = false;
 
-  constructor(agy: AgyClient, config: ConfigManager, logger: BotLogger) {
+  constructor(
+    agy: AgyClient,
+    config: ConfigManager,
+    logger: BotLogger,
+    onStatusChange?: () => void,
+  ) {
     this.agy = agy;
     this.config = config;
     this.logger = logger;
+    this.onStatusChange = onStatusChange;
+    this.slotsRootDir = path.join(config.rootDir, 'data', 'agent-sandboxes', '_fast_slots');
+    this.cleanupOrphanedSlotDirs();
+  }
+
+  private cleanupOrphanedSlotDirs(): void {
+    if (!fs.existsSync(this.slotsRootDir)) return;
+    try {
+      for (const ent of fs.readdirSync(this.slotsRootDir)) {
+        fs.rmSync(path.join(this.slotsRootDir, ent), { recursive: true, force: true });
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  private createFreshSlotDir(): string {
+    ensureSecureDir(this.slotsRootDir, 0o700);
+    const id = `slot_${Date.now()}_${crypto.randomBytes(6).toString('hex')}`;
+    const dir = path.join(this.slotsRootDir, id);
+    ensureSecureDir(dir, 0o700);
+    ensureSecureDir(path.join(dir, 'media'), 0o700);
+    return dir;
+  }
+
+  private destroySlot(slot: PrewarmedFastSlot): void {
+    try {
+      slot.session.dispose();
+    } catch {
+      // ignore
+    }
+    try {
+      fs.rmSync(slot.slotDir, { recursive: true, force: true });
+    } catch {
+      // ignore
+    }
   }
 
   getTargetSize(): number {
@@ -969,13 +1740,21 @@ export class AgyFastReplyPool {
     this.pruneDead();
     return {
       targetSize: this.getTargetSize(),
-      readyCount: this.idleSlots.filter((s) => s.isReady()).length,
+      readyCount: this.idleSlots.filter((s) => s.session.isReady()).length,
       busyCount: this.busyCount,
     };
   }
 
   private pruneDead(): void {
-    this.idleSlots = this.idleSlots.filter((s) => s.isAlive());
+    const alive: PrewarmedFastSlot[] = [];
+    for (const s of this.idleSlots) {
+      if (s.session.isAlive()) {
+        alive.push(s);
+      } else {
+        this.destroySlot(s);
+      }
+    }
+    this.idleSlots = alive;
   }
 
   ensureWarmed(): void {
@@ -986,91 +1765,151 @@ export class AgyFastReplyPool {
     const defaultModel = agy.model || 'gemini-helium-low';
     const defaultEffort = agy.effort || 'low';
 
-    // 如果配置改了默认模型/思考强度，淘汰不匹配的闲置预热槽
-    const keep: AgyHotSession[] = [];
+    // 模型或思考强度变更时，淘汰不匹配的闲置预热槽并删除其目录
+    const keep: PrewarmedFastSlot[] = [];
     for (const s of this.idleSlots) {
-      if (s.model === defaultModel && s.effort === defaultEffort) {
+      if (s.session.model === defaultModel && s.session.effort === defaultEffort) {
         keep.push(s);
       } else {
-        s.dispose();
+        this.destroySlot(s);
       }
     }
     this.idleSlots = keep;
 
     while (this.idleSlots.length > target) {
       const extra = this.idleSlots.pop();
-      extra?.dispose();
+      if (extra) this.destroySlot(extra);
     }
 
     while (this.idleSlots.length < target) {
-      const slot = this.agy.createHotSession({
+      const slotDir = this.createFreshSlotDir();
+      const session = this.agy.createHotSession({
+        sandboxDir: slotDir,
         conversationId: null,
         overrideModel: defaultModel,
         overrideEffort: defaultEffort,
       });
+      const slot: PrewarmedFastSlot = { session, slotDir };
       this.idleSlots.push(slot);
-      void slot.start().catch((err) => {
-        this.idleSlots = this.idleSlots.filter((x) => x !== slot);
-        slot.dispose();
-        if (!this.disposed) {
-          this.logger.warn(`预热快反副槽位失败: ${(err as Error).message}`);
-        }
-      });
+      void session
+        .start()
+        .then(() => {
+          if (!this.disposed) {
+            this.onStatusChange?.();
+          }
+        })
+        .catch((err) => {
+          this.idleSlots = this.idleSlots.filter((x) => x !== slot);
+          this.destroySlot(slot);
+          if (!this.disposed) {
+            this.logger.warn(`预热一次性隔离快反副槽位失败: ${(err as Error).message}`);
+            this.onStatusChange?.();
+          }
+        });
     }
   }
 
   async runFastPrompt(opts: {
     prompt: string;
+    chatId?: string;
+    stageFiles?: FastReplyStageFile[];
+    returnModifiedToDir?: string;
     overrideModel?: string;
     overrideEffort?: string;
     timeoutSeconds?: number;
   }): Promise<AgyPromptResult> {
+    if (this.disposed) {
+      throw new Error('AgyFastReplyPool 已关闭');
+    }
     this.pruneDead();
     const agy = this.config.getSettings().agy;
     const model = opts.overrideModel?.trim() || agy.model || 'gemini-helium-low';
     const effort = opts.overrideEffort?.trim() || agy.effort || 'low';
     const timeoutSec = opts.timeoutSeconds ?? agy.printTimeoutSeconds ?? 90;
 
-    // 优先取一个模型与思考强度完全匹配的已预热槽位
+    // 优先领取一个模型与思考强度完全匹配的已预热空槽
     let slotIdx = this.idleSlots.findIndex(
-      (s) => s.isReady() && s.model === model && s.effort === effort,
+      (s) => s.session.isReady() && s.session.model === model && s.session.effort === effort,
     );
     if (slotIdx < 0) {
       slotIdx = this.idleSlots.findIndex(
-        (s) => s.isAlive() && s.model === model && s.effort === effort,
+        (s) => s.session.isAlive() && s.session.model === model && s.session.effort === effort,
       );
     }
 
-    let slot: AgyHotSession;
+    let slot: PrewarmedFastSlot;
     if (slotIdx >= 0) {
       slot = this.idleSlots.splice(slotIdx, 1)[0];
     } else {
-      slot = this.agy.createHotSession({
+      const slotDir = this.createFreshSlotDir();
+      const session = this.agy.createHotSession({
+        sandboxDir: slotDir,
         conversationId: null,
         overrideModel: model,
         overrideEffort: effort,
         timeoutSeconds: timeoutSec,
       });
+      slot = { session, slotDir };
     }
 
-    // 后台立即补充新的预热槽位
+    // 后台立即补充新的一次性空槽位
     this.ensureWarmed();
-
     this.busyCount += 1;
+    this.onStatusChange?.();
+
     try {
-      const res = await slot.sendTurn(opts.prompt, timeoutSec);
+      sanitizeSandboxTree(slot.slotDir, { removeUnsafe: true });
+
+      // 仅将当前会话本轮涉及的普通文件复制到该槽目录（bind-mount 内立即可见，绝不创建符号链接）
+      if (Array.isArray(opts.stageFiles) && opts.stageFiles.length > 0) {
+        for (const f of opts.stageFiles) {
+          try {
+            const verifiedSrc = assertRegularFileInSandbox(f.chatSandboxRoot, f.srcPath);
+            const cleanRel = String(f.relPath || '').replace(/^\/+/, '');
+            if (!cleanRel) continue;
+            const dst = assertPathInsideRoot(slot.slotDir, cleanRel);
+            fs.mkdirSync(path.dirname(dst), { recursive: true });
+            fs.copyFileSync(verifiedSrc, dst);
+          } catch {
+            // ignore invalid or missing staged file
+          }
+        }
+      }
+
+      const res = await slot.session.sendTurn(opts.prompt, timeoutSec);
+
+      // 若调用方需要回传本轮工具修改的文件，先拷贝到调用方的临时目录再销毁槽目录
+      if (opts.returnModifiedToDir && Array.isArray(res.modifiedFilePaths) && res.modifiedFilePaths.length > 0) {
+        const remapped: string[] = [];
+        for (const modPath of res.modifiedFilePaths) {
+          try {
+            const verifiedMod = assertRegularFileInSandbox(slot.slotDir, modPath);
+            const rel = path.relative(slot.slotDir, verifiedMod);
+            if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) continue;
+            const outDst = assertPathInsideRoot(opts.returnModifiedToDir, rel);
+            fs.mkdirSync(path.dirname(outDst), { recursive: true });
+            fs.copyFileSync(verifiedMod, outDst);
+            remapped.push(outDst);
+          } catch {
+            // ignore non-regular or outside path
+          }
+        }
+        res.modifiedFilePaths = remapped;
+      }
+
       return res;
     } finally {
       this.busyCount = Math.max(0, this.busyCount - 1);
-      slot.dispose();
+      this.destroySlot(slot);
       this.ensureWarmed();
+      this.onStatusChange?.();
     }
   }
 
   dispose(): void {
     this.disposed = true;
     for (const s of this.idleSlots) {
-      s.dispose();
+      this.destroySlot(s);
     }
     this.idleSlots = [];
   }

@@ -1,5 +1,12 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import {
+  assertPathInsideRoot,
+  loadExternalSecrets,
+  tightenFilePermissions,
+  writeFileSecureAtomic,
+  type ExternalSecrets,
+} from './securityUtils.js';
 import type { BackendKind, Settings } from './types.js';
 
 export interface PersonaEntry {
@@ -18,8 +25,32 @@ export class ConfigManager {
   constructor(rootDir: string) {
     this.rootDir = rootDir;
     this.settingsPath = path.join(rootDir, 'settings.json');
+    tightenFilePermissions(this.settingsPath, 0o600);
     this.settings = this.readSettingsFromDisk();
     this.loadAllPersonas();
+  }
+
+  getEffectiveSecrets(): ExternalSecrets {
+    const ext = loadExternalSecrets(this.rootDir);
+    return {
+      decisionApiKey: ext.decisionApiKey || this.settings.decision?.apiKey?.trim() || undefined,
+      aiStudioApiKey:
+        ext.aiStudioApiKey ||
+        this.settings.aiStudio?.apiKey?.trim() ||
+        this.settings.decision?.apiKey?.trim() ||
+        undefined,
+      geminiLiveApiKey:
+        ext.geminiLiveApiKey ||
+        this.settings.geminiLive?.apiKey?.trim() ||
+        ext.aiStudioApiKey ||
+        this.settings.aiStudio?.apiKey?.trim() ||
+        this.settings.decision?.apiKey?.trim() ||
+        undefined,
+      googleSafeBrowsingApiKey:
+        ext.googleSafeBrowsingApiKey || this.settings.linkSafety?.googleSafeBrowsingApiKey?.trim() || undefined,
+      cloudflareApiToken:
+        ext.cloudflareApiToken || this.settings.linkSafety?.cloudflareApiToken?.trim() || undefined,
+    };
   }
 
   getSettings(): Settings {
@@ -48,23 +79,51 @@ export class ConfigManager {
     );
   }
 
+  private getPromptsRoot(): string {
+    return path.join(this.rootDir, 'prompts');
+  }
+
+  private assertPersonaRelPath(relOrTarget: string, label: string): string {
+    if (!relOrTarget || typeof relOrTarget !== 'string') {
+      throw new Error(`非法的人设路径 (${label})`);
+    }
+    if (path.isAbsolute(relOrTarget)) {
+      throw new Error(`安全策略禁止人设路径使用绝对路径 (${label}): ${relOrTarget}`);
+    }
+    const promptsDir = this.getPromptsRoot();
+    const insideRoot = assertPathInsideRoot(this.rootDir, relOrTarget);
+    // 同时约束必须在 prompts/ 目录内，防止写项目根下的代码或配置文件
+    const insidePrompts = assertPathInsideRoot(promptsDir, insideRoot);
+    return insidePrompts;
+  }
+
   getPersonaFilePath(key = 'agy'): string {
     if (key === 'agy') {
-      return path.resolve(this.rootDir, this.settings.persona.systemPromptFile || 'prompts/persona.md');
-    }
-    if (key === 'dsh') {
-      return path.resolve(
-        this.rootDir,
-        this.settings.persona.dshSystemPromptFile || 'prompts/persona-dsh.md',
+      return this.assertPersonaRelPath(
+        this.settings.persona.systemPromptFile || 'prompts/persona.md',
+        'agy',
       );
     }
-    const custom = this.settings.persona.modelPromptFiles?.[key];
-    if (custom) {
-      return path.resolve(this.rootDir, custom);
+    if (key === 'dsh') {
+      return this.assertPersonaRelPath(
+        this.settings.persona.dshSystemPromptFile || 'prompts/persona-dsh.md',
+        'dsh',
+      );
     }
-    // 默认新建 prompts/persona-<safeModel>.md
-    const safe = key.replace(/[^a-zA-Z0-9._-]/g, '_');
-    return path.resolve(this.rootDir, `prompts/persona-${safe}.md`);
+    const trimmedKey = String(key || '').trim();
+    if (!trimmedKey || trimmedKey === '.' || trimmedKey === '..' || trimmedKey.includes('/') || trimmedKey.includes('\\') || trimmedKey.includes('..')) {
+      throw new Error(`非法的人设键名: ${key}`);
+    }
+    const custom = this.settings.persona.modelPromptFiles?.[trimmedKey];
+    if (custom) {
+      return this.assertPersonaRelPath(custom, `modelPromptFiles.${trimmedKey}`);
+    }
+    // 默认新建 prompts/persona-<safeModel>.md，严格限制在 prompts/ 目录内
+    const safe = trimmedKey.replace(/[^a-zA-Z0-9._-]/g, '_').replace(/^\.+/, '');
+    if (!safe) {
+      throw new Error(`非法的人设键名: ${key}`);
+    }
+    return this.assertPersonaRelPath(`prompts/persona-${safe}.md`, `custom.${trimmedKey}`);
   }
 
   getAllPersonas(): PersonaEntry[] {
@@ -114,7 +173,7 @@ export class ConfigManager {
 
   saveSettings(next: Settings): Settings {
     this.validateSettings(next);
-    fs.writeFileSync(this.settingsPath, JSON.stringify(next, null, 2) + '\n', 'utf-8');
+    writeFileSecureAtomic(this.settingsPath, JSON.stringify(next, null, 2) + '\n', 0o600);
     this.settings = next;
     this.loadAllPersonas();
     return this.settings;
@@ -122,8 +181,11 @@ export class ConfigManager {
 
   savePersonaPrompt(content: string, key = 'agy'): PersonaEntry {
     const filePath = this.getPersonaFilePath(key);
+    // 写前二次校验目录与路径边界
+    assertPathInsideRoot(this.rootDir, filePath);
+    assertPathInsideRoot(this.getPromptsRoot(), filePath);
     fs.mkdirSync(path.dirname(filePath), { recursive: true });
-    fs.writeFileSync(filePath, content, 'utf-8');
+    writeFileSecureAtomic(filePath, content, 0o600);
     this.personaCache.set(key, content.trim());
 
     // 如果是新模型的自定义人设，自动写回 settings.json 的 modelPromptFiles
@@ -134,7 +196,7 @@ export class ConfigManager {
       }
       if (this.settings.persona.modelPromptFiles[key] !== rel) {
         this.settings.persona.modelPromptFiles[key] = rel;
-        fs.writeFileSync(this.settingsPath, JSON.stringify(this.settings, null, 2) + '\n', 'utf-8');
+        writeFileSecureAtomic(this.settingsPath, JSON.stringify(this.settings, null, 2) + '\n', 0o600);
       }
     }
 
@@ -172,7 +234,11 @@ export class ConfigManager {
 
     const extras = this.settings.persona.modelPromptFiles || {};
     for (const [modelId] of Object.entries(extras)) {
-      this.personaCache.set(modelId, readOrDefault(this.getPersonaFilePath(modelId), ''));
+      try {
+        this.personaCache.set(modelId, readOrDefault(this.getPersonaFilePath(modelId), ''));
+      } catch {
+        // 忽略越界或非法自定义人设路径
+      }
     }
   }
 
@@ -196,6 +262,25 @@ export class ConfigManager {
     if (!s.agy?.binPath || !s.agy?.model) {
       throw new Error('settings.json 缺少 agy.binPath 或 agy.model');
     }
+    // 校验人设文件路径不能越界项目根或 prompts/ 目录 (F-07)
+    if (s.persona?.systemPromptFile) {
+      this.assertPersonaRelPath(s.persona.systemPromptFile, 'persona.systemPromptFile');
+    }
+    if (s.persona?.dshSystemPromptFile) {
+      this.assertPersonaRelPath(s.persona.dshSystemPromptFile, 'persona.dshSystemPromptFile');
+    }
+    if (s.persona?.modelPromptFiles && typeof s.persona.modelPromptFiles === 'object') {
+      for (const [modelKey, relPath] of Object.entries(s.persona.modelPromptFiles)) {
+        if (!relPath) continue;
+        this.assertPersonaRelPath(relPath, `persona.modelPromptFiles.${modelKey}`);
+      }
+    }
+    if (s.context?.emptyMentionContextMessages !== undefined) {
+      const n = s.context.emptyMentionContextMessages;
+      if (!Number.isFinite(n) || n < 0) {
+        throw new Error('settings.json 中的 context.emptyMentionContextMessages 必须是 >= 0 的数字');
+      }
+    }
     if (!Array.isArray(s.watchChats)) {
       throw new Error('settings.json 中的 watchChats 必须是数组');
     }
@@ -205,6 +290,14 @@ export class ConfigManager {
       }
       if (chat.type !== 'group' && chat.type !== 'direct') {
         throw new Error(`watchChats[${chat.name || chat.chatId}].type 必须是 "group" 或 "direct"`);
+      }
+      if (chat.emptyMentionContextMessages !== undefined) {
+        const n = chat.emptyMentionContextMessages;
+        if (!Number.isFinite(n) || n < 0) {
+          throw new Error(
+            `watchChats[${chat.name || chat.chatId}].emptyMentionContextMessages 必须是 >= 0 的数字`,
+          );
+        }
       }
       if (chat.memberThresholds && typeof chat.memberThresholds === 'object') {
         const numericKeys = [
@@ -261,6 +354,47 @@ export class ConfigManager {
       const ttl = s.memory.secondaryTtlHours;
       if (ttl !== undefined && (!Number.isFinite(ttl) || ttl <= 0)) {
         throw new Error('settings.json 中的 memory.secondaryTtlHours 必须是大于 0 的数字');
+      }
+    }
+    if (s.geminiLive) {
+      const gl = s.geminiLive;
+      const validSurfaces = new Set(['auto', 'live_interactions', 'bidi_generate_content']);
+      if (gl.surface !== undefined && !validSurfaces.has(gl.surface)) {
+        throw new Error(`settings.json 中的 geminiLive.surface 非法: ${String(gl.surface)}`);
+      }
+      const validThinking = new Set(['minimal', 'low', 'medium', 'high']);
+      if (gl.thinkingLevel !== undefined && !validThinking.has(gl.thinkingLevel)) {
+        throw new Error(`settings.json 中的 geminiLive.thinkingLevel 非法: ${String(gl.thinkingLevel)}`);
+      }
+      const validModalities = new Set(['AUDIO', 'TEXT']);
+      if (gl.responseModality !== undefined && !validModalities.has(gl.responseModality)) {
+        throw new Error(`settings.json 中的 geminiLive.responseModality 非法: ${String(gl.responseModality)}`);
+      }
+      const validVad = new Set(['auto', 'manual']);
+      if (gl.vadMode !== undefined && !validVad.has(gl.vadMode)) {
+        throw new Error(`settings.json 中的 geminiLive.vadMode 非法: ${String(gl.vadMode)}`);
+      }
+      if (gl.timeoutSeconds !== undefined && (!Number.isFinite(gl.timeoutSeconds) || gl.timeoutSeconds <= 0)) {
+        throw new Error('settings.json 中的 geminiLive.timeoutSeconds 必须是大于 0 的数字');
+      }
+      if (
+        gl.ephemeralTokenTtlSeconds !== undefined &&
+        (!Number.isFinite(gl.ephemeralTokenTtlSeconds) ||
+          gl.ephemeralTokenTtlSeconds < 60 ||
+          gl.ephemeralTokenTtlSeconds > 72000)
+      ) {
+        throw new Error('settings.json 中的 geminiLive.ephemeralTokenTtlSeconds 必须是 60~72000 之间的数字');
+      }
+      const effectiveModel = (gl.customModel?.trim() || gl.model?.trim() || 'gemini-live-1').toLowerCase();
+      const bidiOnlyModels = new Set(['gemini-4-live', 'gemini-4-live-translate', 'gemini-transcribe-live-1']);
+      if (bidiOnlyModels.has(effectiveModel) && gl.surface === 'live_interactions') {
+        throw new Error(`${effectiveModel} 仅支持 bidi_generate_content (WebSocket)，不支持 live_interactions`);
+      }
+      if (effectiveModel === 'gemini-live-duplex-1' && gl.surface === 'bidi_generate_content') {
+        throw new Error('gemini-live-duplex-1 仅支持 live_interactions，不支持 bidi_generate_content');
+      }
+      if (effectiveModel === 'gemini-live-duplex-1' && gl.thinkingLevel === 'minimal') {
+        throw new Error('gemini-live-duplex-1 不支持 thinkingLevel="minimal"，请改用 low / medium / high');
       }
     }
   }

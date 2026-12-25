@@ -12,6 +12,11 @@ import type { Request, Response } from 'express';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { ConfigManager } from './config.js';
+import {
+  ensureSecureDir,
+  tightenFilePermissions,
+  writeFileSecureAtomic,
+} from './securityUtils.js';
 
 export interface StoredPasskey {
   id: string; // base64url credential ID
@@ -26,6 +31,7 @@ interface AuthStoreData {
   sessionSecret: string;
   passwordHash: string | null;
   passkeys: StoredPasskey[];
+  revokedJtis: Record<string, number>; // jti -> expiresAtMs
 }
 
 interface PendingChallenge {
@@ -36,12 +42,42 @@ interface PendingChallenge {
   ticket?: string;
 }
 
+interface RateBucket {
+  count: number;
+  resetAt: number;
+  lockedUntil: number;
+  strikes: number;
+}
+
 const SESSION_COOKIE = 'bot_session';
+const CSRF_COOKIE = 'bot_csrf';
+const MAX_IP_BUCKETS = 1000;
 
 function isLoopbackIp(ip: string | undefined | null): boolean {
   if (!ip) return false;
   const clean = ip.trim().toLowerCase();
   return clean === '127.0.0.1' || clean === '::1' || clean === '::ffff:127.0.0.1' || clean === 'localhost';
+}
+
+function isLoopbackHostname(hostname: string): boolean {
+  const h = hostname.trim().toLowerCase().replace(/^\[|\]$/g, '');
+  return h === '127.0.0.1' || h === 'localhost' || h === '::1';
+}
+
+function parseHostHeader(rawHost: string | undefined): { host: string; hostname: string; port: string } | null {
+  if (!rawHost || typeof rawHost !== 'string') return null;
+  const cleaned = rawHost.trim().toLowerCase();
+  if (!cleaned || /[\s/\\@]/.test(cleaned)) return null;
+  try {
+    const u = new URL(`http://${cleaned}`);
+    return {
+      host: u.host.toLowerCase(),
+      hostname: u.hostname.toLowerCase(),
+      port: u.port,
+    };
+  } catch {
+    return null;
+  }
 }
 
 function parseCookies(cookieHeader: string | undefined): Record<string, string> {
@@ -52,7 +88,13 @@ function parseCookies(cookieHeader: string | undefined): Record<string, string> 
     if (idx <= 0) continue;
     const k = part.slice(0, idx).trim();
     const v = part.slice(idx + 1).trim();
-    if (k) out[k] = decodeURIComponent(v);
+    if (k) {
+      try {
+        out[k] = decodeURIComponent(v);
+      } catch {
+        out[k] = v;
+      }
+    }
   }
   return out;
 }
@@ -73,18 +115,45 @@ function verifyPassword(password: string, stored: string): boolean {
   return crypto.timingSafeEqual(derived, expected);
 }
 
+function timingSafeEqualStr(a: string, b: string): boolean {
+  const ba = Buffer.from(a, 'utf-8');
+  const bb = Buffer.from(b, 'utf-8');
+  if (ba.length !== bb.length) return false;
+  return crypto.timingSafeEqual(ba, bb);
+}
+
 export class AuthManager {
   private readonly config: ConfigManager;
   private readonly authFilePath: string;
   private store: AuthStoreData;
   private regChallenges = new Map<string, PendingChallenge>();
   private authChallenges = new Map<string, PendingChallenge>();
-  private failedAttempts = new Map<string, { count: number; resetAt: number; lockedUntil: number }>();
+  // 账户级失败退避桶（不受伪造 IP 头绕过，F-04）
+  private accountBucket: RateBucket = { count: 0, resetAt: 0, lockedUntil: 0, strikes: 0 };
+  // IP 级辅助桶（有界 Map，防止内存耗尽）
+  private failedAttempts = new Map<string, RateBucket>();
+  private onLockoutCallback?: (info: { ip: string; lockSeconds: number; strikes: number }) => void;
 
   constructor(rootDir: string, config: ConfigManager) {
     this.config = config;
     this.authFilePath = path.join(rootDir, 'data', 'auth.json');
+    tightenFilePermissions(this.authFilePath, 0o600);
     this.store = this.loadStore();
+  }
+
+  setOnLockoutCallback(cb: (info: { ip: string; lockSeconds: number; strikes: number }) => void): void {
+    this.onLockoutCallback = cb;
+  }
+
+  private pruneRevokedJtis(map: Record<string, number>): Record<string, number> {
+    const now = Date.now();
+    const out: Record<string, number> = {};
+    for (const [jti, exp] of Object.entries(map || {})) {
+      if (typeof exp === 'number' && exp > now) {
+        out[jti] = exp;
+      }
+    }
+    return out;
   }
 
   private loadStore(): AuthStoreData {
@@ -95,6 +164,7 @@ export class AuthManager {
           sessionSecret: parsed.sessionSecret || crypto.randomBytes(32).toString('hex'),
           passwordHash: parsed.passwordHash ?? null,
           passkeys: Array.isArray(parsed.passkeys) ? parsed.passkeys : [],
+          revokedJtis: this.pruneRevokedJtis(parsed.revokedJtis || {}),
         };
       } catch {
         // fallback to fresh store
@@ -104,57 +174,216 @@ export class AuthManager {
       sessionSecret: crypto.randomBytes(32).toString('hex'),
       passwordHash: null,
       passkeys: [],
+      revokedJtis: {},
     };
     this.saveStore(fresh);
     return fresh;
   }
 
   private saveStore(data = this.store): void {
-    fs.mkdirSync(path.dirname(this.authFilePath), { recursive: true });
-    fs.writeFileSync(this.authFilePath, JSON.stringify(data, null, 2) + '\n', 'utf-8');
+    data.revokedJtis = this.pruneRevokedJtis(data.revokedJtis || {});
+    ensureSecureDir(path.dirname(this.authFilePath), 0o700);
+    writeFileSecureAtomic(this.authFilePath, JSON.stringify(data, null, 2) + '\n', 0o600);
   }
 
   private getAuthConfig() {
-    const a = this.config.getSettings().webUi.auth;
+    const webUi = this.config.getSettings().webUi;
+    const a = webUi.auth;
+    const rawHeader = (a?.trustedIpHeader || 'x-real-ip').trim().toLowerCase();
+    // 禁止默认采信可伪造的 cf-connecting-ip
+    const trustedIpHeader = rawHeader === 'cf-connecting-ip' ? 'x-real-ip' : rawHeader || 'x-real-ip';
     return {
       enabled: a?.enabled !== false,
-      bypassLocal: a?.bypassLocal !== false,
-      trustProxy: a?.trustProxy !== false,
-      tokenTtlSeconds: Math.max(300, a?.tokenTtlSeconds ?? 10800), // 默认 3 小时 (10800s)
+      // F-06: bypassLocal 默认改为 false，防止 DNS Rebinding / 本机其他进程免密接管
+      bypassLocal: a?.bypassLocal === true,
+      trustProxy: a?.trustProxy === true,
+      tokenTtlSeconds: Math.max(300, a?.tokenTtlSeconds ?? 10800),
       requirePasskey2FA: a?.requirePasskey2FA !== false,
+      trustedIpHeader,
+      allowedHosts: Array.isArray(a?.allowedHosts) ? a.allowedHosts : [],
     };
   }
 
-  getClientIp(req: Request): string {
+  /**
+   * 计算允许的 Host 白名单（防 DNS Rebinding, F-06）。
+   */
+  getAllowedHosts(): Set<string> {
+    const webUi = this.config.getSettings().webUi;
     const cfg = this.getAuthConfig();
-    if (cfg.trustProxy) {
-      const cfIp = req.headers['cf-connecting-ip'];
-      if (typeof cfIp === 'string' && cfIp.trim()) return cfIp.trim();
-      const xff = req.headers['x-forwarded-for'];
-      if (typeof xff === 'string' && xff.trim()) return xff.split(',')[0].trim();
-      const realIp = req.headers['x-real-ip'];
-      if (typeof realIp === 'string' && realIp.trim()) return realIp.trim();
+    const port = webUi.port || 3721;
+    const set = new Set<string>([
+      `127.0.0.1:${port}`,
+      `localhost:${port}`,
+      `[::1]:${port}`,
+      '127.0.0.1',
+      'localhost',
+      '[::1]',
+    ]);
+    if (webUi.host && webUi.host !== '0.0.0.0' && webUi.host !== '::') {
+      const h = webUi.host.trim().toLowerCase();
+      set.add(`${h}:${port}`);
+      set.add(h);
     }
-    return req.socket.remoteAddress || '';
+    for (const h of cfg.allowedHosts) {
+      const clean = String(h || '').trim().toLowerCase();
+      if (clean) set.add(clean);
+    }
+    const envHosts = (process.env.ALLOWED_HOSTS || '').split(',');
+    for (const h of envHosts) {
+      const clean = h.trim().toLowerCase();
+      if (clean) set.add(clean);
+    }
+    return set;
   }
 
+  /**
+   * 校验 HTTP Host 头是否在白名单中（拒绝 Host: evil.example 等 DNS Rebinding 请求）。
+   */
+  isAllowedHost(req: Request): boolean {
+    const parsed = parseHostHeader(req.headers.host);
+    if (!parsed) return false;
+    const allowed = this.getAllowedHosts();
+    return allowed.has(parsed.host) || allowed.has(parsed.hostname);
+  }
+
+  /**
+   * 校验写操作 Origin / Referer 与受信任 Host 同源（F-06）。
+   */
+  isValidOriginForMutation(req: Request): { ok: boolean; reason?: string } {
+    const parsedHost = parseHostHeader(req.headers.host);
+    if (!parsedHost || !this.isAllowedHost(req)) {
+      return { ok: false, reason: '非法 Host 头' };
+    }
+    const allowed = this.getAllowedHosts();
+
+    const originHeader = typeof req.headers.origin === 'string' ? req.headers.origin.trim() : '';
+    if (originHeader) {
+      if (originHeader === 'null') {
+        return { ok: false, reason: '拒绝 null Origin 跨源写请求' };
+      }
+      try {
+        const u = new URL(originHeader);
+        const oHost = u.host.toLowerCase();
+        const oHostname = u.hostname.toLowerCase();
+        if (oHost !== parsedHost.host && !allowed.has(oHost) && !allowed.has(oHostname)) {
+          return { ok: false, reason: `拒绝跨源 Origin: ${originHeader}` };
+        }
+        // 严格同源：若 Host 为回环，Origin 也必须是同 Host（防止任意配置域名向回环跨源）
+        if (isLoopbackHostname(parsedHost.hostname) && oHost !== parsedHost.host) {
+          return { ok: false, reason: `回环接口拒绝非同源 Origin: ${originHeader}` };
+        }
+      } catch {
+        return { ok: false, reason: '无法解析 Origin 头' };
+      }
+      return { ok: true };
+    }
+
+    const refererHeader = typeof req.headers.referer === 'string' ? req.headers.referer.trim() : '';
+    if (refererHeader) {
+      try {
+        const u = new URL(refererHeader);
+        const rHost = u.host.toLowerCase();
+        if (rHost !== parsedHost.host && !allowed.has(rHost)) {
+          return { ok: false, reason: `拒绝跨源 Referer: ${refererHeader}` };
+        }
+        if (isLoopbackHostname(parsedHost.hostname) && rHost !== parsedHost.host) {
+          return { ok: false, reason: `回环接口拒绝非同源 Referer: ${refererHeader}` };
+        }
+      } catch {
+        return { ok: false, reason: '无法解析 Referer 头' };
+      }
+    }
+
+    return { ok: true };
+  }
+
+  /**
+   * 仅从受控反向代理写入的单一头（默认 X-Real-IP）读取客户端 IP，
+   * 忽略客户端可伪造的 CF-Connecting-IP 与 X-Forwarded-For（F-04）。
+   */
+  getClientIp(req: Request): string {
+    const socketIp = req.socket.remoteAddress || '';
+    const cfg = this.getAuthConfig();
+    if (cfg.trustProxy && isLoopbackIp(socketIp)) {
+      const headerVal = req.headers[cfg.trustedIpHeader];
+      if (typeof headerVal === 'string' && headerVal.trim()) {
+        return headerVal.split(',')[0].trim();
+      }
+    }
+    return socketIp;
+  }
+
+  /**
+   * 仅当底层 socket 为回环、Host 为合法回环主机且无非回环代理转发头时，才视为本机请求（F-04 / F-06）。
+   */
   isLocalRequest(req: Request): boolean {
     const socketIp = req.socket.remoteAddress || '';
     if (!isLoopbackIp(socketIp)) return false;
 
+    // 必须校验 Host 为合法回环地址，防止 Host: evil.example 绕过
+    const parsedHost = parseHostHeader(req.headers.host);
+    if (!parsedHost || !isLoopbackHostname(parsedHost.hostname)) {
+      return false;
+    }
+
     const cfg = this.getAuthConfig();
     if (cfg.trustProxy) {
-      const cfIp = req.headers['cf-connecting-ip'];
-      if (typeof cfIp === 'string' && cfIp.trim() && !isLoopbackIp(cfIp)) return false;
-      const xff = req.headers['x-forwarded-for'];
-      if (typeof xff === 'string' && xff.trim()) {
-        const first = xff.split(',')[0].trim();
-        if (!isLoopbackIp(first)) return false;
+      const trustedVal = req.headers[cfg.trustedIpHeader];
+      if (typeof trustedVal === 'string' && trustedVal.trim() && !isLoopbackIp(trustedVal.split(',')[0])) {
+        return false;
       }
+      // 纵深防御：若存在任意非回环转发头，均不视为本机请求
       const realIp = req.headers['x-real-ip'];
-      if (typeof realIp === 'string' && realIp.trim() && !isLoopbackIp(realIp)) return false;
+      if (typeof realIp === 'string' && realIp.trim() && !isLoopbackIp(realIp.split(',')[0])) return false;
+      const xff = req.headers['x-forwarded-for'];
+      if (typeof xff === 'string' && xff.trim() && !isLoopbackIp(xff.split(',')[0])) return false;
     }
     return true;
+  }
+
+  ensureCsrfCookie(req: Request, res: Response): string {
+    const cookies = parseCookies(req.headers.cookie);
+    const existing = cookies[CSRF_COOKIE];
+    if (existing && /^[a-zA-Z0-9_-]{24,128}$/.test(existing)) {
+      return existing;
+    }
+    const token = crypto.randomBytes(24).toString('base64url');
+    const isHttps =
+      req.secure ||
+      (typeof req.headers['x-forwarded-proto'] === 'string' &&
+        req.headers['x-forwarded-proto'].includes('https'));
+    const parts = [
+      `${CSRF_COOKIE}=${encodeURIComponent(token)}`,
+      'Path=/',
+      'SameSite=Lax',
+    ];
+    if (isHttps) parts.push('Secure');
+    this.appendSetCookie(res, parts.join('; '));
+    return token;
+  }
+
+  validateCsrfToken(req: Request): boolean {
+    // 非 Cookie 的 Bearer Token API 客户端不受浏览器 CSRF 影响
+    const authHeader = req.headers.authorization;
+    if (typeof authHeader === 'string' && authHeader.startsWith('Bearer ')) {
+      return true;
+    }
+    const cookies = parseCookies(req.headers.cookie);
+    const cookieTok = cookies[CSRF_COOKIE];
+    const headerTok = typeof req.headers['x-csrf-token'] === 'string' ? req.headers['x-csrf-token'].trim() : '';
+    if (!cookieTok || !headerTok) return false;
+    return timingSafeEqualStr(cookieTok, headerTok);
+  }
+
+  private appendSetCookie(res: Response, cookieStr: string): void {
+    const prev = res.getHeader('Set-Cookie');
+    if (!prev) {
+      res.setHeader('Set-Cookie', cookieStr);
+    } else if (Array.isArray(prev)) {
+      res.setHeader('Set-Cookie', [...prev.map(String), cookieStr]);
+    } else {
+      res.setHeader('Set-Cookie', [String(prev), cookieStr]);
+    }
   }
 
   private getRequestOriginAndRpId(req: Request): { origin: string; rpID: string } {
@@ -169,24 +398,25 @@ export class AuthManager {
     }
     const protoHeader = req.headers['x-forwarded-proto'];
     const proto = typeof protoHeader === 'string' ? protoHeader.split(',')[0].trim() : req.protocol || 'http';
-    const hostHeader = (req.headers['x-forwarded-host'] || req.headers.host || 'localhost') as string;
+    const hostHeader = (req.headers.host || 'localhost') as string;
     const host = hostHeader.split(',')[0].trim();
     const rpID = host.replace(/:\d+$/, '');
     return { origin: `${proto}://${host}`, rpID };
   }
 
-  private signSessionToken(ttlSeconds: number): { token: string; expiresAt: number } {
+  private signSessionToken(ttlSeconds: number): { token: string; expiresAt: number; jti: string } {
     const now = Math.floor(Date.now() / 1000);
     const exp = now + ttlSeconds;
-    const payload = Buffer.from(JSON.stringify({ iat: now, exp, v: 1 })).toString('base64url');
+    const jti = crypto.randomBytes(16).toString('base64url');
+    const payload = Buffer.from(JSON.stringify({ iat: now, exp, jti, v: 2 })).toString('base64url');
     const sig = crypto
       .createHmac('sha256', this.store.sessionSecret)
       .update(payload)
       .digest('base64url');
-    return { token: `${payload}.${sig}`, expiresAt: exp * 1000 };
+    return { token: `${payload}.${sig}`, expiresAt: exp * 1000, jti };
   }
 
-  verifySessionToken(token: string | undefined): { valid: boolean; expiresAt?: number } {
+  verifySessionToken(token: string | undefined): { valid: boolean; expiresAt?: number; jti?: string } {
     if (!token) return { valid: false };
     const parts = token.split('.');
     if (parts.length !== 2) return { valid: false };
@@ -195,20 +425,36 @@ export class AuthManager {
       .createHmac('sha256', this.store.sessionSecret)
       .update(payload)
       .digest('base64url');
-    const a = Buffer.from(sig);
-    const b = Buffer.from(expected);
-    if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+    if (!timingSafeEqualStr(sig, expected)) {
       return { valid: false };
     }
     try {
-      const parsed = JSON.parse(Buffer.from(payload, 'base64url').toString('utf-8')) as { exp?: number };
+      const parsed = JSON.parse(Buffer.from(payload, 'base64url').toString('utf-8')) as {
+        exp?: number;
+        jti?: string;
+      };
       if (!parsed.exp || Date.now() >= parsed.exp * 1000) {
         return { valid: false };
       }
-      return { valid: true, expiresAt: parsed.exp * 1000 };
+      if (parsed.jti && this.store.revokedJtis[parsed.jti]) {
+        return { valid: false };
+      }
+      return { valid: true, expiresAt: parsed.exp * 1000, jti: parsed.jti };
     } catch {
       return { valid: false };
     }
+  }
+
+  /**
+   * 登出时立即将当前 Token 的 jti 写入服务端撤销表（F-09）。
+   */
+  revokeRequestToken(req: Request): boolean {
+    const token = this.extractTokenFromRequest(req);
+    const info = this.verifySessionToken(token);
+    if (!info.valid || !info.jti || !info.expiresAt) return false;
+    this.store.revokedJtis[info.jti] = info.expiresAt;
+    this.saveStore();
+    return true;
   }
 
   extractTokenFromRequest(req: Request): string | undefined {
@@ -221,6 +467,7 @@ export class AuthManager {
   }
 
   isAuthenticated(req: Request): boolean {
+    if (!this.isAllowedHost(req)) return false;
     const cfg = this.getAuthConfig();
     if (!cfg.enabled) return true;
     if (cfg.bypassLocal && this.isLocalRequest(req)) return true;
@@ -228,7 +475,7 @@ export class AuthManager {
     return this.verifySessionToken(token).valid;
   }
 
-  issueSessionCookie(res: Response, req: Request): { expiresAt: number; ttlSeconds: number } {
+  issueSessionCookie(res: Response, req: Request): { expiresAt: number; ttlSeconds: number; token: string } {
     const cfg = this.getAuthConfig();
     const { token, expiresAt } = this.signSessionToken(cfg.tokenTtlSeconds);
     const isHttps =
@@ -243,22 +490,25 @@ export class AuthManager {
       `Max-Age=${cfg.tokenTtlSeconds}`,
     ];
     if (isHttps) parts.push('Secure');
-    res.setHeader('Set-Cookie', parts.join('; '));
-    return { expiresAt, ttlSeconds: cfg.tokenTtlSeconds };
+    this.appendSetCookie(res, parts.join('; '));
+    this.ensureCsrfCookie(req, res);
+    return { expiresAt, ttlSeconds: cfg.tokenTtlSeconds, token };
   }
 
   clearSessionCookie(res: Response): void {
-    res.setHeader(
-      'Set-Cookie',
+    this.appendSetCookie(
+      res,
       `${SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0`,
     );
   }
 
-  getStatus(req: Request) {
+  getStatus(req: Request, res?: Response) {
     const cfg = this.getAuthConfig();
     const isLocal = this.isLocalRequest(req);
     const tokenInfo = this.verifySessionToken(this.extractTokenFromRequest(req));
     const authenticated = !cfg.enabled || (cfg.bypassLocal && isLocal) || tokenInfo.valid;
+    const csrfToken = res ? this.ensureCsrfCookie(req, res) : parseCookies(req.headers.cookie)[CSRF_COOKIE] || null;
+    const remoteLoginBlockedNoPasskey = cfg.requirePasskey2FA && this.store.passkeys.length === 0;
     return {
       enabled: cfg.enabled,
       isLocal,
@@ -266,10 +516,12 @@ export class AuthManager {
       authenticated,
       passwordSet: Boolean(this.store.passwordHash),
       passkeyCount: this.store.passkeys.length,
-      requirePasskey2FA: cfg.requirePasskey2FA && this.store.passkeys.length > 0,
+      requirePasskey2FA: cfg.requirePasskey2FA,
+      remoteLoginBlockedNoPasskey,
       tokenTtlSeconds: cfg.tokenTtlSeconds,
       expiresAt: tokenInfo.expiresAt ?? null,
       clientIp: this.getClientIp(req),
+      csrfToken,
       passkeys: authenticated
         ? this.store.passkeys.map((p) => ({
             id: p.id,
@@ -291,13 +543,28 @@ export class AuthManager {
       }
     }
     this.store.passwordHash = hashPassword(trimmed);
-    // 轮换 sessionSecret 使旧远程 token 全部失效
+    // 轮换 sessionSecret 使旧远程 token 全部失效，并重置登录锁定计数
     this.store.sessionSecret = crypto.randomBytes(32).toString('hex');
+    this.store.revokedJtis = {};
+    this.accountBucket = { count: 0, resetAt: 0, lockedUntil: 0, strikes: 0 };
+    this.failedAttempts.clear();
     this.saveStore();
   }
 
   private checkRateLimit(ip: string): void {
     const now = Date.now();
+
+    // 1. 优先检查账户级退避锁定（防伪造 IP 绕过）
+    if (this.accountBucket.lockedUntil > now) {
+      const waitSec = Math.ceil((this.accountBucket.lockedUntil - now) / 1000);
+      throw new Error(`账户密码错误次数过多，已触发安全锁定，请 ${waitSec} 秒后再试`);
+    }
+    if (this.accountBucket.resetAt > 0 && this.accountBucket.resetAt <= now) {
+      this.accountBucket.count = 0;
+      this.accountBucket.resetAt = 0;
+    }
+
+    // 2. 辅助检查 IP 级锁定
     const rec = this.failedAttempts.get(ip);
     if (!rec) return;
     if (rec.lockedUntil > now) {
@@ -311,19 +578,50 @@ export class AuthManager {
 
   private recordFailure(ip: string): void {
     const now = Date.now();
+
+    // 1. 账户级计数 + 指数退避（5 次锁 5 分钟，后续翻倍，上限 60 分钟）
+    if (this.accountBucket.resetAt <= now) {
+      this.accountBucket.count = 1;
+      this.accountBucket.resetAt = now + 15 * 60 * 1000;
+    } else {
+      this.accountBucket.count += 1;
+    }
+    if (this.accountBucket.count >= 5) {
+      this.accountBucket.strikes = Math.min(this.accountBucket.strikes + 1, 5);
+      const lockSec = Math.min(3600, 300 * Math.pow(2, this.accountBucket.strikes - 1));
+      this.accountBucket.lockedUntil = now + lockSec * 1000;
+      this.accountBucket.count = 0;
+      this.onLockoutCallback?.({ ip, lockSeconds: lockSec, strikes: this.accountBucket.strikes });
+    }
+
+    // 2. 有界 IP 辅助 Map 清理（防止伪造 IP 无限增长内存）
+    if (this.failedAttempts.size >= MAX_IP_BUCKETS) {
+      for (const [k, v] of this.failedAttempts.entries()) {
+        if (v.resetAt <= now && v.lockedUntil <= now) {
+          this.failedAttempts.delete(k);
+        }
+      }
+      if (this.failedAttempts.size >= MAX_IP_BUCKETS) {
+        const oldestKey = this.failedAttempts.keys().next().value;
+        if (oldestKey) this.failedAttempts.delete(oldestKey);
+      }
+    }
+
     const rec = this.failedAttempts.get(ip);
     if (!rec || rec.resetAt <= now) {
-      this.failedAttempts.set(ip, { count: 1, resetAt: now + 10 * 60 * 1000, lockedUntil: 0 });
+      this.failedAttempts.set(ip, { count: 1, resetAt: now + 10 * 60 * 1000, lockedUntil: 0, strikes: 0 });
       return;
     }
     rec.count += 1;
     if (rec.count >= 5) {
-      rec.lockedUntil = now + 5 * 60 * 1000;
+      rec.strikes = Math.min(rec.strikes + 1, 5);
+      rec.lockedUntil = now + Math.min(3600, 300 * Math.pow(2, rec.strikes - 1)) * 1000;
       rec.count = 0;
     }
   }
 
   private clearFailure(ip: string): void {
+    this.accountBucket = { count: 0, resetAt: 0, lockedUntil: 0, strikes: 0 };
     this.failedAttempts.delete(ip);
   }
 
@@ -349,13 +647,18 @@ export class AuthManager {
 
     this.clearFailure(ip);
     const cfg = this.getAuthConfig();
+    const isLocal = this.isLocalRequest(req);
 
-    // 远程连接且已绑定 Passkey 且开启两步验证：进入第二步 Passkey 验证
-    if (cfg.requirePasskey2FA && this.store.passkeys.length > 0 && !(cfg.bypassLocal && this.isLocalRequest(req))) {
+    // F-04: requirePasskey2FA=true 且未绑定 Passkey 时，远程密码登录必须 fail-closed
+    if (cfg.requirePasskey2FA && !isLocal) {
+      if (this.store.passkeys.length === 0) {
+        throw new Error('已启用 Passkey 两步验证，但尚未绑定 Passkey；为防止单因子暴露，请先从本机或 SSH 隧道完成 Passkey 初始化');
+      }
+
       const { origin, rpID } = this.getRequestOriginAndRpId(req);
       const options = await generateAuthenticationOptions({
         rpID,
-        userVerification: 'preferred',
+        userVerification: 'required',
         allowCredentials: this.store.passkeys.map((p) => ({
           id: p.id,
           transports: p.transports,
@@ -405,7 +708,7 @@ export class AuthManager {
         counter: cred.counter,
         transports: cred.transports,
       },
-      requireUserVerification: false,
+      requireUserVerification: true,
     });
 
     if (!verification.verified) {
@@ -433,7 +736,7 @@ export class AuthManager {
       })),
       authenticatorSelection: {
         residentKey: 'preferred',
-        userVerification: 'preferred',
+        userVerification: 'required',
       },
     });
     const challengeId = crypto.randomBytes(16).toString('base64url');
@@ -463,7 +766,7 @@ export class AuthManager {
       expectedChallenge: pending.challenge,
       expectedOrigin: pending.origin,
       expectedRPID: pending.rpID,
-      requireUserVerification: false,
+      requireUserVerification: true,
     });
 
     if (!verification.verified || !verification.registrationInfo) {

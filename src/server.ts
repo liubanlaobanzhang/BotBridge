@@ -6,9 +6,18 @@ import type { AuthManager } from './authManager.js';
 import type { BotEngine } from './botEngine.js';
 import type { ConfigManager } from './config.js';
 import type { GeminiDecisionClient } from './decisionClient.js';
+import type { GeminiLiveClient } from './geminiLiveClient.js';
 import type { BotLogger } from './logger.js';
-import type { Settings } from './types.js';
+import {
+  mergeClientSettingsUpdate,
+  redactSettingsForClient,
+} from './securityUtils.js';
 import type { WxClient } from './wxClient.js';
+
+const MUTATING_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
+
+const CSP_HEADER_VALUE =
+  "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'";
 
 export function createServer(
   rootDir: string,
@@ -20,23 +29,69 @@ export function createServer(
   aiStudio: AiStudioClient,
   auth: AuthManager,
   engine: BotEngine,
+  geminiLive?: GeminiLiveClient,
 ) {
   const app = express();
+  app.disable('x-powered-by');
   app.use(express.json({ limit: '2mb' }));
+
+  // 1. 全局安全响应头与 CSP (F-05)
+  app.use((_req: Request, res: Response, next: NextFunction) => {
+    res.setHeader('Content-Security-Policy', CSP_HEADER_VALUE);
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('X-Frame-Options', 'DENY');
+    res.setHeader('Referrer-Policy', 'no-referrer');
+    next();
+  });
+
+  // 2. 全局 Host 白名单拦截（防 DNS Rebinding, F-06）
+  app.use((req: Request, res: Response, next: NextFunction) => {
+    if (!auth.isAllowedHost(req)) {
+      res.status(403).json({
+        ok: false,
+        error: '拒绝非法 Host 头访问',
+      });
+      return;
+    }
+    // 3. 写操作强制校验 Origin / Referer 同源 (F-06)
+    if (MUTATING_METHODS.has(req.method.toUpperCase())) {
+      const originCheck = auth.isValidOriginForMutation(req);
+      if (!originCheck.ok) {
+        res.status(403).json({
+          ok: false,
+          error: originCheck.reason || '拒绝跨源写请求',
+        });
+        return;
+      }
+    }
+    next();
+  });
+
+  // 关联认证锁定告警到日志与安全事件
+  auth.setOnLockoutCallback(({ ip, lockSeconds, strikes }) => {
+    logger.warn(`[安全告警:auth_lockout] 连续密码错误触发账户级锁定 ${lockSeconds}s (第 ${strikes} 轮, 来源 ${ip})`);
+    engine.recordSecurityAlert(
+      'auth_lockout',
+      `连续密码错误触发账户级安全锁定 ${lockSeconds} 秒（第 ${strikes} 轮）`,
+      { detail: `来源 IP: ${ip}` },
+    );
+  });
+
+  const safeSettings = () => redactSettingsForClient(config.getSettings(), config.rootDir);
 
   const publicDir = path.join(rootDir, 'public');
   app.use(express.static(publicDir));
 
   // --- 公开鉴权端点 ---
   app.get('/api/auth/status', (req: Request, res: Response) => {
-    res.json({ ok: true, ...auth.getStatus(req) });
+    res.json({ ok: true, ...auth.getStatus(req, res) });
   });
 
   app.post('/api/auth/login', async (req: Request, res: Response) => {
     try {
       const password = String(req.body?.password ?? '');
       const result = await auth.loginWithPassword(req, res, password);
-      res.json({ ok: true, ...result, status: auth.getStatus(req) });
+      res.json({ ok: true, ...result, status: auth.getStatus(req, res) });
     } catch (err) {
       res.status(401).json({ ok: false, error: (err as Error).message });
     }
@@ -47,28 +102,42 @@ export function createServer(
       const ticket = String(req.body?.ticket ?? '');
       const assertion = req.body?.response;
       const result = await auth.verifyPasskeyLogin(req, res, ticket, assertion);
-      res.json({ ok: true, authenticated: true, ...result, status: auth.getStatus(req) });
+      res.json({ ok: true, authenticated: true, ...result, status: auth.getStatus(req, res) });
     } catch (err) {
       res.status(401).json({ ok: false, error: (err as Error).message });
     }
   });
 
-  app.post('/api/auth/logout', (_req: Request, res: Response) => {
+  app.post('/api/auth/logout', (req: Request, res: Response) => {
+    // 登出立即撤销服务端 jti，防止旧 Token 被重放 (F-09)
+    if (auth.isAuthenticated(req) && !auth.validateCsrfToken(req)) {
+      res.status(403).json({ ok: false, error: 'CSRF 校验失败' });
+      return;
+    }
+    auth.revokeRequestToken(req);
     auth.clearSessionCookie(res);
     res.json({ ok: true });
   });
 
-  // --- 远程访问鉴权拦截中间件（本地连接自动放行，远程连接需通过密码 + Passkey 2FA，Token 有效期 3 小时） ---
+  // --- 访问鉴权与 CSRF 拦截中间件 ---
   app.use('/api', (req: Request, res: Response, next: NextFunction) => {
-    if (auth.isAuthenticated(req)) {
-      next();
+    if (!auth.isAuthenticated(req)) {
+      res.status(401).json({
+        ok: false,
+        authRequired: true,
+        error: '管理控制面需要登录验证',
+      });
       return;
     }
-    res.status(401).json({
-      ok: false,
-      authRequired: true,
-      error: '远程访问需要登录验证（Token 有效期 3 小时）',
-    });
+    // 对所有写操作强制校验 CSRF Token（即使开启 bypassLocal 也必须校验, F-06）
+    if (MUTATING_METHODS.has(req.method.toUpperCase()) && !auth.validateCsrfToken(req)) {
+      res.status(403).json({
+        ok: false,
+        error: '缺少或无效的 CSRF Token（X-CSRF-Token）',
+      });
+      return;
+    }
+    next();
   });
 
   // --- 受保护的安全配置端点（密码管理 + Passkey 绑定/删除） ---
@@ -114,11 +183,11 @@ export function createServer(
     }
   });
 
-  // 全量快照
+  // 全量快照（脱敏 settings，严禁返回明文 API Key）
   app.get('/api/snapshot', (_req: Request, res: Response) => {
     res.json({
       snapshot: engine.getSnapshot(),
-      settings: config.getSettings(),
+      settings: safeSettings(),
       personaPrompt: config.getPersonaPrompt(),
       personas: config.getAllPersonas(),
       logs: logger.getEntries(200),
@@ -200,17 +269,17 @@ export function createServer(
     }
   });
 
-  // settings.json 读写
+  // settings.json 读写（GET 脱敏密钥，PUT 执行 schema 白名单与只读路径保护）
   app.get('/api/settings', (_req: Request, res: Response) => {
-    res.json({ ok: true, settings: config.getSettings() });
+    res.json({ ok: true, settings: safeSettings() });
   });
 
   app.put('/api/settings', async (req: Request, res: Response) => {
     try {
-      const next = req.body as Settings;
-      config.saveSettings(next);
+      const merged = mergeClientSettingsUpdate(config.getSettings(), req.body);
+      config.saveSettings(merged);
       await engine.reloadConfig();
-      res.json({ ok: true, settings: config.getSettings(), snapshot: engine.getSnapshot() });
+      res.json({ ok: true, settings: safeSettings(), snapshot: engine.getSnapshot() });
     } catch (err) {
       res.status(400).json({ ok: false, error: (err as Error).message });
     }
@@ -241,7 +310,7 @@ export function createServer(
         saved,
         content: saved.content,
         personas: config.getAllPersonas(),
-        settings: config.getSettings(),
+        settings: safeSettings(),
       });
     } catch (err) {
       res.status(400).json({ ok: false, error: (err as Error).message });
@@ -315,7 +384,7 @@ export function createServer(
       const chatId = decodeURIComponent(String(req.params.chatId));
       const enabled = Boolean(req.body?.enabled);
       await engine.setChatEnabled(chatId, enabled);
-      res.json({ ok: true, settings: config.getSettings(), snapshot: engine.getSnapshot() });
+      res.json({ ok: true, settings: safeSettings(), snapshot: engine.getSnapshot() });
     } catch (err) {
       res.status(400).json({ ok: false, error: (err as Error).message });
     }
@@ -325,7 +394,7 @@ export function createServer(
     try {
       const chatId = decodeURIComponent(String(req.params.chatId));
       await engine.removeWatchChat(chatId);
-      res.json({ ok: true, settings: config.getSettings(), snapshot: engine.getSnapshot() });
+      res.json({ ok: true, settings: safeSettings(), snapshot: engine.getSnapshot() });
     } catch (err) {
       res.status(400).json({ ok: false, error: (err as Error).message });
     }
@@ -342,7 +411,7 @@ export function createServer(
         modelOverride,
         effortOverride as '' | 'none' | 'low' | 'medium' | 'high' | 'xhigh' | 'max' | undefined,
       );
-      res.json({ ok: true, settings: config.getSettings(), snapshot: engine.getSnapshot() });
+      res.json({ ok: true, settings: safeSettings(), snapshot: engine.getSnapshot() });
     } catch (err) {
       res.status(400).json({ ok: false, error: (err as Error).message });
     }
@@ -406,6 +475,49 @@ export function createServer(
         apiKey: typeof body.apiKey === 'string' ? body.apiKey : undefined,
         proxyUrl: typeof body.proxyUrl === 'string' ? body.proxyUrl : undefined,
         model: typeof body.model === 'string' ? body.model : undefined,
+      });
+      res.json({ ok: true, ...result });
+    } catch (err) {
+      res.status(400).json({ ok: false, error: (err as Error).message });
+    }
+  });
+
+  // Gemini Live 系列模型接入预留状态与连通性探测（零 RPD 配额消耗）
+  app.get('/api/gemini-live/status', (_req: Request, res: Response) => {
+    if (!geminiLive) {
+      res.json({ ok: true, enabled: false, ready: false });
+      return;
+    }
+    res.json({ ok: true, ...geminiLive.getStatusSummary() });
+  });
+
+  app.post('/api/gemini-live/test', async (req: Request, res: Response) => {
+    if (!geminiLive) {
+      res.status(501).json({ ok: false, error: 'Gemini Live 客户端未注入' });
+      return;
+    }
+    try {
+      const body = (req.body || {}) as Record<string, unknown>;
+      const result = await geminiLive.testConnection({
+        apiKey: typeof body.apiKey === 'string' ? body.apiKey : undefined,
+        proxyUrl: typeof body.proxyUrl === 'string' ? body.proxyUrl : undefined,
+        model: typeof body.model === 'string' ? body.model : undefined,
+        customModel: typeof body.customModel === 'string' ? body.customModel : undefined,
+        surface:
+          body.surface === 'auto' ||
+          body.surface === 'live_interactions' ||
+          body.surface === 'bidi_generate_content'
+            ? body.surface
+            : undefined,
+        thinkingLevel:
+          body.thinkingLevel === 'minimal' ||
+          body.thinkingLevel === 'low' ||
+          body.thinkingLevel === 'medium' ||
+          body.thinkingLevel === 'high'
+            ? body.thinkingLevel
+            : undefined,
+        vadMode:
+          body.vadMode === 'auto' || body.vadMode === 'manual' ? body.vadMode : undefined,
       });
       res.json({ ok: true, ...result });
     } catch (err) {
@@ -489,7 +601,83 @@ export function createServer(
       };
       config.saveSettings(next);
       await engine.reloadConfig();
-      res.json({ ok: true, enabled, settings: config.getSettings(), snapshot: engine.getSnapshot() });
+      res.json({ ok: true, enabled, settings: safeSettings(), snapshot: engine.getSnapshot() });
+    } catch (err) {
+      res.status(400).json({ ok: false, error: (err as Error).message });
+    }
+  });
+
+  // 待审记忆候选队列接口 (F-03)
+  app.get('/api/memory/pending', (req: Request, res: Response) => {
+    const scope = typeof req.query.scope === 'string' && req.query.scope.trim() ? req.query.scope.trim() : undefined;
+    const memStore = engine.getMemoryStore();
+    res.json({
+      ok: true,
+      items: memStore.listPendingCandidates(scope),
+    });
+  });
+
+  app.post('/api/memory/pending/:id/approve', (req: Request, res: Response) => {
+    try {
+      const pendingId = decodeURIComponent(String(req.params.id || ''));
+      const memStore = engine.getMemoryStore();
+      const memCfg = config.getSettings().memory;
+      const body = req.body || {};
+      const targetScope = typeof body.scope === 'string' && body.scope.trim() ? body.scope.trim() : undefined;
+      const targetTier = body.tier === 'long_term' ? 'long_term' : body.tier === 'secondary' ? 'secondary' : undefined;
+      const result = memStore.approvePendingCandidate(pendingId, {
+        approvedBy: 'web_admin',
+        overrideScope: targetScope,
+        overrideScopeLabel: targetScope ? resolveMemoryScopeLabel(targetScope) : undefined,
+        overrideTier: targetTier,
+        overrideWeight: typeof body.weight === 'number' ? body.weight : undefined,
+        maxEntries: targetScope === 'global' ? memCfg?.maxGlobalEntries ?? 100 : memCfg?.maxEntriesPerChat ?? 100,
+      });
+      res.json({
+        ok: true,
+        ...result,
+        pending: memStore.listPendingCandidates(),
+      });
+    } catch (err) {
+      res.status(400).json({ ok: false, error: (err as Error).message });
+    }
+  });
+
+  app.post('/api/memory/pending/:id/reject', (req: Request, res: Response) => {
+    try {
+      const pendingId = decodeURIComponent(String(req.params.id || ''));
+      const memStore = engine.getMemoryStore();
+      const rejected = memStore.rejectPendingCandidate(pendingId, 'web_admin');
+      res.json({
+        ok: true,
+        rejected,
+        pending: memStore.listPendingCandidates(),
+      });
+    } catch (err) {
+      res.status(400).json({ ok: false, error: (err as Error).message });
+    }
+  });
+
+  app.post('/api/memory/:scope/revoke', (req: Request, res: Response) => {
+    try {
+      const scope = decodeURIComponent(String(req.params.scope || ''));
+      if (!scope) {
+        res.status(400).json({ ok: false, error: '缺少 scope 参数' });
+        return;
+      }
+      const label = resolveMemoryScopeLabel(scope);
+      const memStore = engine.getMemoryStore();
+      const body = req.body || {};
+      const removed = memStore.bulkRevokeEntries(scope, label, {
+        authorId: typeof body.authorId === 'string' && body.authorId.trim() ? body.authorId.trim() : undefined,
+        onlyAutoExtracted: body.onlyAutoExtracted === true,
+      });
+      res.json({
+        ok: true,
+        removed,
+        entries: memStore.getEntries(scope),
+        rawMarkdown: memStore.getRawDiary(scope, label),
+      });
     } catch (err) {
       res.status(400).json({ ok: false, error: (err as Error).message });
     }
@@ -542,6 +730,9 @@ export function createServer(
           subject: typeof body.subject === 'string' ? body.subject : undefined,
           tags,
           weight: Number(body.weight) || (tier === 'secondary' ? 2 : 3),
+          approvedBy: 'web_admin',
+          approvalStatus: 'approved',
+          sourceChatId: scope,
         },
         maxEntries,
       );

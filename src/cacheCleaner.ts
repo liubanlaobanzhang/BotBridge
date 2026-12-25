@@ -126,10 +126,11 @@ export function cleanExpiredSandboxCache(
   // 1. <sandboxDir>/media/
   cleanMediaDir(path.join(sandboxDir, 'media'));
 
-  // 2. <sandboxDir>/_outbox/（保留 _outbox 根目录自身，只清理内部过期内容）
+  // 2. <sandboxDir>/_outbox/ 与 <sandboxDir>/turns/（保留根目录自身，清理过期子目录与文件）
   cleanDirRecursive(path.join(sandboxDir, '_outbox'), false);
+  cleanDirRecursive(path.join(sandboxDir, 'turns'), false);
 
-  // 3. <sandboxDir>/ 根目录非隐藏条目（跳过 .agents 等隐藏目录、node_modules、media、_outbox）
+  // 3. <sandboxDir>/ 根目录非隐藏条目（跳过 .agents 等隐藏目录、node_modules、media、_outbox、turns）
   let rootEntries: fs.Dirent[];
   try {
     rootEntries = fs.readdirSync(sandboxDir, { withFileTypes: true });
@@ -140,7 +141,7 @@ export function cleanExpiredSandboxCache(
   for (const ent of rootEntries) {
     const name = ent.name;
     if (!name || name.startsWith('.')) continue;
-    if (name === 'node_modules' || name === 'media' || name === '_outbox') continue;
+    if (name === 'node_modules' || name === 'media' || name === '_outbox' || name === 'turns') continue;
 
     const full = path.join(sandboxDir, name);
     if (ent.isDirectory()) {

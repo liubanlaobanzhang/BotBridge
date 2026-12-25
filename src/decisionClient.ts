@@ -81,8 +81,8 @@ export class GeminiDecisionClient {
 
   getApiKey(override?: string): string {
     if (override && override.trim()) return override.trim();
-    const fromSettings = this.config.getSettings().decision?.apiKey?.trim();
-    if (fromSettings) return fromSettings;
+    const fromEffective = this.config.getEffectiveSecrets().decisionApiKey;
+    if (fromEffective) return fromEffective;
     return (process.env.GEMINI_API_KEY || '').trim();
   }
 

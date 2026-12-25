@@ -54,11 +54,8 @@ export class AiStudioClient {
 
   getApiKey(override?: string): string {
     if (override && override.trim()) return override.trim();
-    const s = this.config.getSettings();
-    const own = s.aiStudio?.apiKey?.trim();
-    if (own) return own;
-    const dec = s.decision?.apiKey?.trim();
-    if (dec) return dec;
+    const fromEffective = this.config.getEffectiveSecrets().aiStudioApiKey;
+    if (fromEffective) return fromEffective;
     return (process.env.GEMINI_API_KEY || '').trim();
   }
 

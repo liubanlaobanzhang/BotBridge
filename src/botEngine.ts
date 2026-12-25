@@ -8,10 +8,18 @@ import { cleanExpiredSandboxCache, msUntilNextLocalTime, type CacheCleanupResult
 import type { ConfigManager } from './config.js';
 import type { GeminiDecisionClient } from './decisionClient.js';
 import type { DshClient } from './dshClient.js';
+import type { GeminiLiveClient } from './geminiLiveClient.js';
 import { IdentityStore } from './identityStore.js';
 import { sanitizeOutboundGroundingLinks } from './linkSafety.js';
 import type { BotLogger } from './logger.js';
 import { DiaryMemoryStore } from './memoryStore.js';
+import { isEmptyMentionMessage, isMentioningSelf } from './mentionUtils.js';
+import {
+  assertPathInsideRoot,
+  assertRegularFileInSandbox,
+  ensureIsolatedSandboxDir,
+  validateOutboundAttachment,
+} from './securityUtils.js';
 import type { StateStore } from './stateStore.js';
 import type {
   AccountUsageSnapshot,
@@ -51,6 +59,7 @@ export class BotEngine extends EventEmitter {
   private readonly agy: AgyClient;
   private readonly aiStudio: AiStudioClient;
   private readonly decision: GeminiDecisionClient;
+  private readonly geminiLive?: GeminiLiveClient;
   private readonly store: StateStore;
   private readonly fastReplyPool: AgyFastReplyPool;
   private readonly memoryStore: DiaryMemoryStore;
@@ -87,6 +96,7 @@ export class BotEngine extends EventEmitter {
     aiStudio: AiStudioClient,
     decision: GeminiDecisionClient,
     store: StateStore,
+    geminiLive?: GeminiLiveClient,
   ) {
     super();
     this.config = config;
@@ -96,13 +106,35 @@ export class BotEngine extends EventEmitter {
     this.aiStudio = aiStudio;
     this.decision = decision;
     this.store = store;
-    this.fastReplyPool = new AgyFastReplyPool(agy, config, logger);
+    this.geminiLive = geminiLive;
+    this.fastReplyPool = new AgyFastReplyPool(agy, config, logger, () => this.emitState());
     this.memoryStore = new DiaryMemoryStore(config.rootDir);
     this.identityStore = new IdentityStore(config.rootDir);
   }
 
   getMemoryStore(): DiaryMemoryStore {
     return this.memoryStore;
+  }
+
+  recordSecurityAlert(
+    kind: SecurityAlertKind,
+    message: string,
+    extra?: { chatId?: string; chatName?: string; senderName?: string; detail?: string },
+  ): SecurityAlert {
+    const entry: SecurityAlert = {
+      id: `alert-${Date.now()}-${++this.alertSeq}`,
+      timestamp: Date.now(),
+      kind,
+      chatId: extra?.chatId,
+      chatName: extra?.chatName,
+      senderName: extra?.senderName,
+      message,
+      detail: extra?.detail,
+    };
+    this.securityAlerts.unshift(entry);
+    if (this.securityAlerts.length > 50) this.securityAlerts.length = 50;
+    this.emitState();
+    return entry;
   }
 
   async initialize(): Promise<void> {
@@ -139,10 +171,34 @@ export class BotEngine extends EventEmitter {
 
   runCacheCleanupNow(): CacheCleanupResult & { retentionDays: number; sandboxDir: string } {
     const settings = this.config.getSettings();
-    const sandboxDir = this.config.resolvePath(settings.agy.sandboxDir || '.agy-sandbox');
+    const legacySandboxDir = this.config.resolvePath(settings.agy.sandboxDir || '.agy-sandbox');
+    const isolatedRoot = path.join(this.config.rootDir, 'data', 'agent-sandboxes');
     const retentionDays = Math.max(1, Number(settings.media?.cacheRetentionDays ?? 14));
-    const res = cleanExpiredSandboxCache(sandboxDir, retentionDays);
-    return { ...res, retentionDays, sandboxDir };
+    const total: CacheCleanupResult = { deletedFiles: 0, deletedDirs: 0, freedBytes: 0 };
+
+    // 清理旧公共沙箱
+    const legacyRes = cleanExpiredSandboxCache(legacySandboxDir, retentionDays);
+    total.deletedFiles += legacyRes.deletedFiles;
+    total.deletedDirs += legacyRes.deletedDirs;
+    total.freedBytes += legacyRes.freedBytes;
+
+    // 清理各会话隔离沙箱目录
+    if (fs.existsSync(isolatedRoot)) {
+      try {
+        for (const ent of fs.readdirSync(isolatedRoot, { withFileTypes: true })) {
+          if (!ent.isDirectory() || ent.name === '_system' || ent.name === '_fast_slots') continue;
+          const chatDir = path.join(isolatedRoot, ent.name);
+          const subRes = cleanExpiredSandboxCache(chatDir, retentionDays);
+          total.deletedFiles += subRes.deletedFiles;
+          total.deletedDirs += subRes.deletedDirs;
+          total.freedBytes += subRes.freedBytes;
+        }
+      } catch {
+        // ignore
+      }
+    }
+
+    return { ...total, retentionDays, sandboxDir: isolatedRoot };
   }
 
   private startUsagePoller(): void {
@@ -475,15 +531,33 @@ export class BotEngine extends EventEmitter {
               payload.quoteMessageId ? { quoteMessageId: String(payload.quoteMessageId) } : undefined,
             );
           } else if (method === 'send_wx_file') {
-            result = await this.wx.sendFile(
-              String(payload.threadId),
-              String(payload.filePath),
-            );
+            const targetThread = String(payload.threadId);
+            const targetFile = String(payload.filePath);
+            // 宿主层二次兜底校验：只能发送本会话隔离沙箱内的普通被动白名单文件 (F-02 / F-08)
+            if (targetThread !== handle.chatId) {
+              throw new Error(`拒绝跨会话发送附件: ${targetThread} !== ${handle.chatId}`);
+            }
+            const chatSandboxRoot = ensureIsolatedSandboxDir(this.config.rootDir, handle.chatId);
+            const verifiedPath = assertRegularFileInSandbox(chatSandboxRoot, targetFile);
+            const check = validateOutboundAttachment(verifiedPath, path.basename(verifiedPath));
+            if (!check.allowed) {
+              throw new Error(check.reason || '附件未通过被动文件安全校验');
+            }
+            result = await this.wx.sendFile(targetThread, verifiedPath);
           } else if (method === 'download_media') {
+            const targetThread = String(payload.threadId);
+            let targetSandboxDir: string | undefined;
+            if (typeof payload.sandboxDir === 'string' && payload.sandboxDir.trim()) {
+              const chatSandboxRoot = ensureIsolatedSandboxDir(this.config.rootDir, targetThread);
+              targetSandboxDir = assertPathInsideRoot(chatSandboxRoot, payload.sandboxDir.trim(), {
+                allowEqualRoot: true,
+              });
+            }
             result = await this.wx.downloadMedia(
-              String(payload.threadId),
+              targetThread,
               String(payload.messageId),
               payload.kind as 'sticker' | 'image' | 'voice' | 'file',
+              targetSandboxDir,
             );
           } else if (method === 'resolve_quoted_message') {
             const threadId = String(payload.threadId || '');
@@ -512,8 +586,34 @@ export class BotEngine extends EventEmitter {
             }
             result = found;
           } else if (method === 'fast_reply_agy') {
+            const chatSandboxRoot = ensureIsolatedSandboxDir(this.config.rootDir, handle.chatId);
+            let returnModifiedToDir: string | undefined;
+            if (typeof payload.returnModifiedToDir === 'string' && payload.returnModifiedToDir.trim()) {
+              returnModifiedToDir = assertPathInsideRoot(
+                chatSandboxRoot,
+                payload.returnModifiedToDir.trim(),
+                { allowEqualRoot: true },
+              );
+            }
+            const stageFiles: Array<{ srcPath: string; relPath: string; chatSandboxRoot: string }> = [];
+            if (Array.isArray(payload.stageFiles)) {
+              for (const sf of payload.stageFiles) {
+                if (!sf || typeof sf !== 'object') continue;
+                const rec = sf as { srcPath?: unknown; relPath?: unknown };
+                if (typeof rec.srcPath === 'string' && typeof rec.relPath === 'string' && rec.srcPath.trim() && rec.relPath.trim()) {
+                  stageFiles.push({
+                    srcPath: rec.srcPath.trim(),
+                    relPath: rec.relPath.trim(),
+                    chatSandboxRoot,
+                  });
+                }
+              }
+            }
             result = await this.fastReplyPool.runFastPrompt({
               prompt: String(payload.prompt || ''),
+              chatId: handle.chatId,
+              stageFiles,
+              returnModifiedToDir,
               overrideModel: payload.overrideModel ? String(payload.overrideModel) : undefined,
               overrideEffort: payload.overrideEffort ? String(payload.overrideEffort) : undefined,
               timeoutSeconds:
@@ -829,6 +929,7 @@ export class BotEngine extends EventEmitter {
     const activeBackend = this.store.getActiveBackend();
     const ln = settings.lateNight;
     const poolStatus = this.fastReplyPool.getStatus();
+    const liveSummary = this.geminiLive?.getStatusSummary();
     return {
       running: this.running,
       wxConnected: this.wxConnected,
@@ -851,6 +952,14 @@ export class BotEngine extends EventEmitter {
       decisionProvider: settings.decision?.provider || 'agy',
       decisionModel: settings.decision?.model || 'gemini-decision-1',
       decisionReady: this.decision.isReady(),
+      geminiLiveEnabled: liveSummary?.enabled ?? settings.geminiLive?.enabled === true,
+      geminiLiveModel:
+        liveSummary?.model ??
+        (settings.geminiLive?.customModel?.trim() ||
+          settings.geminiLive?.model?.trim() ||
+          'gemini-live-1'),
+      geminiLiveSurface: liveSummary?.surface,
+      geminiLiveReady: liveSummary?.ready ?? false,
       accountUsage: this.accountUsage,
       botUsage: this.store.getBotUsage(),
       securityAlerts: this.securityAlerts,
@@ -873,16 +982,6 @@ export class BotEngine extends EventEmitter {
       if (first) this.processedIds.delete(first);
     }
     return true;
-  }
-
-  private isMentioningSelf(msg: WxMessage, text: string): boolean {
-    if (msg.mentions?.self === true) return true;
-    if (this.me?.username && msg.mentions?.userIds?.includes(this.me.username)) return true;
-    if (this.me?.nickname) {
-      const nick = this.me.nickname.trim();
-      if (nick && (text.includes(`@${nick}`) || text.includes(`@${nick}\u2005`))) return true;
-    }
-    return false;
   }
 
   private async handleIncomingWatchEvent(evt: IncomingWxEvent): Promise<void> {
@@ -917,7 +1016,29 @@ export class BotEngine extends EventEmitter {
       : undefined;
     const formattedText = WxClient.formatMessageContent(msg, quoteSenderName);
     const ts = Date.parse(msg.createdAt) || Date.now();
-    const isMention = chatCfg.type === 'group' ? this.isMentioningSelf(msg, formattedText) : false;
+    let isMention = false;
+    let isEmptyMention = false;
+    if (chatCfg.type === 'group') {
+      const selfMentionNames: string[] = [];
+      const addSelfName = (name?: string | null) => {
+        const clean = String(name ?? '').trim();
+        if (clean && !selfMentionNames.includes(clean)) selfMentionNames.push(clean);
+      };
+      addSelfName(this.me?.nickname);
+      addSelfName(this.me?.alias);
+      if (this.me?.username) {
+        try {
+          const groupMembers = await this.wx.getGroupMembers(evt.threadId);
+          addSelfName(groupMembers.get(this.me.username));
+        } catch {
+          // ignore group member cache lookup errors
+        }
+      }
+      isMention = isMentioningSelf(msg, this.me?.username, selfMentionNames);
+      isEmptyMention = isMention
+        ? isEmptyMentionMessage(msg, selfMentionNames, this.me?.username)
+        : false;
+    }
 
     // 立即投递给该会话的独立 Worker 线程处理，主线程零阻塞
     handle.worker.postMessage({
@@ -928,6 +1049,7 @@ export class BotEngine extends EventEmitter {
         formattedText,
         timestamp: ts,
         isMention,
+        isEmptyMention,
       },
     });
   }

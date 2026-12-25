@@ -23,6 +23,9 @@ export interface AgySettings {
   decisionTimeoutSeconds: number;
   hotMount?: boolean;
   useSharedServer?: boolean;
+  isolateProcess?: boolean;
+  enforceStrictToolAllowlist?: boolean;
+  allowedTools?: string[];
   allowedMcpTools?: string[];
   deniedMcpTools?: string[];
 }
@@ -53,6 +56,7 @@ export interface WatchChatConfig {
   maxChimeInsPerWindow?: number;
   debounceMs?: number;
   recentContextMessages?: number;
+  emptyMentionContextMessages?: number;
   periodicChimeInEnabled?: boolean;
   periodicChimeInIntervalSeconds?: number;
   periodicChimeInThreshold?: number;
@@ -75,6 +79,7 @@ export interface ContextSettings {
   contextWindowTokens?: number;
   groupBackgroundMessages?: number;
   mentionContextMessages?: number;
+  emptyMentionContextMessages?: number;
   enableQuoteContext?: boolean;
   quoteContextBefore?: number;
   quoteContextAfter?: number;
@@ -148,6 +153,31 @@ export interface AiStudioSettings {
   displayName: string;
 }
 
+export type GeminiLiveSurface = 'auto' | 'live_interactions' | 'bidi_generate_content';
+export type GeminiLiveThinkingLevel = 'minimal' | 'low' | 'medium' | 'high';
+export type GeminiLiveResponseModality = 'AUDIO' | 'TEXT';
+export type GeminiLiveVadMode = 'auto' | 'manual';
+
+export interface GeminiLiveSettings {
+  enabled: boolean;
+  apiKey: string;
+  model: string;
+  customModel?: string;
+  surface?: GeminiLiveSurface;
+  thinkingLevel?: GeminiLiveThinkingLevel;
+  responseModality?: GeminiLiveResponseModality;
+  voice?: string;
+  language?: string;
+  vadMode?: GeminiLiveVadMode;
+  enableGoogleSearch?: boolean;
+  enableInputTranscription?: boolean;
+  enableOutputTranscription?: boolean;
+  ephemeralTokenTtlSeconds?: number;
+  proxyUrl?: string;
+  timeoutSeconds: number;
+  displayName?: string;
+}
+
 export interface LateNightSettings {
   enabled: boolean;
   startTime: string; // HH:mm, e.g. "00:45"
@@ -177,6 +207,8 @@ export interface ConcurrencySettings {
 }
 
 export type MemoryTier = 'long_term' | 'secondary';
+export type MemoryFactKind = 'fact' | 'preference' | 'event';
+export type MemoryApprovalStatus = 'approved' | 'pending' | 'rejected';
 
 export interface MemorySettings {
   enabled: boolean;
@@ -190,6 +222,10 @@ export interface MemorySettings {
   coreInjectCount: number;
   recallTopK: number;
   autoExtractProvider: 'aistudio_first' | 'agy_only';
+  /** 群聊自动提炼长期记忆开关（默认 false，仅进入待审队列且强制本群 secondary） */
+  allowGroupAutoMemory?: boolean;
+  /** 自动提炼结果是否必须经过管理员审批才写入 diary.md（默认 true） */
+  requireApprovalForAutoExtract?: boolean;
 }
 
 export interface MemoryEntry {
@@ -205,6 +241,38 @@ export interface MemoryEntry {
   createdAt: string;
   updatedAt: string;
   hits: number;
+  // 审计溯源字段 (F-03)
+  kind?: MemoryFactKind;
+  sourceChatId?: string;
+  sourceMessageIds?: string[];
+  authorId?: string;
+  approvedBy?: string;
+  approvalStatus?: MemoryApprovalStatus;
+}
+
+export interface PendingMemoryCandidate {
+  id: string;
+  scope: string; // 宿主强制为 chatId，绝不为 'global'
+  scopeLabel: string;
+  tier: MemoryTier;
+  ttlHours?: number;
+  content: string;
+  kind: MemoryFactKind;
+  subject?: string;
+  subjectId?: string;
+  tags: string[];
+  sourceChatId: string;
+  sourceMessageIds: string[];
+  authorId?: string;
+  createdAt: string;
+  status: MemoryApprovalStatus;
+  reviewedBy?: string;
+  reviewedAt?: string;
+}
+
+export interface SecuritySettings {
+  /** 管理员微信 senderId 白名单（严格按 senderId 校验，禁止按显示名授权） */
+  adminIds?: string[];
 }
 
 export interface WebUiAuthSettings {
@@ -213,6 +281,10 @@ export interface WebUiAuthSettings {
   trustProxy: boolean;
   tokenTtlSeconds: number;
   requirePasskey2FA: boolean;
+  /** 受控反向代理写入的单一客户端 IP 头，默认 x-real-ip（绝不优先信任客户端可伪造的 CF-Connecting-IP） */
+  trustedIpHeader?: string;
+  /** 允许访问的 Host 白名单（不含协议，如 hakimi.laobanzhang.de5.net:8443） */
+  allowedHosts?: string[];
 }
 
 export interface WebUiSettings {
@@ -237,11 +309,13 @@ export interface Settings {
   decision?: DecisionSettings;
   dshFallback?: DshFallbackSettings;
   aiStudio?: AiStudioSettings;
+  geminiLive?: GeminiLiveSettings;
   lateNight?: LateNightSettings;
   periodicChimeIn?: PeriodicChimeInSettings;
   quota?: QuotaSettings;
   concurrency?: ConcurrencySettings;
   memory?: MemorySettings;
+  security?: SecuritySettings;
   webUi: WebUiSettings;
   bot: BotSettings;
 }
@@ -402,7 +476,11 @@ export interface BotUsageStats {
 export type SecurityAlertKind =
   | 'permission_wall'
   | 'executable_blocked'
-  | 'unsafe_link_blocked';
+  | 'unsafe_link_blocked'
+  | 'disallowed_tool_blocked'
+  | 'active_attachment_blocked'
+  | 'sandbox_violation'
+  | 'auth_lockout';
 
 export interface SecurityAlert {
   id: string;
@@ -480,6 +558,10 @@ export interface BotSnapshot {
   decisionProvider: 'gemini-decision' | 'agy';
   decisionModel: string;
   decisionReady: boolean;
+  geminiLiveEnabled?: boolean;
+  geminiLiveModel?: string;
+  geminiLiveSurface?: 'live_interactions' | 'bidi_generate_content';
+  geminiLiveReady?: boolean;
   accountUsage: AccountUsageSnapshot;
   botUsage: BotUsageStats;
   securityAlerts: SecurityAlert[];

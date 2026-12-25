@@ -5,3 +5,4 @@ mcp/
 .agy-sandbox/
 *.log
 settings.json
+.workbuddy/

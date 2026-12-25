@@ -3,6 +3,12 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { ConfigManager } from './config.js';
 import type { BotLogger } from './logger.js';
+import {
+  assertRegularFileInSandbox,
+  ensureIsolatedSandboxDir,
+  ensureSecureDir,
+  sanitizeSandboxTree,
+} from './securityUtils.js';
 import type { WxChatSummary, WxMe, WxMessage, WxWatchEvent } from './types.js';
 
 export interface IncomingWxEvent {
@@ -466,13 +472,16 @@ export class WxClient {
     threadId: string,
     messageId: string,
     kind: 'sticker' | 'image' | 'voice' | 'file',
+    targetSandboxDir?: string,
   ): Promise<DownloadedMedia | null> {
     const settings = this.config.getSettings();
     const mediaCfg = settings.media;
     const waitSec = mediaCfg?.downloadWaitSeconds ?? 20;
-    const sandboxDir = this.config.resolvePath(settings.agy.sandboxDir || '.agy-sandbox');
+    // F-02: 所有媒体必须下载到当前会话专属沙箱目录，禁止混放至全局共享 .agy-sandbox/media
+    const sandboxDir = targetSandboxDir || ensureIsolatedSandboxDir(this.config.rootDir, threadId);
     const mediaDir = path.join(sandboxDir, 'media');
-    fs.mkdirSync(mediaDir, { recursive: true });
+    ensureSecureDir(mediaDir, 0o700);
+    sanitizeSandboxTree(mediaDir, { removeUnsafe: true });
 
     const safeStem = `${kind}_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
     const rawPath = path.join(mediaDir, `${safeStem}.raw`);
@@ -560,6 +569,7 @@ export class WxClient {
       }
 
       this.pruneMediaCache(mediaDir, mediaCfg?.maxCacheFiles ?? 100);
+      assertRegularFileInSandbox(sandboxDir, finalPath);
 
       return {
         kind,

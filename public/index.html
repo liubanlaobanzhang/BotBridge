@@ -5,18 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <meta name="color-scheme" content="light dark" />
   <meta id="meta-theme-color" name="theme-color" content="#F6F7F5" />
-  <script>
-    (function () {
-      try {
-        var saved = localStorage.getItem('color-scheme');
-        var scheme = saved === 'light' || saved === 'dark' ? saved : 'light dark';
-        document.querySelector('meta[name="color-scheme"]').content = scheme;
-        var isDark = scheme === 'dark' || (scheme === 'light dark' && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches);
-        var tc = document.getElementById('meta-theme-color');
-        if (tc) tc.content = isDark ? '#0F1512' : '#F6F7F5';
-      } catch (e) {}
-    })();
-  </script>
+  <script src="/theme-init.js"></script>
   <title>Gemini 哈基米猫猫 | 微信互动控制台</title>
   <link rel="icon" type="image/jpeg" href="/logo.jpg" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
@@ -2239,7 +2228,7 @@
       <div class="sheet">
         <div class="sheet-header" style="margin-bottom:12px;">
           <h2 class="sheet-title">最近动态</h2>
-          <button type="button" class="compact" onclick="switchTab('logs')">查看全部日志</button>
+          <button type="button" class="compact" data-switch-tab="logs">查看全部日志</button>
         </div>
         <div id="mini-logs" class="log-list" style="max-height:420px;"></div>
       </div>
@@ -2252,7 +2241,7 @@
           <h2 class="sheet-title">监听会话管理</h2>
           <div class="subtext">每个启用会话均在独立线程中运行，左右滑动或点击两侧卡片切换 C 位聚焦会话</div>
         </div>
-        <button type="button" class="primary compact" onclick="openWxDiscoverModal()">+ 探测/添加会话</button>
+        <button type="button" class="primary compact" data-action="open-wx-discover">+ 探测/添加会话</button>
       </div>
       <div id="session-carousel" class="session-carousel" role="region" aria-roledescription="carousel" aria-label="监听会话列表">
         <div class="carousel-nav-overlay" id="session-carousel-controls" hidden>
@@ -2297,9 +2286,9 @@
       <div class="anchor-layout">
         <nav class="anchor-nav" aria-label="记忆与人设目录">
           <div class="anchor-nav-title">目录导航</div>
-          <button type="button" class="anchor-link active" aria-current="page" onclick="scrollToAnchor('sec-mem-diary', this)">diary.md 记忆库</button>
-          <button type="button" class="anchor-link" onclick="scrollToAnchor('sec-mem-params', this)">记忆参数</button>
-          <button type="button" class="anchor-link" onclick="scrollToAnchor('sec-mem-persona', this)">人设系统提示词</button>
+          <button type="button" class="anchor-link active" aria-current="page" data-anchor-target="sec-mem-diary">diary.md 记忆库</button>
+          <button type="button" class="anchor-link" data-anchor-target="sec-mem-params">记忆参数</button>
+          <button type="button" class="anchor-link" data-anchor-target="sec-mem-persona">人设系统提示词</button>
           <div class="anchor-nav-action">
             <button type="button" class="primary btn-save-all-visual" style="width:100%;">保存全部设置</button>
           </div>
@@ -2313,12 +2302,12 @@
             <div class="subtext" id="mem-status-banner">本地路径: data/memory/.../diary.md | 支持按会话隔离与全局核心记忆增删改查</div>
           </div>
           <div class="actions">
-            <button type="button" onclick="loadMemoryScopes()">刷新记忆库</button>
-            <button type="button" id="btn-mem-toggle" class="primary" onclick="toggleMemoryGlobal()">启用长期记忆</button>
+            <button type="button" data-action="load-memory-scopes">刷新记忆库</button>
+            <button type="button" id="btn-mem-toggle" class="primary" data-action="toggle-memory-global">启用长期记忆</button>
           </div>
         </div>
         <div style="display:flex;gap:12px;align-items:center;flex-wrap:wrap;margin-bottom:14px;">
-          <select id="mem-scope-select" aria-label="选择记忆作用域" style="max-width:340px;" onchange="loadMemoryScope(this.value)"></select>
+          <select id="mem-scope-select" aria-label="选择记忆作用域" style="max-width:340px;" data-action="change-memory-scope"></select>
           <span class="subtext mono" id="mem-file-path"></span>
         </div>
         <div class="mem-add-grid">
@@ -2336,13 +2325,26 @@
             <option value="long_term" selected>长期记忆</option>
             <option value="secondary">二级记忆</option>
           </select>
-          <button type="button" class="primary" onclick="addMemoryEntry()">添加条目</button>
+          <button type="button" class="primary" data-action="add-memory-entry">添加条目</button>
+        </div>
+        <div id="mem-pending-wrap" style="margin-bottom:18px;padding:12px 14px;border:1px solid var(--border);border-radius:10px;background:var(--surface-2, transparent);">
+          <div class="sheet-header" style="margin-bottom:10px;">
+            <div>
+              <strong style="font-size:var(--text-sm);">待审记忆候选队列 (需管理员确认后才写入 diary.md)</strong>
+              <div class="subtext">群聊自动提炼仅生成候选事实，强制限定为本会话；全局记忆仅允许管理员在下方手工添加</div>
+            </div>
+            <div class="actions">
+              <button type="button" class="compact" data-action="load-pending-memories">刷新待审</button>
+              <button type="button" class="danger compact" data-action="revoke-scope-memories">批量撤销当前会话记忆</button>
+            </div>
+          </div>
+          <div id="mem-pending-list"></div>
         </div>
         <div id="mem-entries-list" style="margin-bottom:18px;"></div>
         <div style="border-top:1px solid var(--border);padding-top:14px;">
           <div class="sheet-header" style="margin-bottom:10px;">
             <div class="subtext">原始 diary.md 文件编辑（可直接修改并保存）</div>
-            <button type="button" class="primary compact" onclick="saveRawDiary()">保存 diary.md 原文</button>
+            <button type="button" class="primary compact" data-action="save-raw-diary">保存 diary.md 原文</button>
           </div>
           <textarea id="mem-raw-editor" rows="12" aria-label="diary.md 原文编辑器"></textarea>
         </div>
@@ -2356,8 +2358,8 @@
               <div class="subtext">双档记忆阈值、扫描间隔、有效期与容量上限已集中迁移至「阈值设置」标签页</div>
             </div>
             <div class="actions">
-              <button type="button" onclick="switchTab('thresholds'); scrollToAnchor('sec-th-memory');">前往记忆阈值</button>
-              <button class="primary" onclick="saveVisualSettings('长期记忆参数已保存并热重载')">保存记忆配置</button>
+              <button type="button" data-switch-tab="thresholds" data-anchor-target="sec-th-memory">前往记忆阈值</button>
+              <button class="primary" data-save-visual-msg="长期记忆参数已保存并热重载">保存记忆配置</button>
             </div>
           </div>
           <div class="form-grid">
@@ -2401,12 +2403,13 @@
       <div class="anchor-layout">
         <nav class="anchor-nav" aria-label="引擎与策略目录">
           <div class="anchor-nav-title">目录导航</div>
-          <button type="button" class="anchor-link active" aria-current="page" onclick="scrollToAnchor('sec-eng-agy', this)">AGY 主引擎</button>
-          <button type="button" class="anchor-link" onclick="scrollToAnchor('sec-eng-decision', this)">Gemini Decision</button>
-          <button type="button" class="anchor-link" onclick="scrollToAnchor('sec-eng-aistudio', this)">AI Studio API</button>
-          <button type="button" class="anchor-link" onclick="scrollToAnchor('sec-eng-dsh', this)">dsh-tui 替班</button>
-          <button type="button" class="anchor-link" onclick="scrollToAnchor('sec-eng-context', this)">上下文与巡检</button>
-          <button type="button" class="anchor-link" onclick="scrollToAnchor('sec-eng-concurrency', this)">并发调度</button>
+          <button type="button" class="anchor-link active" aria-current="page" data-anchor-target="sec-eng-agy">AGY 主引擎</button>
+          <button type="button" class="anchor-link" data-anchor-target="sec-eng-decision">Gemini Decision</button>
+          <button type="button" class="anchor-link" data-anchor-target="sec-eng-aistudio">AI Studio API</button>
+          <button type="button" class="anchor-link" data-anchor-target="sec-eng-live">Gemini Live (预留)</button>
+          <button type="button" class="anchor-link" data-anchor-target="sec-eng-dsh">dsh-tui 替班</button>
+          <button type="button" class="anchor-link" data-anchor-target="sec-eng-context">上下文与巡检</button>
+          <button type="button" class="anchor-link" data-anchor-target="sec-eng-concurrency">并发调度</button>
           <div class="anchor-nav-action">
             <button type="button" class="primary btn-save-all-visual" id="btn-save-all-visual" style="width:100%;">保存全部设置</button>
           </div>
@@ -2422,7 +2425,7 @@
             </div>
             <div class="actions">
               <button id="btn-refresh-agy-models">刷新模型列表</button>
-              <button class="primary" onclick="saveVisualSettings('AGY 模型与沙箱配置已保存并热重载')">保存 AGY 配置</button>
+              <button class="primary" data-save-visual-msg="AGY 模型与沙箱配置已保存并热重载">保存 AGY 配置</button>
             </div>
           </div>
           <div class="form-grid">
@@ -2456,11 +2459,11 @@
             </div>
             <div style="grid-column:span 2;">
               <div class="subtext" style="margin-bottom:4px;">agy 可执行文件路径 (agy.binPath)</div>
-              <input id="agy-bin-path" type="text" />
+              <input id="agy-bin-path" type="text"  readonly title="安全策略：可执行路径仅允许通过宿主机本地 settings.json 修改" />
             </div>
             <div>
               <div class="subtext" style="margin-bottom:4px;">隔离沙箱目录 (agy.sandboxDir)</div>
-              <input id="agy-sandbox-dir" type="text" />
+              <input id="agy-sandbox-dir" type="text"  readonly title="安全策略：可执行路径仅允许通过宿主机本地 settings.json 修改" />
             </div>
             <div class="check-row"><input id="agy-sandbox" type="checkbox" /><label for="agy-sandbox">启用沙箱模式 (sandbox)</label></div>
             <div class="check-row"><input id="agy-disable-term" type="checkbox" /><label for="agy-disable-term">严格禁用终端 (disableTerminal)</label></div>
@@ -2489,7 +2492,7 @@
               <div class="subtext">填写 Google AI Studio API Key 后即启用 0 输出 token 极速概率判定；概率阈值与传图策略请前往「阈值设置」</div>
             </div>
             <div class="actions">
-              <button type="button" onclick="switchTab('thresholds'); scrollToAnchor('sec-th-decision');">前往决策阈值</button>
+              <button type="button" data-switch-tab="thresholds" data-anchor-target="sec-th-decision">前往决策阈值</button>
               <button id="btn-test-decision">测试连通性</button>
               <button class="primary" id="btn-save-decision">保存 Decision 配置</button>
             </div>
@@ -2569,6 +2572,93 @@
           </div>
         </div>
           </div>
+          <div id="sec-eng-live" class="anchor-section" hidden>
+            <!-- 3.5. Gemini Live 实时模型接入预留 -->
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h3 class="card-title">Gemini Live 实时模型接入预留 (geminiLive)</h3>
+              <div class="subtext">默认接入 gemini-live-1，保留 gemini-4-live，支持自定义模型 ID；统一固定 v1beta 接口（AI Studio Free Tier：gemini-live-1 为 5 RPM / 65K TPM / 20 RPD / 5 并发，gemini-4-live 为 65K TPM）。API Key 和代理留空自动复用 AI Studio / Decision 配置。</div>
+            </div>
+            <div class="actions">
+              <button type="button" id="btn-test-live">测试 Live 连通性</button>
+              <button type="button" class="primary" id="btn-save-live">保存 Live 预留配置</button>
+            </div>
+          </div>
+          <div class="form-grid">
+            <div class="check-row"><input id="live-enabled" type="checkbox" /><label for="live-enabled">启用 Gemini Live 接入预留</label></div>
+            <div>
+              <div class="subtext" style="margin-bottom:4px;">预设模型 (model)</div>
+              <select id="live-model-preset">
+                <option value="gemini-live-1">gemini-live-1 (推荐默认 · Live Interactions / Bidi)</option>
+                <option value="gemini-4-live">gemini-4-live (稳定保留 · 仅 Bidi WS)</option>
+              </select>
+            </div>
+            <div>
+              <div class="subtext" style="margin-bottom:4px;">自定义模型 ID (customModel，留空使用预设)</div>
+              <input id="live-model-custom" type="text" placeholder="例如 gemini-live-duplex-1" />
+            </div>
+            <div>
+              <div class="subtext" style="margin-bottom:4px;">协议通道 (surface)</div>
+              <select id="live-surface">
+                <option value="auto">auto (按模型自动路由)</option>
+                <option value="live_interactions">live_interactions (WebRTC / WS)</option>
+                <option value="bidi_generate_content">bidi_generate_content (WebSocket)</option>
+              </select>
+            </div>
+            <div>
+              <div class="subtext" style="margin-bottom:4px;">思考深度 (thinkingLevel)</div>
+              <select id="live-thinking">
+                <option value="minimal">minimal</option>
+                <option value="low">low</option>
+                <option value="medium">medium</option>
+                <option value="high">high</option>
+              </select>
+            </div>
+            <div>
+              <div class="subtext" style="margin-bottom:4px;">响应模态 (responseModality)</div>
+              <select id="live-modality">
+                <option value="AUDIO">AUDIO (语音输出)</option>
+                <option value="TEXT">TEXT (文本输出)</option>
+              </select>
+            </div>
+            <div>
+              <div class="subtext" style="margin-bottom:4px;">预设音色 (voice)</div>
+              <input id="live-voice" type="text" value="Fola" />
+            </div>
+            <div>
+              <div class="subtext" style="margin-bottom:4px;">语言代码 (language)</div>
+              <input id="live-language" type="text" value="zh-CN" />
+            </div>
+            <div>
+              <div class="subtext" style="margin-bottom:4px;">VAD 模式 (vadMode)</div>
+              <select id="live-vad">
+                <option value="auto">auto (自动检测)</option>
+                <option value="manual">manual (仅 WS 支持)</option>
+              </select>
+            </div>
+            <div>
+              <div class="subtext" style="margin-bottom:4px;">超时 秒 (timeoutSeconds)</div>
+              <input id="live-timeout" type="text" value="30" />
+            </div>
+            <div>
+              <div class="subtext" style="margin-bottom:4px;">短期令牌 TTL 秒 (ephemeralTokenTtlSeconds)</div>
+              <input id="live-token-ttl" type="text" value="1800" />
+            </div>
+            <div class="check-row"><input id="live-google-search" type="checkbox" /><label for="live-google-search">启用 Google Search Grounding</label></div>
+            <div class="check-row"><input id="live-input-transcription" type="checkbox" /><label for="live-input-transcription">启用输入语音转写</label></div>
+            <div class="check-row"><input id="live-output-transcription" type="checkbox" /><label for="live-output-transcription">启用输出语音转写</label></div>
+            <div style="grid-column:span 2;">
+              <div class="subtext" style="margin-bottom:4px;">独立 API Key（留空自动复用 AI Studio / Decision 配置）</div>
+              <input id="live-apikey" type="password" placeholder="留空则复用上方 AI Studio / Decision 的 API Key" />
+            </div>
+            <div style="grid-column:span 2;">
+              <div class="subtext" style="margin-bottom:4px;">独立代理地址（留空自动复用 AI Studio / Decision 配置）</div>
+              <input id="live-proxy" type="text" placeholder="留空则复用上方 AI Studio / Decision 的代理地址" />
+            </div>
+          </div>
+        </div>
+          </div>
           <div id="sec-eng-dsh" class="anchor-section" hidden>
             <!-- 4. dsh-tui 替班设置 -->
         <div class="card" >
@@ -2577,7 +2667,7 @@
               <h3 class="card-title">dsh-tui 替班引擎设置 (dshFallback)</h3>
               <div class="subtext">agy 额度耗尽时自动或手动切换至 dsh-tui 替班</div>
             </div>
-            <button class="primary" onclick="saveVisualSettings('dsh-tui 替班配置已保存并热重载')">保存替班配置</button>
+            <button class="primary" data-save-visual-msg="dsh-tui 替班配置已保存并热重载">保存替班配置</button>
           </div>
           <div class="form-grid">
             <div class="check-row"><input id="dsh-enabled" type="checkbox" /><label for="dsh-enabled">启用 dsh-tui 替班</label></div>
@@ -2605,11 +2695,11 @@
             </div>
             <div style="grid-column:span 2;">
               <div class="subtext" style="margin-bottom:4px;">dsh 路径 (dshBinPath)</div>
-              <input id="dsh-bin-path" type="text" />
+              <input id="dsh-bin-path" type="text"  readonly title="安全策略：可执行路径仅允许通过宿主机本地 settings.json 修改" />
             </div>
             <div style="grid-column:span 2;">
               <div class="subtext" style="margin-bottom:4px;">WorkBuddy 插件路径 (workbuddyPluginPath)</div>
-              <input id="dsh-plugin-path" type="text" />
+              <input id="dsh-plugin-path" type="text"  readonly title="安全策略：可执行路径仅允许通过宿主机本地 settings.json 修改" />
             </div>
           </div>
         </div>
@@ -2623,8 +2713,8 @@
               <div class="subtext">压缩轮数、消息窗口、空闲换新及接话阈值等数值已集中迁移至「阈值设置」标签页</div>
             </div>
             <div class="actions">
-              <button type="button" onclick="switchTab('thresholds'); scrollToAnchor('sec-th-context');">前往上下文阈值</button>
-              <button class="primary" onclick="saveVisualSettings('上下文与调度策略已保存并热重载')">保存策略配置</button>
+              <button type="button" data-switch-tab="thresholds" data-anchor-target="sec-th-context">前往上下文阈值</button>
+              <button class="primary" data-save-visual-msg="上下文与调度策略已保存并热重载">保存策略配置</button>
             </div>
           </div>
           <div class="form-grid">
@@ -2649,8 +2739,8 @@
               <div class="subtext">独立 Decision 线程与 AGY 生成线程分离；排队过时放弃阈值已迁移至「阈值设置」标签页</div>
             </div>
             <div class="actions">
-              <button type="button" onclick="switchTab('thresholds'); scrollToAnchor('sec-th-context');">前往队列阈值</button>
-              <button class="primary" onclick="saveVisualSettings('并发与引用策略已保存并热重载')">保存并发配置</button>
+              <button type="button" data-switch-tab="thresholds" data-anchor-target="sec-th-context">前往队列阈值</button>
+              <button class="primary" data-save-visual-msg="并发与引用策略已保存并热重载">保存并发配置</button>
             </div>
           </div>
           <div class="form-grid">
@@ -2670,11 +2760,11 @@
       <div class="anchor-layout">
         <nav class="anchor-nav" aria-label="阈值设置目录">
           <div class="anchor-nav-title">目录导航</div>
-          <button type="button" class="anchor-link active" aria-current="page" onclick="scrollToAnchor('sec-th-decision', this)">决策与巡检阈值</button>
-          <button type="button" class="anchor-link" onclick="scrollToAnchor('sec-th-memory', this)">记忆与容量阈值</button>
-          <button type="button" class="anchor-link" onclick="scrollToAnchor('sec-th-context', this)">上下文与缓存阈值</button>
-          <button type="button" class="anchor-link" onclick="scrollToAnchor('sec-th-chats', this)">单会话覆盖阈值</button>
-          <button type="button" class="anchor-link" onclick="scrollToAnchor('sec-th-members', this)">群聊单成员阈值</button>
+          <button type="button" class="anchor-link active" aria-current="page" data-anchor-target="sec-th-decision">决策与巡检阈值</button>
+          <button type="button" class="anchor-link" data-anchor-target="sec-th-memory">记忆与容量阈值</button>
+          <button type="button" class="anchor-link" data-anchor-target="sec-th-context">上下文与缓存阈值</button>
+          <button type="button" class="anchor-link" data-anchor-target="sec-th-chats">单会话覆盖阈值</button>
+          <button type="button" class="anchor-link" data-anchor-target="sec-th-members">群聊单成员阈值</button>
           <div class="anchor-nav-action">
             <button type="button" class="primary btn-save-all-visual" style="width:100%;">保存全部设置</button>
           </div>
@@ -2744,6 +2834,7 @@
                 <div><div class="subtext" style="margin-bottom:4px;">换新最小输入 Token (idleResetMinInputTokens)</div><input id="ctx-idle-tok" type="text" /></div>
                 <div><div class="subtext" style="margin-bottom:4px;">上下文窗口大小 (contextWindowTokens)</div><input id="ctx-window" type="text" /></div>
                 <div><div class="subtext" style="margin-bottom:4px;">被@触发附带上下文条数 (mentionContextMessages)</div><input id="ctx-mention-bg" type="text" /></div>
+                <div><div class="subtext" style="margin-bottom:4px;">空@消息仅考虑前文条数 (emptyMentionContextMessages)</div><input id="ctx-empty-mention-bg" type="text" /></div>
                 <div><div class="subtext" style="margin-bottom:4px;">群聊普通回复背景条数 (groupBackgroundMessages)</div><input id="ctx-group-bg" type="text" /></div>
                 <div><div class="subtext" style="margin-bottom:4px;">引用前读取条数 (quoteContextBefore)</div><input id="ctx-quote-before" type="text" /></div>
                 <div><div class="subtext" style="margin-bottom:4px;">引用后读取条数 (quoteContextAfter)</div><input id="ctx-quote-after" type="text" /></div>
@@ -2777,6 +2868,7 @@
                 <div><div class="subtext" style="margin-bottom:4px;">活跃窗口最大插话次数 (maxChimeInsPerWindow)</div><input id="th-chat-max-chime" type="text" placeholder="继承全局 (3)" /></div>
                 <div><div class="subtext" style="margin-bottom:4px;">消息防抖合并毫秒数 (debounceMs)</div><input id="th-chat-debounce" type="text" placeholder="群5000 / 私2000" /></div>
                 <div><div class="subtext" style="margin-bottom:4px;">近期上下文参考条数 (recentContextMessages)</div><input id="th-chat-recent-ctx" type="text" placeholder="继承全局 (10)" /></div>
+                <div><div class="subtext" style="margin-bottom:4px;">空@消息仅考虑前文条数 (emptyMentionContextMessages)</div><input id="th-chat-empty-mention-ctx" type="text" placeholder="继承全局 (3)" /></div>
                 <div><div class="subtext" style="margin-bottom:4px;">群聊白天巡检间隔秒数 (periodicChimeInIntervalSeconds)</div><input id="th-chat-pc-interval" type="text" placeholder="继承全局" /></div>
                 <div><div class="subtext" style="margin-bottom:4px;">群聊白天巡检接话阈值 0~1 (periodicChimeInThreshold)</div><input id="th-chat-pc-th" type="text" placeholder="继承全局" /></div>
                 <div><div class="subtext" style="margin-bottom:4px;">空闲自动换新分钟数 (idleResetMinutes)</div><input id="th-chat-idle-min" type="text" placeholder="继承全局" /></div>
@@ -2824,10 +2916,10 @@
       <div class="anchor-layout">
         <nav class="anchor-nav" aria-label="系统与安全目录">
           <div class="anchor-nav-title">目录导航</div>
-          <button type="button" class="anchor-link active" aria-current="page" onclick="scrollToAnchor('sec-sys-wx', this)">微信与媒体</button>
-          <button type="button" class="anchor-link" onclick="scrollToAnchor('sec-sys-links', this)">外链安全检测</button>
-          <button type="button" class="anchor-link" onclick="scrollToAnchor('sec-sys-auth', this)">认证与 Passkey</button>
-          <button type="button" class="anchor-link" onclick="scrollToAnchor('sec-sys-json', this)">settings.json 源码</button>
+          <button type="button" class="anchor-link active" aria-current="page" data-anchor-target="sec-sys-wx">微信与媒体</button>
+          <button type="button" class="anchor-link" data-anchor-target="sec-sys-links">外链安全检测</button>
+          <button type="button" class="anchor-link" data-anchor-target="sec-sys-auth">认证与 Passkey</button>
+          <button type="button" class="anchor-link" data-anchor-target="sec-sys-json">settings.json 源码</button>
           <div class="anchor-nav-action">
             <button type="button" class="primary btn-save-all-visual" style="width:100%;">保存全部设置</button>
           </div>
@@ -2841,10 +2933,10 @@
               <h3 class="card-title">微信 (wx)、媒体识图与服务配置</h3>
               <div class="subtext">修改 Web UI host/port 需重启生效，其余配置保存即热重载</div>
             </div>
-            <button class="primary" onclick="saveVisualSettings('微信与基础服务配置已保存并热重载')">保存基础配置</button>
+            <button class="primary" data-save-visual-msg="微信与基础服务配置已保存并热重载">保存基础配置</button>
           </div>
           <div class="form-grid">
-            <div style="grid-column:span 2;"><div class="subtext" style="margin-bottom:4px;">wx 可执行文件路径 (wx.binPath)</div><input id="wx-bin-path" type="text" /></div>
+            <div style="grid-column:span 2;"><div class="subtext" style="margin-bottom:4px;">wx 可执行文件路径 (wx.binPath)</div><input id="wx-bin-path" type="text"  readonly title="安全策略：可执行路径仅允许通过宿主机本地 settings.json 修改" /></div>
             <div><div class="subtext" style="margin-bottom:4px;">wx 守护进程地址 (wx.serverUrl，本地 wx serve 监听地址)</div><input id="wx-server-url" type="text" /></div>
             <div><div class="subtext" style="margin-bottom:4px;">wx 指定账号 (wx.account，可选)</div><input id="wx-account" type="text" /></div>
             <div><div class="subtext" style="margin-bottom:4px;">断线重连间隔 ms (reconnectDelayMs)</div><input id="wx-reconnect" type="text" /></div>
@@ -2864,9 +2956,9 @@
             <div class="check-row"><input id="media-images" type="checkbox" /><label for="media-images">查看图片 (enableImages)</label></div>
             <div class="check-row"><input id="media-voice" type="checkbox" /><label for="media-voice">识别语音 (enableVoice)</label></div>
             <div class="check-row"><input id="media-files" type="checkbox" /><label for="media-files">接收附件文件（仅沙箱内读取，自动拦截可执行文件）</label></div>
-            <div style="grid-column:span 2;"><div class="subtext" style="margin-bottom:4px;">ffmpeg 路径 (media.ffmpegPath)</div><input id="media-ffmpeg" type="text" /></div>
+            <div style="grid-column:span 2;"><div class="subtext" style="margin-bottom:4px;">ffmpeg 路径 (media.ffmpegPath)</div><input id="media-ffmpeg" type="text"  readonly title="安全策略：可执行路径仅允许通过宿主机本地 settings.json 修改" /></div>
             <div><div class="subtext" style="margin-bottom:4px;">下载等待超时 秒 (downloadWaitSeconds)</div><input id="media-wait" type="text" /></div>
-            <div class="check-row"><button type="button" onclick="switchTab('thresholds'); scrollToAnchor('sec-th-context');">前往缓存保留阈值</button></div>
+            <div class="check-row"><button type="button" data-switch-tab="thresholds" data-anchor-target="sec-th-context">前往缓存保留阈值</button></div>
           </div>
         </div>
           </div>
@@ -2877,7 +2969,7 @@
                   <h3 class="card-title">外链安全检测 (grounding-api-redirect)</h3>
                   <div class="subtext">发出的消息含 Google grounding-api-redirect 跳转链接时，先在降权沙箱子进程内用 curl 单跳提取 302 真实链接，并执行本地安全检测与可选外部威胁情报扫描</div>
                 </div>
-                <button type="button" class="primary" onclick="saveVisualSettings('外链安全检测配置已保存并热重载')">保存外链配置</button>
+                <button type="button" class="primary" data-save-visual-msg="外链安全检测配置已保存并热重载">保存外链配置</button>
               </div>
               <div class="form-grid">
                 <div class="check-row"><input id="link-safety-enabled" type="checkbox" /><label for="link-safety-enabled">启用沙箱解析与安全检测 (linkSafety.enabled)</label></div>
@@ -2964,7 +3056,7 @@
   </main>
 
   <!-- 探测并添加微信监听会话弹窗 -->
-  <div id="wx-discover-modal" class="wx-modal-backdrop" role="dialog" aria-modal="true" aria-label="探测并管理监听会话" onclick="if (event.target === this) closeWxDiscoverModal()">
+  <div id="wx-discover-modal" class="wx-modal-backdrop" role="dialog" aria-modal="true" aria-label="探测并管理监听会话" data-backdrop-close="wx-discover">
     <div class="wx-modal">
       <!-- 8. 微信会话快选添加 -->
         <div class="card">
@@ -2975,7 +3067,7 @@
             </div>
             <div class="actions">
               <button type="button" id="btn-load-wx-chats">拉取微信会话列表</button>
-              <button type="button" class="compact" onclick="closeWxDiscoverModal()">关闭</button>
+              <button type="button" class="compact" data-action="close-wx-discover">关闭</button>
             </div>
           </div>
           <input id="wx-chat-search" type="text" placeholder="搜索群聊或联系人名称..." />
@@ -2988,3070 +3080,6 @@
 
   <div id="toast" class="toast" role="status" aria-live="polite"></div>
 
-  <script>
-    let snapshot = null;
-    let currentSettings = null;
-    let logs = [];
-    let wxChats = [];
-    let personas = [];
-    let selectedPersonaKey = 'agy';
-    let authStatus = null;
-    let pending2fa = null;
-    let sseSource = null;
-    let agyModels = [];
-
-    window.switchSettingsMode = function(mode) {
-      if (mode === 'json') {
-        switchTab('system');
-        if (currentSettings) {
-          document.getElementById('settings-editor').value = JSON.stringify(currentSettings, null, 2);
-        }
-        window.scrollToAnchor('sec-sys-json');
-      } else {
-        switchTab('engine');
-        window.scrollToAnchor('sec-eng-agy');
-      }
-    };
-
-    window.activateAnchorSection = function(sectionId, btnEl) {
-      const target = document.getElementById(sectionId);
-      if (!target) return;
-      const layout = target.closest('.anchor-layout');
-      if (layout) {
-        layout.querySelectorAll(':scope > .anchor-content > .anchor-section').forEach(sec => {
-          sec.hidden = sec.id !== sectionId;
-        });
-        const nav = btnEl ? btnEl.closest('.anchor-nav') : layout.querySelector('.anchor-nav');
-        if (nav) {
-          nav.querySelectorAll('.anchor-link').forEach(a => {
-            a.classList.remove('active');
-            a.removeAttribute('aria-current');
-          });
-          const activeBtn = btnEl || Array.from(nav.querySelectorAll('.anchor-link')).find(a =>
-            (a.getAttribute('onclick') || '').includes("'" + sectionId + "'")
-          );
-          if (activeBtn) {
-            activeBtn.classList.add('active');
-            activeBtn.setAttribute('aria-current', 'page');
-          }
-        }
-      } else {
-        target.hidden = false;
-      }
-      if (sectionId === 'sec-th-members' && typeof window.loadThresholdMembers === 'function') {
-        window.loadThresholdMembers(false);
-      }
-      if (sectionId === 'sec-th-chats' && typeof window.renderChatThresholdEditor === 'function') {
-        window.renderChatThresholdEditor();
-      }
-    };
-    window.scrollToAnchor = window.activateAnchorSection;
-
-    window.openWxDiscoverModal = function() {
-      const modal = document.getElementById('wx-discover-modal');
-      if (!modal) return;
-      modal.classList.add('open');
-      if (!wxChats || wxChats.length === 0) {
-        const btn = document.getElementById('btn-load-wx-chats');
-        if (btn && !btn.disabled) btn.click();
-      }
-    };
-
-    window.closeWxDiscoverModal = function() {
-      const modal = document.getElementById('wx-discover-modal');
-      if (modal) modal.classList.remove('open');
-    };
-
-    document.addEventListener('keydown', (e) => {
-      if (e.key === 'Escape') {
-        window.closeWxDiscoverModal();
-      }
-    });
-
-    const AGY_EFFORT_ORDER = ['none', 'low', 'medium', 'high', 'xhigh', 'max'];
-    const AGY_EFFORT_LABELS = {
-      none: 'none (关闭)',
-      low: 'low (低)',
-      medium: 'medium (中)',
-      high: 'high (高)',
-      xhigh: 'xhigh (极高)',
-      max: 'max (最高)',
-    };
-
-    function isOrchestratorModel(m) {
-      return /orchestrator/i.test(m?.id || '') || /orchestrator/i.test(m?.label || '');
-    }
-
-    function parseAgyModelId(id) {
-      const raw = String(id || '').trim();
-      const idx = raw.lastIndexOf('-');
-      if (idx > 0) {
-        const suffix = raw.slice(idx + 1).toLowerCase();
-        if (AGY_EFFORT_ORDER.includes(suffix)) {
-          return { baseId: raw.slice(0, idx), effort: suffix };
-        }
-      }
-      return { baseId: raw, effort: '' };
-    }
-
-    function stripEffortFromLabel(label) {
-      return String(label || '')
-        .replace(/\s*\((none|low|medium|high|xhigh|max)\)\s*$/i, '')
-        .trim();
-    }
-
-    function getGroupedAgyModels() {
-      const map = new Map();
-      for (const m of agyModels) {
-        if (!m || !m.id || isOrchestratorModel(m)) continue;
-        const { baseId, effort } = parseAgyModelId(m.id);
-        let group = map.get(baseId);
-        if (!group) {
-          group = { baseId, label: stripEffortFromLabel(m.label) || baseId, efforts: [] };
-          map.set(baseId, group);
-        }
-        if (effort && !group.efforts.includes(effort)) {
-          group.efforts.push(effort);
-        }
-      }
-      for (const group of map.values()) {
-        group.efforts.sort((a, b) => AGY_EFFORT_ORDER.indexOf(a) - AGY_EFFORT_ORDER.indexOf(b));
-      }
-      return Array.from(map.values());
-    }
-
-    function getDefaultEffortForGroup(group, preferred) {
-      if (!group || group.efforts.length === 0) return '';
-      if (preferred && group.efforts.includes(preferred)) return preferred;
-      if (group.efforts.includes('low')) return 'low';
-      return group.efforts[0];
-    }
-
-    function syncAgyEffortSelect(preferredEffort) {
-      const sel = document.getElementById('agy-model-select');
-      const effSel = document.getElementById('agy-effort');
-      const effWrap = document.getElementById('agy-effort-wrap');
-      if (!sel || !effSel) return;
-      const baseId = sel.value;
-      const groups = getGroupedAgyModels();
-      const group = groups.find(g => g.baseId === baseId);
-      if (group && group.efforts.length === 0) {
-        effSel.innerHTML = '';
-        if (effWrap) effWrap.style.display = 'none';
-      } else {
-        const list = group && group.efforts.length > 0 ? group.efforts : ['low', 'medium', 'high', 'xhigh'];
-        const chosen = list.includes(preferredEffort) ? preferredEffort : (list.includes('low') ? 'low' : list[0]);
-        effSel.innerHTML = list.map(e => `<option value="${e}">${AGY_EFFORT_LABELS[e] || e}</option>`).join('');
-        effSel.value = chosen;
-        if (effWrap) effWrap.style.display = '';
-      }
-      updateAgyResolvedPreview();
-    }
-
-    function updateAgyResolvedPreview() {
-      const el = document.getElementById('agy-resolved-model-preview');
-      if (!el) return;
-      const custom = (document.getElementById('agy-model-custom')?.value || '').trim();
-      if (custom) {
-        el.textContent = `当前生效模型 ID（自定义）: ${custom}`;
-        return;
-      }
-      const baseId = document.getElementById('agy-model-select')?.value || '';
-      const effWrap = document.getElementById('agy-effort-wrap');
-      const eff = effWrap && effWrap.style.display !== 'none' ? (document.getElementById('agy-effort')?.value || '') : '';
-      const fullId = baseId && eff ? `${baseId}-${eff}` : baseId;
-      el.textContent = fullId ? `当前组合模型 ID: ${fullId}` : '';
-    }
-
-    function renderAgyModelOptions(selectedId, preferredEffort) {
-      const sel = document.getElementById('agy-model-select');
-      const customInput = document.getElementById('agy-model-custom');
-      if (!sel) return;
-      const cur = selectedId || currentSettings?.agy?.model || 'gemini-helium-low';
-      const parsed = parseAgyModelId(cur);
-      const groups = getGroupedAgyModels();
-      const matched = groups.find(g => g.baseId === parsed.baseId);
-      const renderGroups = groups.slice();
-      if (!matched && parsed.baseId && !isOrchestratorModel({ id: parsed.baseId, label: parsed.baseId })) {
-        renderGroups.unshift({
-          baseId: parsed.baseId,
-          label: `${parsed.baseId} (当前)`,
-          efforts: parsed.effort ? [parsed.effort] : [],
-        });
-      }
-      sel.innerHTML = renderGroups.map(g =>
-        `<option value="${escapeHtml(g.baseId)}">${escapeHtml(g.label)} (${escapeHtml(g.baseId)})</option>`
-      ).join('');
-      if (customInput && cur && !matched && groups.length > 0 && isOrchestratorModel({ id: cur, label: cur })) {
-        customInput.value = cur;
-      } else {
-        sel.value = parsed.baseId;
-      }
-      syncAgyEffortSelect(parsed.effort || preferredEffort || currentSettings?.agy?.effort || 'low');
-    }
-
-    document.getElementById('agy-model-select')?.addEventListener('change', () => {
-      const curEff = document.getElementById('agy-effort')?.value || '';
-      syncAgyEffortSelect(curEff);
-    });
-    document.getElementById('agy-effort')?.addEventListener('change', updateAgyResolvedPreview);
-    document.getElementById('agy-model-custom')?.addEventListener('input', updateAgyResolvedPreview);
-
-    async function loadAgyModels(force = false) {
-      const btn = document.getElementById('btn-refresh-agy-models');
-      if (btn && force) {
-        btn.disabled = true;
-        btn.textContent = '拉取中...';
-      }
-      try {
-        const res = await fetch('/api/agy/models' + (force ? '?refresh=1' : ''));
-        const data = await res.json();
-        if (data.ok && Array.isArray(data.items)) {
-          agyModels = data.items.filter(m => !isOrchestratorModel(m));
-          renderAgyModelOptions(currentSettings?.agy?.model, currentSettings?.agy?.effort);
-          if (force) toast(`已刷新 ${agyModels.length} 个 AGY 可用模型`);
-        } else if (force) {
-          toast('刷新模型列表失败: ' + (data.error || '未知错误'));
-        }
-      } catch (err) {
-        if (force) toast('刷新模型列表失败: ' + err.message);
-      } finally {
-        if (btn && force) {
-          btn.disabled = false;
-          btn.textContent = '刷新模型列表';
-        }
-      }
-    }
-
-    // --- Base64URL helpers for WebAuthn Passkey ---
-    function b64uToBuf(b64u) {
-      const pad = '='.repeat((4 - (b64u.length % 4)) % 4);
-      const b64 = (b64u + pad).replace(/-/g, '+').replace(/_/g, '/');
-      const bin = atob(b64);
-      const out = new Uint8Array(bin.length);
-      for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
-      return out.buffer;
-    }
-
-    function bufToB64u(buf) {
-      const bytes = new Uint8Array(buf);
-      let bin = '';
-      for (let i = 0; i < bytes.byteLength; i++) bin += String.fromCharCode(bytes[i]);
-      return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
-    }
-
-    function toast(msg) {
-      const el = document.getElementById('toast');
-      el.textContent = msg;
-      el.classList.add('show');
-      setTimeout(() => el.classList.remove('show'), 2800);
-    }
-
-    function escapeHtml(s) {
-      return String(s ?? '')
-        .replace(/&/g, '&amp;')
-        .replace(/</g, '&lt;')
-        .replace(/>/g, '&gt;')
-        .replace(/"/g, '&quot;');
-    }
-
-    function fmtTime(ts) {
-      if (!ts) return '-';
-      return new Date(ts).toLocaleTimeString('zh-CN', { hour12: false });
-    }
-
-    function fmtNum(n) {
-      return Number(n || 0).toLocaleString('zh-CN');
-    }
-
-    function fmtResetTime(iso) {
-      if (!iso) return '';
-      const d = new Date(iso);
-      if (Number.isNaN(d.getTime())) return '';
-      return '重置: ' + d.toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false });
-    }
-
-    function fmtContextRatio(lastInputTokens) {
-      if (!lastInputTokens || lastInputTokens <= 0) return '-';
-      const ctxWin = Number(currentSettings?.context?.contextWindowTokens) || 1000000;
-      const pct = (lastInputTokens / ctxWin) * 100;
-      return `${pct.toFixed(1)}%`;
-    }
-
-    function fmtDuration(ms) {
-      const v = Number(ms);
-      if (!Number.isFinite(v) || v <= 0) return '-';
-      if (v < 1000) return `${Math.round(v)} ms`;
-      return `${(v / 1000).toFixed(2)} s`;
-    }
-
-    function avgDuration(totalMs, count) {
-      const c = Number(count || 0);
-      const t = Number(totalMs || 0);
-      if (c <= 0 || t <= 0) return null;
-      return t / c;
-    }
-
-    // --- Theme Toggle (two-state smart system-sync per Modern Web Guidance) ---
-    const themeMeta = document.querySelector('meta[name="color-scheme"]');
-    const themeColorMeta = document.getElementById('meta-theme-color');
-    const themeMedia = window.matchMedia ? window.matchMedia('(prefers-color-scheme: dark)') : null;
-
-    function getSystemScheme() {
-      return themeMedia && themeMedia.matches ? 'dark' : 'light';
-    }
-
-    function getRenderedScheme() {
-      const val = themeMeta?.content;
-      if (val === 'light' || val === 'dark') return val;
-      return getSystemScheme();
-    }
-
-    function syncThemeMetaAndUi() {
-      const rendered = getRenderedScheme();
-      if (themeColorMeta) themeColorMeta.content = rendered === 'dark' ? '#0F1512' : '#F6F7F5';
-      const btn = document.getElementById('btn-theme-toggle');
-      if (btn) {
-        const nextLabel = rendered === 'dark' ? '切换到浅色模式' : '切换到深色模式';
-        btn.setAttribute('aria-label', nextLabel);
-        btn.title = nextLabel;
-      }
-    }
-
-    document.getElementById('btn-theme-toggle')?.addEventListener('click', () => {
-      const target = getRenderedScheme() === 'dark' ? 'light' : 'dark';
-      const sys = getSystemScheme();
-      try {
-        if (target === sys) {
-          localStorage.removeItem('color-scheme');
-          if (themeMeta) themeMeta.content = 'light dark';
-        } else {
-          localStorage.setItem('color-scheme', target);
-          if (themeMeta) themeMeta.content = target;
-        }
-      } catch {
-        if (themeMeta) themeMeta.content = target === sys ? 'light dark' : target;
-      }
-      syncThemeMetaAndUi();
-    });
-
-    if (themeMedia) {
-      themeMedia.addEventListener('change', () => syncThemeMetaAndUi());
-    }
-
-    window.addEventListener('storage', (e) => {
-      if (e.key !== 'color-scheme') return;
-      const val = e.newValue === 'light' || e.newValue === 'dark' ? e.newValue : 'light dark';
-      if (themeMeta) themeMeta.content = val;
-      syncThemeMetaAndUi();
-    });
-
-    syncThemeMetaAndUi();
-
-    // --- State-aware sticky header fallback for browsers without scroll-state queries ---
-    (function initStickyHeaderFallback() {
-      const sentinel = document.getElementById('topbar-sentinel');
-      const header = document.getElementById('topbar-sticky');
-      if (!sentinel || !header || !('IntersectionObserver' in window)) return;
-      if (window.CSS && CSS.supports && CSS.supports('container-type', 'scroll-state')) return;
-      const obs = new IntersectionObserver((entries) => {
-        const e = entries[0];
-        header.classList.toggle('is-stuck', !e.isIntersecting);
-      }, { threshold: 0 });
-      obs.observe(sentinel);
-    })();
-
-    // --- Runtime Details Popover wiring + non-anchor-positioning fallback ---
-    (function initRuntimePopover() {
-      const trigger = document.getElementById('btn-runtime-popover');
-      const pop = document.getElementById('runtime-popover');
-      if (!trigger || !pop) return;
-      pop.addEventListener('toggle', (ev) => {
-        const isOpen = ev.newState === 'open';
-        trigger.setAttribute('aria-expanded', isOpen ? 'true' : 'false');
-        if (isOpen && (!window.CSS || !CSS.supports || !CSS.supports('position-area', 'block-end'))) {
-          const t = trigger.getBoundingClientRect();
-          const p = pop.getBoundingClientRect();
-          const below = t.bottom + 10 + p.height <= window.innerHeight;
-          const top = below ? t.bottom + 10 : Math.max(8, t.top - p.height - 10);
-          const left = Math.max(12, Math.min(t.right - p.width, window.innerWidth - p.width - 12));
-          pop.style.top = `${top}px`;
-          pop.style.left = `${left}px`;
-        }
-      });
-    })();
-
-    // --- Smart Sticky-Bottom Log Scroll State (full-logs only; mini-logs is newest-on-top) ---
-    const logScrollState = {
-      'full-logs': { stickToBottom: true, unread: 0, programmatic: false },
-    };
-
-    function updateLogJumpBtn(id) {
-      const state = logScrollState[id];
-      const btn = document.getElementById('jump-' + id);
-      if (!state || !btn) return;
-      if (state.stickToBottom) {
-        btn.hidden = true;
-      } else {
-        btn.hidden = false;
-        btn.textContent = state.unread > 0 ? `↓ ${state.unread} 条新日志` : '↓ 回到底部';
-      }
-    }
-
-    function scrollLogToBottom(id, resetUnread = true) {
-      const el = document.getElementById(id);
-      const state = logScrollState[id];
-      if (!el || !state || el.clientHeight === 0) return;
-      state.programmatic = true;
-      el.scrollTop = el.scrollHeight;
-      if (resetUnread) state.unread = 0;
-      state.stickToBottom = true;
-      updateLogJumpBtn(id);
-      requestAnimationFrame(() => {
-        state.programmatic = false;
-      });
-    }
-
-    ['full-logs'].forEach((id) => {
-      const el = document.getElementById(id);
-      const btn = document.getElementById('jump-' + id);
-      if (el) {
-        el.addEventListener('scroll', () => {
-          const state = logScrollState[id];
-          if (!state || state.programmatic || el.clientHeight === 0) return;
-          const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight <= 44;
-          if (nearBottom) {
-            state.stickToBottom = true;
-            state.unread = 0;
-          } else {
-            state.stickToBottom = false;
-          }
-          updateLogJumpBtn(id);
-        }, { passive: true });
-      }
-      if (btn) {
-        btn.addEventListener('click', () => scrollLogToBottom(id, true));
-      }
-    });
-
-    const mainTabButtons = Array.from(document.querySelectorAll('.tabs > .tab[data-tab]'));
-    const mainTabsContainer = document.querySelector('.tabs');
-    function updateTabsScrollFade() {
-      if (!mainTabsContainer) return;
-      const atEnd = mainTabsContainer.scrollLeft + mainTabsContainer.clientWidth >= mainTabsContainer.scrollWidth - 4;
-      mainTabsContainer.classList.toggle('scrolled-end', atEnd);
-    }
-    if (mainTabsContainer) {
-      mainTabsContainer.addEventListener('scroll', updateTabsScrollFade, { passive: true });
-      window.addEventListener('resize', updateTabsScrollFade, { passive: true });
-      requestAnimationFrame(updateTabsScrollFade);
-    }
-
-    function switchTab(name, focusSelected = false) {
-      if (!name) return;
-      mainTabButtons.forEach(b => {
-        const isSel = b.dataset.tab === name;
-        b.classList.toggle('active', isSel);
-        b.setAttribute('aria-selected', isSel ? 'true' : 'false');
-        b.tabIndex = isSel ? 0 : -1;
-        if (isSel) {
-          if (typeof b.scrollIntoView === 'function') {
-            try { b.scrollIntoView({ behavior: 'smooth', block: 'nearest', inline: 'center' }); } catch {}
-          }
-          if (focusSelected) b.focus();
-        }
-      });
-      document.querySelectorAll('.tab-pane').forEach(p => p.classList.toggle('active', p.id === 'tab-' + name));
-      if (name === 'sessions') {
-        requestAnimationFrame(() => {
-          const idx = findSessionSlideIndexByChatId(activeSessionChatId);
-          scrollToSessionIndex(idx >= 0 ? idx : 0, false);
-        });
-      }
-      if (name === 'logs' && logScrollState['full-logs'].stickToBottom) {
-        requestAnimationFrame(() => scrollLogToBottom('full-logs', true));
-      }
-      if (name === 'memory' && typeof window.loadMemoryScopes === 'function') {
-        window.loadMemoryScopes();
-      }
-      if (name === 'thresholds') {
-        if (typeof window.renderChatThresholdEditor === 'function') window.renderChatThresholdEditor();
-        if (typeof window.populateMemberGroupSelect === 'function') window.populateMemberGroupSelect();
-        const memSec = document.getElementById('sec-th-members');
-        if (memSec && !memSec.hidden && typeof window.loadThresholdMembers === 'function') {
-          window.loadThresholdMembers(false);
-        }
-      }
-      if (name === 'system' && currentSettings) {
-        const ed = document.getElementById('settings-editor');
-        if (ed && document.activeElement !== ed) {
-          ed.value = JSON.stringify(currentSettings, null, 2);
-        }
-      }
-    }
-
-    mainTabButtons.forEach((btn, idx) => {
-      btn.tabIndex = btn.classList.contains('active') ? 0 : -1;
-      btn.addEventListener('click', () => switchTab(btn.dataset.tab));
-      btn.addEventListener('keydown', (e) => {
-        let nextIdx = -1;
-        if (e.key === 'ArrowRight') nextIdx = (idx + 1) % mainTabButtons.length;
-        else if (e.key === 'ArrowLeft') nextIdx = (idx - 1 + mainTabButtons.length) % mainTabButtons.length;
-        else if (e.key === 'Home') nextIdx = 0;
-        else if (e.key === 'End') nextIdx = mainTabButtons.length - 1;
-        if (nextIdx >= 0) {
-          e.preventDefault();
-          const target = mainTabButtons[nextIdx];
-          switchTab(target.dataset.tab, true);
-        }
-      });
-    });
-
-    function renderAuthStatus() {
-      if (!authStatus) return;
-      const dot = document.getElementById('dot-auth');
-      const txt = document.getElementById('txt-auth');
-      const btnLogout = document.getElementById('btn-logout');
-      const secText = document.getElementById('sec-status-text');
-
-      if (authStatus.bypassedByLocal) {
-        dot.className = 'dot ok';
-        txt.textContent = '本地连接免密';
-        btnLogout.style.display = 'none';
-      } else if (authStatus.authenticated) {
-        dot.className = 'dot ok';
-        const expStr = authStatus.expiresAt ? fmtTime(authStatus.expiresAt) : '3h';
-        txt.textContent = `远程已验证 (过期 ${expStr})`;
-        btnLogout.style.display = 'inline-flex';
-      } else {
-        dot.className = 'dot warn';
-        txt.textContent = '等待远程验证';
-        btnLogout.style.display = 'none';
-      }
-
-      secText.textContent =
-        `当前来源: ${authStatus.isLocal ? '本地回环 (自动免密)' : `远程 (${authStatus.clientIp})`} | ` +
-        `管理密码: ${authStatus.passwordSet ? '已设置' : '未设置'} | ` +
-        `已绑定 Passkey: ${authStatus.passkeyCount} 个 | ` +
-        `Token 有效期: ${Math.round((authStatus.tokenTtlSeconds || 10800) / 3600)} 小时`;
-
-      const pkList = document.getElementById('passkey-list');
-      const keys = authStatus.passkeys || [];
-      if (!keys.length) {
-        pkList.innerHTML = '<div class="subtext" style="margin-top:8px;">尚未绑定 Passkey（绑定后远程登录将自动启用两步验证）</div>';
-      } else {
-        pkList.innerHTML = keys.map(k => `
-          <div class="passkey-item">
-            <div>
-              <strong>${escapeHtml(k.name)}</strong>
-              <span class="subtext" style="margin-left:8px;">${fmtTime(k.createdAt)}</span>
-            </div>
-            <button class="danger" style="padding:3px 10px;font-size:12px;" onclick="deletePasskey('${encodeURIComponent(k.id)}')">删除</button>
-          </div>
-        `).join('');
-      }
-    }
-
-    function showAuthOverlay(show) {
-      document.getElementById('auth-overlay').classList.toggle('show', show);
-      if (show) {
-        document.getElementById('auth-step-1').style.display = 'block';
-        document.getElementById('auth-step-2').style.display = 'none';
-        document.getElementById('auth-error').textContent = '';
-        pending2fa = null;
-      }
-    }
-
-    function renderHeader() {
-      if (!snapshot) return;
-      const dotBot = document.getElementById('dot-bot');
-      const txtBot = document.getElementById('txt-bot');
-      dotBot.className = 'dot ' + (snapshot.running ? 'ok' : 'warn');
-      txtBot.textContent = snapshot.running ? '监听运行中' : '已暂停';
-
-      const dotWx = document.getElementById('dot-wx');
-      const txtWx = document.getElementById('txt-wx');
-      dotWx.className = 'dot ' + (snapshot.wxConnected ? 'ok' : 'err');
-      txtWx.textContent = snapshot.wxConnected
-        ? `wx 已连接 (${snapshot.me?.nickname || '已登录'})`
-        : 'wx 未连接';
-
-      const dotBackend = document.getElementById('dot-backend');
-      const backend = snapshot.activeBackend || 'agy';
-      dotBackend.className = 'dot ' + (backend === 'dsh' ? 'warn' : 'ok');
-      document.getElementById('txt-model').textContent = backend === 'dsh'
-        ? `替班中 (dsh-tui): ${snapshot.activeModelLabel}`
-        : backend === 'aistudio'
-          ? `AI Studio API: ${snapshot.activeModelLabel}`
-          : `agy: ${snapshot.agyModel} ${snapshot.agySandbox ? '(Sandbox 禁终端)' : ''}`;
-
-      const selBackend = document.getElementById('backend-select');
-      if (selBackend && document.activeElement !== selBackend) {
-        selBackend.value = backend;
-      }
-
-      const lnSep = document.getElementById('sep-latenight');
-      const lnBadge = document.getElementById('badge-latenight');
-      if (snapshot.lateNightActive) {
-        if (lnSep) lnSep.style.display = 'inline';
-        lnBadge.style.display = 'inline-flex';
-        lnBadge.style.color = 'var(--accent)';
-        document.getElementById('txt-latenight').textContent = `深夜巡检 (${snapshot.lateNightWindow})`;
-      } else {
-        if (lnSep) lnSep.style.display = 'none';
-        lnBadge.style.display = 'none';
-      }
-
-      const dotDec = document.getElementById('dot-dec');
-      const txtDec = document.getElementById('txt-dec');
-      if (snapshot.decisionReady) {
-        dotDec.className = 'dot ok';
-        txtDec.textContent = `Decision: ${snapshot.decisionModel}`;
-      } else {
-        dotDec.className = 'dot warn';
-        txtDec.textContent = snapshot.decisionProvider === 'gemini-decision'
-          ? 'Decision: 未填 Key (agy 兜底)'
-          : 'Decision: agy 模式';
-      }
-
-      const dotRuntime = document.getElementById('dot-runtime');
-      if (dotRuntime) {
-        const hasWarn = backend === 'dsh' || !snapshot.decisionReady || !snapshot.wxConnected;
-        dotRuntime.className = 'dot ' + (!snapshot.wxConnected ? 'err' : hasWarn ? 'warn' : 'ok');
-      }
-
-      const popHot = document.getElementById('pop-hotmount');
-      if (popHot) popHot.textContent = snapshot.agyHotMountEnabled ? '已开启' : '已关闭';
-      const popPool = document.getElementById('pop-fastpool');
-      if (popPool) popPool.textContent = `${snapshot.fastReplyPoolReady ?? 0} / ${snapshot.fastReplyPoolSize ?? 0} 就绪`;
-      const popMem = document.getElementById('pop-memory');
-      if (popMem) popMem.textContent = snapshot.memoryEnabled ? '运行中' : '已暂停';
-      const popLn = document.getElementById('pop-latenight-win');
-      if (popLn) popLn.textContent = snapshot.lateNightWindow || '未启用';
-
-      const btnToggle = document.getElementById('btn-toggle');
-      const toggleLabel = snapshot.running ? '暂停监听' : '启动监听';
-      const labelSpan = btnToggle.querySelector('.btn-label');
-      if (labelSpan) labelSpan.textContent = toggleLabel;
-      else btnToggle.textContent = toggleLabel;
-      btnToggle.className = snapshot.running ? 'danger is-running' : 'primary';
-      btnToggle.setAttribute('aria-label', toggleLabel);
-      btnToggle.title = toggleLabel;
-    }
-
-    function renderUsage() {
-      const panel = document.getElementById('usage-panel');
-      const sub = document.getElementById('usage-subtitle');
-      const metaStrip = document.getElementById('usage-meta-strip');
-      if (!snapshot) return;
-
-      const acc = snapshot.accountUsage || { groups: [], fetchedAt: null, error: null };
-      const bot = snapshot.botUsage || {};
-
-      if (acc.error) {
-        sub.textContent = `账户额度刷新异常: ${acc.error}`;
-        sub.style.color = 'var(--red)';
-      } else {
-        sub.textContent = '实时引擎配置、近期回复延迟与账户剩余额度';
-        sub.style.color = '';
-      }
-
-      if (metaStrip) {
-        const rawLabel = String(snapshot.activeModelLabel || '-').trim();
-        const labelMatch = rawLabel.match(/^(.*?)\s*\[([^\]]+)\]$/);
-        const engineName = labelMatch ? labelMatch[1].trim() : rawLabel;
-        const engineId = labelMatch ? labelMatch[2].trim() : '';
-
-        const poolReady = Number(snapshot.fastReplyPoolReady ?? 0);
-        const poolSize = Number(snapshot.fastReplyPoolSize ?? 0);
-        const poolDotCls = poolSize > 0 ? (poolReady >= poolSize ? 'ok' : 'warn') : '';
-
-        const lnActive = Boolean(snapshot.lateNightActive);
-        const updatedText = acc.error
-          ? '刷新异常'
-          : acc.fetchedAt
-            ? fmtTime(acc.fetchedAt)
-            : '待拉取';
-
-        metaStrip.innerHTML = `
-          <div class="runtime-cell">
-            <span class="runtime-cell-label">当前主引擎</span>
-            <span class="runtime-cell-val" title="${escapeHtml(rawLabel)}">
-              <span class="val-text">${escapeHtml(engineName)}</span>
-            </span>
-            ${engineId ? `<span class="runtime-cell-sub" title="${escapeHtml(engineId)}">${escapeHtml(engineId)}</span>` : ''}
-          </div>
-          <div class="runtime-cell">
-            <span class="runtime-cell-label">Antigravity 状态</span>
-            <span class="runtime-cell-val">
-              <span class="dot ${snapshot.agyHotMountEnabled ? 'ok' : ''}"></span>
-              <span class="val-text">${snapshot.agyHotMountEnabled ? '正常' : '异常'}</span>
-            </span>
-          </div>
-          <div class="runtime-cell">
-            <span class="runtime-cell-label">备用线程</span>
-            <span class="runtime-cell-val">
-              <span class="dot ${poolDotCls}"></span>
-              <span class="val-text">${poolSize-poolReady} / ${poolSize}</span>
-            </span>
-          </div>
-          <div class="runtime-cell">
-            <span class="runtime-cell-label">长期记忆</span>
-            <span class="runtime-cell-val">
-              <span class="dot ${snapshot.memoryEnabled ? 'ok' : ''}"></span>
-              <span class="val-text">${snapshot.memoryEnabled ? '开启' : '已暂停'}</span>
-            </span>
-          </div>
-          <div class="runtime-cell">
-            <span class="runtime-cell-label">深夜巡检</span>
-            <span class="runtime-cell-val ${lnActive ? 'is-active' : ''}">
-              <span class="dot ${lnActive ? 'ok' : ''}"></span>
-              <span class="val-text">${escapeHtml(snapshot.lateNightWindow || '未启用')}</span>
-            </span>
-          </div>
-          <div class="runtime-cell">
-            <span class="runtime-cell-label">更新时间</span>
-            <span class="runtime-cell-val ${acc.error ? 'is-err' : ''}">
-              <span class="val-text">${escapeHtml(updatedText)}</span>
-            </span>
-          </div>
-        `;
-      }
-
-      const cols = [];
-
-      // 1. 最近 10 次平均回复用时核心统计列（Decision 保持今日累计平均）
-      function recentWindowAvg(list) {
-        if (!Array.isArray(list)) return { avg: null, n: 0 };
-        const valid = list.filter(v => Number.isFinite(v) && v > 0).slice(-10);
-        if (!valid.length) return { avg: null, n: 0 };
-        const sum = valid.reduce((a, b) => a + b, 0);
-        return { avg: sum / valid.length, n: valid.length };
-      }
-
-      const totalRecent = recentWindowAvg(bot.recentReplyDurationsMs);
-      const agyRecent = recentWindowAvg(bot.recentAgyReplyDurationsMs);
-      const aisRecent = recentWindowAvg(bot.recentAiStudioReplyDurationsMs);
-      const dshRecent = recentWindowAvg(bot.recentDshReplyDurationsMs);
-      const decAvg = avgDuration(bot.decisionTotalDurationMs, bot.decisionDurationCount);
-
-      cols.push(`
-        <div class="telemetry-col">
-          <div class="telemetry-label">Gemini 最近 10 次平均回复用时</div>
-          <div class="telemetry-hero accent">${fmtDuration(totalRecent.avg)}</div>
-          <div class="telemetry-rows">
-            <div class="telemetry-kv"><span>DeepSeek 平均用时 (近 ${dshRecent.n} 次)</span><strong>${fmtDuration(dshRecent.avg)}</strong></div>
-            <div class="telemetry-kv"><span>Decision 今日平均耗时</span><strong>${fmtDuration(decAvg)}</strong></div>
-          </div>
-        </div>
-      `);
-
-      // 2. 账户剩余额度分组
-      for (const g of acc.groups || []) {
-        const rows = (g.buckets || []).map(b => {
-          const pct = Math.max(0, Math.min(100, Math.round((b.remainingFraction ?? 0) * 100)));
-          const cls = pct <= 10 ? 'err' : pct <= 30 ? 'warn' : '';
-          return `
-            <div style="margin-top:10px;">
-              <div class="telemetry-kv" style="font-size:var(--text-sm);">
-                <span>${escapeHtml(b.window === '5h' ? '5 小时剩余额度' : b.window === 'weekly' ? '每周剩余额度' : b.name)}</span>
-                <strong>${pct}%</strong>
-              </div>
-              <div class="quota-bar-bg"><div class="quota-bar-fill ${cls}" style="width:${pct}%"></div></div>
-              ${b.resetTime ? `<div class="subtext" style="margin-top:3px;font-size:var(--text-xs);">${escapeHtml(fmtResetTime(b.resetTime))}</div>` : ''}
-            </div>
-          `;
-        }).join('');
-        cols.push(`
-          <div class="telemetry-col">
-            <div class="telemetry-label">${escapeHtml(g.name)}</div>
-            ${rows}
-          </div>
-        `);
-      }
-
-      // 3. 今日消耗与 Token 统计（本地自然日 00:00 自动归零）
-      cols.push(`
-        <div class="telemetry-col">
-          <div class="telemetry-label">本机器人今日调用  ${bot.usageDate ? ` (${escapeHtml(bot.usageDate)})` : ''}</div>
-          <div class="telemetry-rows" style="margin-top:8px;">
-            <div class="telemetry-kv"><span>Antigravity</span><strong>${fmtNum(bot.agyCalls)} 次 | ${fmtNum(bot.agyTotalTokens)} tok</strong></div>
-            <div class="telemetry-kv"><span>DeepSeek Harness</span><strong>${fmtNum(bot.dshCalls)} 次 | ${fmtNum(bot.dshTotalTokens)} tok${bot.dshWorkbuddyCredits ? ` | ${bot.dshWorkbuddyCredits} cr` : ''}</strong></div>
-            <div class="telemetry-kv"><span>Decision</span><strong>${fmtNum(bot.decisionCalls)}/10,000 次 | ${fmtNum(bot.decisionInputTokens)} tok</strong></div>
-          </div>
-        </div>
-      `);
-
-      panel.innerHTML = cols.join('');
-    }
-
-    // --- Horizontal Centered-Focus Session Carousel Controller ---
-    let activeSessionChatId = null;
-    let sessionCarouselScrolling = false;
-    let sessionCarouselScrollTimer = null;
-    let sessionCarouselRafId = 0;
-    let sessionPendingRerender = false;
-    let sessionTargetIndex = null;
-    let lastAnnouncedChatId = null;
-    let sessionResizeTimer = null;
-
-    function getSessionSlides() {
-      const track = document.getElementById('session-grid');
-      if (!track) return [];
-      return Array.from(track.querySelectorAll('.session-slide'));
-    }
-
-    function findSessionSlideIndexByChatId(chatId) {
-      if (!chatId) return -1;
-      const slides = getSessionSlides();
-      return slides.findIndex(el => el.dataset.chatId === chatId);
-    }
-
-    function getCenteredSlideIndex() {
-      const track = document.getElementById('session-grid');
-      const slides = getSessionSlides();
-      if (!track || !slides.length) return -1;
-      if (track.clientWidth === 0) {
-        const idx = findSessionSlideIndexByChatId(activeSessionChatId);
-        return idx >= 0 ? idx : 0;
-      }
-      const trackRect = track.getBoundingClientRect();
-      const centerX = trackRect.left + trackRect.width / 2;
-      let bestIdx = 0;
-      let bestDist = Infinity;
-      slides.forEach((slide, idx) => {
-        const r = slide.getBoundingClientRect();
-        const dist = Math.abs(r.left + r.width / 2 - centerX);
-        if (dist < bestDist) {
-          bestDist = dist;
-          bestIdx = idx;
-        }
-      });
-      return bestIdx;
-    }
-
-    function updateSessionCarouselFocus(announce = false, explicitIndex = null) {
-      const slides = getSessionSlides();
-      const markersNav = document.getElementById('session-markers');
-      const controls = document.getElementById('session-carousel-controls');
-      const prevBtn = document.getElementById('btn-sess-prev');
-      const nextBtn = document.getElementById('btn-sess-next');
-      const statusEl = document.getElementById('session-carousel-status');
-
-      const hasMulti = slides.length > 1;
-      if (controls) controls.hidden = !hasMulti;
-      if (markersNav) markersNav.hidden = !hasMulti;
-
-      if (!slides.length) return;
-
-      let activeIdx = explicitIndex !== null ? explicitIndex : getCenteredSlideIndex();
-      activeIdx = Math.max(0, Math.min(slides.length - 1, activeIdx));
-      const activeSlide = slides[activeIdx];
-      activeSessionChatId = activeSlide.dataset.chatId || null;
-
-      slides.forEach((slide, idx) => {
-        slide.classList.toggle('is-focused', idx === activeIdx);
-      });
-
-      if (markersNav) {
-        markersNav.querySelectorAll('.carousel-marker').forEach((btn, idx) => {
-          btn.setAttribute('aria-current', idx === activeIdx ? 'true' : 'false');
-        });
-      }
-
-      if (prevBtn && nextBtn) {
-        const prevWasFocused = document.activeElement === prevBtn;
-        const nextWasFocused = document.activeElement === nextBtn;
-        prevBtn.disabled = activeIdx <= 0;
-        nextBtn.disabled = activeIdx >= slides.length - 1;
-        if (prevWasFocused && prevBtn.disabled && !nextBtn.disabled) nextBtn.focus({ preventScroll: true });
-        if (nextWasFocused && nextBtn.disabled && !prevBtn.disabled) prevBtn.focus({ preventScroll: true });
-      }
-
-      if (announce && statusEl && activeSessionChatId && activeSessionChatId !== lastAnnouncedChatId) {
-        lastAnnouncedChatId = activeSessionChatId;
-        const name = activeSlide.dataset.chatName || activeSessionChatId;
-        statusEl.textContent = `当前聚焦会话 ${activeIdx + 1} / ${slides.length}：${name}`;
-      }
-    }
-
-    function scrollToSessionIndex(index, smooth = true) {
-      const track = document.getElementById('session-grid');
-      const slides = getSessionSlides();
-      if (!track || !slides.length) return;
-      const clamped = Math.max(0, Math.min(slides.length - 1, index));
-      const slide = slides[clamped];
-      activeSessionChatId = slide.dataset.chatId || null;
-      sessionTargetIndex = clamped;
-      updateSessionCarouselFocus(false, clamped);
-
-      if (track.clientWidth === 0) return;
-      const targetLeft = Math.max(0, slide.offsetLeft - (track.clientWidth - slide.offsetWidth) / 2);
-      const prefersReduced = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-      const useSmooth = smooth && !prefersReduced;
-      if (useSmooth && Math.abs(track.scrollLeft - targetLeft) > 2) {
-        sessionCarouselScrolling = true;
-        track.scrollTo({ left: targetLeft, behavior: 'smooth' });
-        scheduleSessionScrollSettle();
-      } else {
-        track.classList.add('is-restoring');
-        track.scrollLeft = targetLeft;
-        sessionTargetIndex = null;
-        requestAnimationFrame(() => {
-          track.classList.remove('is-restoring');
-          updateSessionCarouselFocus(true, clamped);
-        });
-      }
-    }
-
-    function finishSessionCarouselScroll() {
-      sessionCarouselScrolling = false;
-      const settledIdx = sessionTargetIndex !== null ? getCenteredSlideIndex() : getCenteredSlideIndex();
-      sessionTargetIndex = null;
-      updateSessionCarouselFocus(true, settledIdx);
-      if (sessionPendingRerender) {
-        sessionPendingRerender = false;
-        renderSessions();
-      }
-    }
-
-    function scheduleSessionScrollSettle() {
-      if (sessionCarouselScrollTimer) clearTimeout(sessionCarouselScrollTimer);
-      sessionCarouselScrollTimer = setTimeout(finishSessionCarouselScroll, 180);
-    }
-
-    (function initSessionCarouselControls() {
-      const track = document.getElementById('session-grid');
-      const prevBtn = document.getElementById('btn-sess-prev');
-      const nextBtn = document.getElementById('btn-sess-next');
-      if (!track) return;
-
-      if (prevBtn) {
-        prevBtn.addEventListener('click', () => {
-          const base = sessionTargetIndex !== null ? sessionTargetIndex : getCenteredSlideIndex();
-          scrollToSessionIndex(base - 1, true);
-        });
-      }
-      if (nextBtn) {
-        nextBtn.addEventListener('click', () => {
-          const base = sessionTargetIndex !== null ? sessionTargetIndex : getCenteredSlideIndex();
-          scrollToSessionIndex(base + 1, true);
-        });
-      }
-
-      // Capture-phase click-to-focus on blurred side cards
-      track.addEventListener('click', (e) => {
-        const slide = e.target.closest('.session-slide');
-        if (!slide || !track.contains(slide)) return;
-        if (!slide.classList.contains('is-focused')) {
-          e.preventDefault();
-          e.stopPropagation();
-          scrollToSessionIndex(Number(slide.dataset.index || 0), true);
-        }
-      }, true);
-
-      // Track-level keyboard arrow navigation (never intercepts inputs/selects/buttons)
-      track.addEventListener('keydown', (e) => {
-        if (e.target !== track) return;
-        if (e.key === 'ArrowLeft') {
-          e.preventDefault();
-          const base = sessionTargetIndex !== null ? sessionTargetIndex : getCenteredSlideIndex();
-          scrollToSessionIndex(base - 1, true);
-        } else if (e.key === 'ArrowRight') {
-          e.preventDefault();
-          const base = sessionTargetIndex !== null ? sessionTargetIndex : getCenteredSlideIndex();
-          scrollToSessionIndex(base + 1, true);
-        }
-      });
-
-      // Live marker/focus sync throttled by rAF + settle detection
-      track.addEventListener('scroll', () => {
-        if (track.classList.contains('is-restoring') || track.clientWidth === 0) return;
-        sessionCarouselScrolling = true;
-        if (sessionTargetIndex === null && !sessionCarouselRafId) {
-          sessionCarouselRafId = requestAnimationFrame(() => {
-            sessionCarouselRafId = 0;
-            if (!track.classList.contains('is-restoring')) {
-              updateSessionCarouselFocus(false);
-            }
-          });
-        }
-        if (!('onscrollend' in window)) {
-          scheduleSessionScrollSettle();
-        }
-      }, { passive: true });
-
-      if ('onscrollend' in window) {
-        track.addEventListener('scrollend', () => {
-          if (track.classList.contains('is-restoring')) return;
-          if (sessionCarouselScrollTimer) clearTimeout(sessionCarouselScrollTimer);
-          finishSessionCarouselScroll();
-        });
-      }
-
-      window.addEventListener('resize', () => {
-        if (sessionResizeTimer) clearTimeout(sessionResizeTimer);
-        sessionResizeTimer = setTimeout(() => {
-          const pane = document.getElementById('tab-sessions');
-          if (!pane || !pane.classList.contains('active')) return;
-          const idx = findSessionSlideIndexByChatId(activeSessionChatId);
-          scrollToSessionIndex(idx >= 0 ? idx : 0, false);
-        }, 120);
-      });
-    })();
-
-    function renderSessions() {
-      const grid = document.getElementById('session-grid');
-      const markersNav = document.getElementById('session-markers');
-      const controls = document.getElementById('session-carousel-controls');
-      const countEl = document.getElementById('tab-sessions-count');
-      const totalCount = snapshot?.sessions?.length || 0;
-      if (countEl) countEl.textContent = String(totalCount);
-
-      if (sessionCarouselScrolling) {
-        sessionPendingRerender = true;
-        return;
-      }
-
-      if (!snapshot || !totalCount) {
-        grid.classList.add('is-empty');
-        grid.innerHTML = '<div class="card" style="width:100%;max-width:620px;margin:0;">暂无已解析的监听会话，请在 settings.json 中配置 watchChats。</div>';
-        if (markersNav) { markersNav.innerHTML = ''; markersNav.hidden = true; }
-        if (controls) controls.hidden = true;
-        activeSessionChatId = null;
-        return;
-      }
-      grid.classList.remove('is-empty');
-
-      // Ensure activeSessionChatId points to an existing session
-      if (!activeSessionChatId || !snapshot.sessions.some(s => s.chatId === activeSessionChatId)) {
-        activeSessionChatId = snapshot.sessions[0].chatId;
-      }
-
-      // Preserve horizontal scroll, draft inputs, focus, and 6h summary scroll positions across 1s countdown re-renders
-      const prevTrackLeft = grid.scrollLeft;
-      const draftMap = new Map();
-      grid.querySelectorAll('input[id^="send-"]').forEach(inp => {
-        if (inp.value) draftMap.set(inp.id, inp.value);
-      });
-      const activeId = document.activeElement && grid.contains(document.activeElement) ? document.activeElement.id : '';
-      const activeSelStart = activeId && typeof document.activeElement.selectionStart === 'number' ? document.activeElement.selectionStart : null;
-      const summaryScrollMap = new Map();
-      grid.querySelectorAll('.summary-band[data-chat-id]').forEach(box => {
-        if (box.scrollTop > 0) summaryScrollMap.set(box.dataset.chatId, box.scrollTop);
-      });
-
-      const compactionEnabled = currentSettings?.context?.enableCompaction !== false;
-      const maxComp = currentSettings?.context?.maxCompactionsBeforeReset ?? 3;
-      const maxTurns = currentSettings?.context?.maxTurnsBeforeCompact ?? 25;
-      const ctxWin = Number(currentSettings?.context?.contextWindowTokens) || 1000000;
-      const now = Date.now();
-
-      grid.innerHTML = snapshot.sessions.map((s, idx) => {
-        const cfg = snapshot.watchChats.find(c => c.chatId === s.chatId) || {};
-        const remainingSec = s.activeUntil && s.activeUntil > now
-          ? Math.ceil((s.activeUntil - now) / 1000)
-          : 0;
-        const maxChime = cfg.maxChimeInsPerWindow ?? 3;
-        const isPaused = cfg.enabled === false;
-        const idleMin = cfg.idleResetMinutes ?? currentSettings?.context?.idleResetMinutes ?? 0;
-        const idleMinTok = cfg.idleResetMinInputTokens ?? currentSettings?.context?.idleResetMinInputTokens ?? 122918;
-        const idleMinPct = ((idleMinTok / ctxWin) * 100).toFixed(1);
-        const threadModel = cfg.modelOverride || '';
-        const parsedThread = threadModel ? parseAgyModelId(threadModel) : { baseId: '', effort: '' };
-        const groupedModels = getGroupedAgyModels();
-        const threadGroup = parsedThread.baseId ? groupedModels.find(g => g.baseId === parsedThread.baseId) : null;
-        const threadEfforts = threadGroup ? threadGroup.efforts : (parsedThread.effort ? [parsedThread.effort] : []);
-        const activeThreadEffort = parsedThread.effort || cfg.effortOverride || (threadEfforts.includes('low') ? 'low' : threadEfforts[0] || '');
-        const modelOpts = [
-          `<option value="" ${!parsedThread.baseId ? 'selected' : ''}>跟随全局 (${escapeHtml(snapshot.agyModel || '默认')})</option>`,
-          ...groupedModels.map(g => `<option value="${escapeHtml(g.baseId)}" ${parsedThread.baseId === g.baseId ? 'selected' : ''}>${escapeHtml(g.label)} (${escapeHtml(g.baseId)})</option>`),
-          ...(parsedThread.baseId && !threadGroup ? [`<option value="${escapeHtml(parsedThread.baseId)}" selected>${escapeHtml(parsedThread.baseId)} (当前)</option>`] : [])
-        ].join('');
-        const effortOpts = threadEfforts.map(e =>
-          `<option value="${e}" ${activeThreadEffort === e ? 'selected' : ''}>${AGY_EFFORT_LABELS[e] || e}</option>`
-        ).join('');
-
-        const sessionAvgMs = s.avgReplyDurationMs ?? avgDuration(s.totalReplyDurationMs, s.replyDurationCount);
-        const typeLabel = s.type === 'group' ? '群聊' : '私聊';
-        const threadMeta = [];
-
-        const statusClass = isPaused ? 'paused' : s.busy ? 'busy' : '';
-        const statusText = isPaused ? '已暂停' : s.busy ? '正在生成回复' : '正常';
-        const isFocused = s.chatId === activeSessionChatId;
-
-        return `
-          <div class="session-slide ${isFocused ? 'is-focused' : ''}" role="group" aria-roledescription="slide" aria-label="${idx + 1} / ${totalCount}：${escapeHtml(s.chatName)}" data-chat-id="${escapeHtml(s.chatId)}" data-chat-name="${escapeHtml(s.chatName)}" data-index="${idx}">
-            <article class="session-card ${isPaused ? 'paused' : ''}">
-              <div class="session-card-split">
-                <div class="session-col-main">
-                  <div class="session-head">
-                    <div style="min-width:0;">
-                      <h3 class="session-title">${escapeHtml(s.chatName)}</h3>
-                      <div class="subtext mono">${escapeHtml(s.chatId)}</div>
-                    </div>
-                    <div class="session-status ${statusClass}">
-                      <span class="dot ${isPaused ? 'warn' : s.busy ? '' : 'ok'}" style="${s.busy ? 'background:var(--blue);' : ''}"></span>
-                      <span>${statusText}</span>
-                    </div>
-                  </div>
-
-
-                  <div class="meta-line">
-                    ${s.pendingShiftNotice ? `<span style="color:var(--amber);font-weight:600;">待首条消息表明替班</span>` : ''}
-                  </div>
-
-                  <div class="control-row">
-                    <span>本线程模型</span>
-                    <div class="model-override-controls">
-                      <select aria-label="为 ${escapeHtml(s.chatName)} 选择基座模型" onchange="setThreadModelBase('${encodeURIComponent(s.chatId)}', this.value)">
-                        ${modelOpts}
-                      </select>
-                      ${parsedThread.baseId && threadEfforts.length > 0 ? `
-                        <select class="thread-effort-select" aria-label="为 ${escapeHtml(s.chatName)} 选择思考强度" onchange="setThreadModelEffort('${encodeURIComponent(s.chatId)}', '${escapeHtml(parsedThread.baseId)}', this.value)">
-                          ${effortOpts}
-                        </select>
-                      ` : ''}
-                    </div>
-                  </div>
-
-                  ${s.type === 'group' ? `
-                    <div class="inset-band ${remainingSec > 0 ? 'active' : ''}">
-                      <span>${remainingSec > 0 ? `活跃互动窗口剩余 <strong>${remainingSec} s</strong>（巡检已暂停）` : '休眠巡检中（等待群友 @ 或巡检触发）'}</span>
-                      <span>窗口插话: <strong>${s.chimeInCount} / ${maxChime}</strong></span>
-                    </div>
-                  ` : ''}
-
-                  <div class="metric-strip">
-                    <div class="metric-cell">
-                      <div class="label">平均用时</div>
-                      <div class="val accent">${fmtDuration(sessionAvgMs)}</div>
-                    </div>
-                    <div class="metric-cell">
-                      <div class="label">上次用时</div>
-                      <div class="val">${fmtDuration(s.lastReplyDurationMs)}</div>
-                    </div>
-                    <div class="metric-cell">
-                      <div class="label">上下文占用</div>
-                      <div class="val">${fmtContextRatio(s.lastInputTokens)}</div>
-                    </div>
-                    <div class="metric-cell">
-                      <div class="label">当前轮数</div>
-                      <div class="val">${compactionEnabled ? `${s.turnCount} / ${maxTurns}` : s.turnCount}</div>
-                    </div>
-                    <div class="metric-cell">
-                      <div class="label">累计回复</div>
-                      <div class="val">${s.totalReplies}</div>
-                    </div>
-                    <div class="metric-cell">
-                      <div class="label">压缩次数</div>
-                      <div class="val">${compactionEnabled ? `${s.compactionCount} / ${maxComp}` : '已禁用'}</div>
-                    </div>
-                  </div>
-
-                  <div class="meta-line">
-                    <span>字符: ${fmtNum(s.charCount)}</span>
-                    <span>上次回复: ${fmtTime(s.lastReplyAt)}</span>
-                    <span>空闲换新: ${idleMin > 0 ? `${idleMin} 分钟 (占用 > ${idleMinPct}%)` : '关闭'}</span>
-                  </div>
-
-                  <div class="card-actions">
-                    <button type="button" class="compact" onclick="toggleChat('${encodeURIComponent(s.chatId)}', ${isPaused ? 'true' : 'false'})">${isPaused ? '恢复监听' : '暂停线程'}</button>
-                    <button type="button" class="compact" onclick="compactChat('${encodeURIComponent(s.chatId)}')" ${!compactionEnabled || isPaused || s.busy || (!s.conversationId && !s.dshSessionId && !s.aiStudioInteractionId) ? 'disabled' : ''} title="${!compactionEnabled ? '已在设置中禁用上下文压缩' : ''}">手动压缩</button>
-                    <button type="button" class="compact" onclick="rotateChat('${encodeURIComponent(s.chatId)}')" ${isPaused || s.busy ? 'disabled' : ''}>总结换新</button>
-                    <button type="button" class="danger compact" onclick="removeChat('${encodeURIComponent(s.chatId)}', '${escapeHtml(s.chatName)}')">移除</button>
-                  </div>
-
-                  <div class="send-row">
-                    <input type="text" id="send-${escapeHtml(s.chatId)}" aria-label="向 ${escapeHtml(s.chatName)} 发送测试消息" placeholder="以猫猫身份手动发送测试消息..." />
-                    <button type="button" class="compact" onclick="sendManual('${encodeURIComponent(s.chatId)}', '${escapeHtml(s.chatId)}')">发送</button>
-                  </div>
-                </div>
-
-                <aside class="session-col-summary" aria-label="${escapeHtml(s.chatName)} 最近 6 小时总结">
-                  <div class="summary-pane-head">
-                    <span class="summary-pane-title">最近 6 小时总结</span>
-                    <span class="summary-pane-time">${s.lastSummary ? fmtTime(s.lastSummaryAt) : '暂无'}</span>
-                  </div>
-                  <div class="summary-band" data-chat-id="${escapeHtml(s.chatId)}">${s.lastSummary ? escapeHtml(s.lastSummary) : '<span class="summary-empty">暂无最近 6 小时总结，触发轮换或点击「总结换新」后将展示在此处。</span>'}</div>
-                </aside>
-              </div>
-            </article>
-          </div>
-        `;
-      }).join('');
-
-      // Render quick-jump marker buttons
-      if (markersNav) {
-        markersNav.innerHTML = snapshot.sessions.map((s, idx) => {
-          const cfg = snapshot.watchChats.find(c => c.chatId === s.chatId) || {};
-          const isPaused = cfg.enabled === false;
-          const dotCls = isPaused ? 'warn' : s.busy ? '' : 'ok';
-          const dotStyle = s.busy ? 'background:var(--blue);' : '';
-          const isCurrent = s.chatId === activeSessionChatId;
-          return `
-            <button type="button" class="carousel-marker" data-index="${idx}" aria-current="${isCurrent ? 'true' : 'false'}" onclick="scrollToSessionIndex(${idx}, true)" title="切换到 ${escapeHtml(s.chatName)}">
-              <span class="dot ${dotCls}" style="${dotStyle}"></span>
-              <span class="marker-name">${escapeHtml(s.chatName)}</span>
-              <span class="marker-idx">${idx + 1}/${totalCount}</span>
-            </button>
-          `;
-        }).join('');
-      }
-
-      // Restore draft values, focus, and summary scroll positions
-      draftMap.forEach((val, id) => {
-        const inp = document.getElementById(id);
-        if (inp) inp.value = val;
-      });
-      summaryScrollMap.forEach((top, cid) => {
-        const box = Array.from(grid.querySelectorAll('.summary-band[data-chat-id]')).find(b => b.dataset.chatId === cid);
-        if (box) box.scrollTop = top;
-      });
-
-      const activeIdx = findSessionSlideIndexByChatId(activeSessionChatId);
-      grid.classList.add('is-restoring');
-      if (grid.clientWidth > 0 && activeIdx >= 0) {
-        const slide = grid.querySelectorAll('.session-slide')[activeIdx];
-        const centeredLeft = Math.max(0, slide.offsetLeft - (grid.clientWidth - slide.offsetWidth) / 2);
-        grid.scrollLeft = centeredLeft;
-      }
-      updateSessionCarouselFocus(false, activeIdx >= 0 ? activeIdx : 0);
-      requestAnimationFrame(() => {
-        grid.classList.remove('is-restoring');
-      });
-
-      if (activeId) {
-        const target = document.getElementById(activeId);
-        if (target) {
-          target.focus({ preventScroll: true });
-          if (activeSelStart !== null && typeof target.setSelectionRange === 'function') {
-            try { target.setSelectionRange(activeSelStart, activeSelStart); } catch {}
-          }
-        }
-      }
-    }
-
-    function renderAlertsAndApprovals() {
-      if (!snapshot) return;
-      const alerts = snapshot.securityAlerts || [];
-      const alertsCard = document.getElementById('alerts-card');
-      const alertsList = document.getElementById('alerts-list');
-      if (!alerts.length) {
-        alertsCard.style.display = 'none';
-      } else {
-        alertsCard.style.display = 'block';
-        const kindLabel = (k) => {
-          if (k === 'executable_blocked') return '可执行文件拦截';
-          if (k === 'unsafe_link_blocked') return '外链安全拦截';
-          return '触碰权限墙';
-        };
-        alertsList.innerHTML = alerts.slice(0, 15).map(a => `
-          <div class="passkey-item" style="border-color:var(--red-border);">
-            <div>
-              <span class="log-tag error" style="margin-right:6px;">${kindLabel(a.kind)}</span>
-              ${a.chatName ? `<strong style="margin-right:6px;">[${escapeHtml(a.chatName)}]</strong>` : ''}
-              <span>${escapeHtml(a.message)}</span>
-              ${a.detail ? `<div class="subtext" style="margin-top:3px;">${escapeHtml(a.detail)}</div>` : ''}
-            </div>
-            <span class="subtext" style="flex-shrink:0;">${fmtTime(a.timestamp)}</span>
-          </div>
-        `).join('');
-      }
-    }
-
-    function renderLogItems(container, list, options = {}) {
-      if (!container) return;
-      const id = container.id;
-      const state = logScrollState[id];
-      const prevTop = container.scrollTop;
-      const isVisible = container.clientHeight > 0;
-
-      if (!list.length) {
-        container.innerHTML = '<div style="padding:14px;color:var(--muted);">暂无日志记录</div>';
-        if (state) {
-          state.stickToBottom = true;
-          state.unread = 0;
-          updateLogJumpBtn(id);
-        }
-        return;
-      }
-
-      const items = options.reverse ? list.slice().reverse() : list;
-      container.innerHTML = items.map(e => {
-        const dur = e.detail && typeof e.detail.durationSec === 'number'
-          ? ` (${e.detail.durationSec.toFixed(2)} s)`
-          : '';
-        return `
-          <div class="log-item">
-            <span class="log-time">${fmtTime(e.timestamp)}</span>
-            <span class="log-tag ${e.level}">${e.level}</span>
-            ${e.chatName ? `<span class="log-chat">[${escapeHtml(e.chatName)}]</span>` : ''}
-            <span class="log-msg">${escapeHtml(String(e.summary || '').replace(/\s*\u00b7\s*/g, ' | '))}${dur ? `<span class="subtext" style="margin-left:6px;color:var(--accent);font-weight:600;">${dur}</span>` : ''}</span>
-          </div>
-        `;
-      }).join('');
-
-      if (!state || options.reverse) return;
-      if (options.forceBottom) {
-        state.stickToBottom = true;
-        state.unread = 0;
-        if (isVisible) {
-          scrollLogToBottom(id, true);
-        } else {
-          updateLogJumpBtn(id);
-        }
-        return;
-      }
-      if (state.stickToBottom) {
-        if (isVisible) {
-          scrollLogToBottom(id, true);
-        } else {
-          updateLogJumpBtn(id);
-        }
-      } else {
-        if (isVisible) {
-          state.programmatic = true;
-          container.scrollTop = prevTop;
-          requestAnimationFrame(() => { state.programmatic = false; });
-        }
-        if (options.addedCount) state.unread += options.addedCount;
-        updateLogJumpBtn(id);
-      }
-    }
-
-    function renderLogs(options = {}) {
-      const filter = document.getElementById('log-filter').value;
-      const filtered = logs.filter(e => {
-        if (filter === 'all') return true;
-        if (filter === 'error') return e.level === 'error' || e.level === 'warn';
-        return e.level === filter;
-      });
-      renderLogItems(document.getElementById('full-logs'), filtered, options);
-      renderLogItems(document.getElementById('mini-logs'), logs.slice(-50), { reverse: true });
-    }
-
-    function syncCompactionInputsState() {
-      const enabled = document.getElementById('ctx-enable-compaction')?.checked !== false;
-      ['ctx-max-turns', 'ctx-max-chars', 'ctx-max-comp'].forEach((id) => {
-        const el = document.getElementById(id);
-        if (el) el.disabled = !enabled;
-      });
-    }
-    document.getElementById('ctx-enable-compaction')?.addEventListener('change', syncCompactionInputsState);
-
-    function syncDecisionFormFromSettings(settings) {
-      const agy = settings?.agy || {};
-      document.getElementById('agy-model-custom').value = '';
-      renderAgyModelOptions(agy.model || 'gemini-helium-low', agy.effort || 'low');
-      document.getElementById('agy-print-timeout').value = String(agy.printTimeoutSeconds ?? 90);
-      document.getElementById('agy-dec-timeout').value = String(agy.decisionTimeoutSeconds ?? 30);
-      document.getElementById('agy-bin-path').value = agy.binPath || '';
-      document.getElementById('agy-sandbox-dir').value = agy.sandboxDir || '.agy-sandbox';
-      document.getElementById('agy-sandbox').checked = agy.sandbox !== false;
-      document.getElementById('agy-disable-term').checked = agy.disableTerminal !== false;
-      document.getElementById('agy-disable-slash').checked = agy.disableSlashCommands !== false;
-      document.getElementById('agy-hot-mount').checked = agy.hotMount !== false;
-      document.getElementById('agy-shared-server').checked = agy.useSharedServer !== false;
-      document.getElementById('agy-mcp-allow').value = (agy.allowedMcpTools || []).join('\n');
-      document.getElementById('agy-mcp-deny').value = (agy.deniedMcpTools || []).join('\n');
-
-      const d = settings?.decision || {};
-      document.getElementById('dec-provider').value = d.provider || 'gemini-decision';
-      document.getElementById('dec-apikey').value = d.apiKey || '';
-      document.getElementById('dec-model').value = d.model || 'gemini-decision-1';
-      document.getElementById('dec-proxy').value = d.proxyUrl || '';
-      document.getElementById('dec-chime-th').value = String(d.chimeInThreshold ?? 0.6);
-      document.getElementById('dec-search-th').value = String(d.webSearchThreshold ?? 0.65);
-      document.getElementById('dec-test-timeout').value = String(d.testTimeoutMs ?? 5000);
-      document.getElementById('dec-enable-search').checked = d.enableWebSearchDecision !== false;
-      document.getElementById('dec-fallback-agy').checked = d.fallbackToAgy !== false;
-      const decIncImgEl = document.getElementById('dec-include-images');
-      if (decIncImgEl) decIncImgEl.checked = d.includeImages === true;
-
-      const a = settings?.aiStudio || {};
-      document.getElementById('ais-model').value = a.model || 'gemini-4-hydrogen';
-      document.getElementById('ais-thinking').value = a.thinkingLevel || 'low';
-      document.getElementById('ais-timeout').value = String(a.timeoutSeconds ?? 60);
-      document.getElementById('ais-enabled').checked = a.enabled !== false;
-      document.getElementById('ais-apikey').value = a.apiKey || '';
-      document.getElementById('ais-proxy').value = a.proxyUrl || '';
-
-      const dsh = settings?.dshFallback || {};
-      document.getElementById('dsh-enabled').checked = Boolean(dsh.enabled);
-      document.getElementById('dsh-auto-failover').checked = dsh.autoFailoverOnExhausted !== false;
-      document.getElementById('dsh-auto-recover').checked = Boolean(dsh.autoRecoverToAgy);
-      document.getElementById('dsh-provider').value = dsh.provider || 'workbuddy';
-      document.getElementById('dsh-model').value = dsh.model || 'deepseek-v4.1-flash';
-      document.getElementById('dsh-effort').value = dsh.effort || 'low';
-      document.getElementById('dsh-display-name').value = dsh.displayName || '';
-      document.getElementById('dsh-timeout').value = String(dsh.timeoutSeconds ?? 90);
-      document.getElementById('dsh-bin-path').value = dsh.dshBinPath || '';
-      document.getElementById('dsh-plugin-path').value = dsh.workbuddyPluginPath || '';
-
-      const ctx = settings?.context || {};
-      document.getElementById('ctx-enable-compaction').checked = ctx.enableCompaction !== false;
-      document.getElementById('ctx-max-turns').value = String(ctx.maxTurnsBeforeCompact ?? 25);
-      document.getElementById('ctx-max-chars').value = String(ctx.maxCharsBeforeCompact ?? 30000);
-      document.getElementById('ctx-max-comp').value = String(ctx.maxCompactionsBeforeReset ?? 3);
-      syncCompactionInputsState();
-      document.getElementById('ctx-summary-h').value = String(ctx.summaryLookbackHours ?? 6);
-      document.getElementById('ctx-retain-h').value = String(ctx.historyRetentionHours ?? 24);
-      document.getElementById('ctx-idle-min').value = String(ctx.idleResetMinutes ?? 0);
-      document.getElementById('ctx-idle-tok').value = String(ctx.idleResetMinInputTokens ?? 122918);
-      document.getElementById('ctx-window').value = String(ctx.contextWindowTokens ?? 1000000);
-      document.getElementById('ctx-mention-bg').value = String(ctx.mentionContextMessages ?? 8);
-      document.getElementById('ctx-group-bg').value = String(ctx.groupBackgroundMessages ?? 6);
-      document.getElementById('ctx-quote-enabled').checked = ctx.enableQuoteContext !== false;
-      document.getElementById('ctx-quote-before').value = String(ctx.quoteContextBefore ?? 5);
-      document.getElementById('ctx-quote-after').value = String(ctx.quoteContextAfter ?? 5);
-      document.getElementById('ctx-periodic-max').value = String(ctx.periodicBufferMaxMessages ?? 30);
-      document.getElementById('ctx-queued-max').value = String(ctx.queuedMergeMaxMessages ?? 12);
-      document.getElementById('ctx-summary-max').value = String(ctx.summaryMaxMessages ?? 150);
-      document.getElementById('ctx-direct-fast-bg').value = String(ctx.fastReplyDirectContextMessages ?? 6);
-
-      const ln = settings?.lateNight || {};
-      document.getElementById('ln-enabled').checked = ln.enabled !== false;
-      document.getElementById('ln-start').value = ln.startTime || '00:45';
-      document.getElementById('ln-end').value = ln.endTime || '06:00';
-      document.getElementById('ln-interval').value = String(ln.intervalSeconds ?? 10);
-      document.getElementById('ln-threshold').value = String(ln.chimeInThreshold ?? 0.55);
-
-      const pc = settings?.periodicChimeIn || {};
-      document.getElementById('pc-enabled').checked = pc.enabled !== false;
-      document.getElementById('pc-interval').value = String(pc.intervalSeconds ?? 30);
-      document.getElementById('pc-threshold').value = String(pc.threshold ?? 0.65);
-
-      const q = settings?.quota || {};
-      document.getElementById('quota-interval').value = String(q.pollIntervalSeconds ?? 300);
-      const qExEl = document.getElementById('quota-exhausted-th');
-      if (qExEl) qExEl.value = String(q.exhaustedThreshold ?? 0.001);
-
-      const conc = settings?.concurrency || {};
-      document.getElementById('conc-enabled').checked = conc.enabled !== false;
-      document.getElementById('conc-quote-busy').checked = conc.quoteWhenBusy !== false;
-      document.getElementById('conc-sync-main').checked = conc.syncFastReplyToMain !== false;
-      document.getElementById('conc-pool-size').value = String(conc.fastReplyPoolSize ?? 1);
-      document.getElementById('conc-stale-sec').value = String(conc.staleQueueTimeoutSeconds ?? 20);
-      document.getElementById('conc-stale-msgs').value = String(conc.staleQueueMinNewMessages ?? 5);
-
-      const mem = settings?.memory || {};
-      document.getElementById('mem-enabled').checked = mem.enabled === true;
-      document.getElementById('mem-daily-organize').checked = mem.dailyOrganizeEnabled !== false;
-      document.getElementById('mem-scan-interval').value = String(mem.scanIntervalSeconds ?? 120);
-      document.getElementById('mem-secondary-threshold').value = String(mem.secondaryMemorizeThreshold ?? 0.43);
-      document.getElementById('mem-threshold').value = String(mem.memorizeThreshold ?? 0.67);
-      document.getElementById('mem-secondary-ttl-hours').value = String(mem.secondaryTtlHours ?? 72);
-      document.getElementById('mem-max-chat').value = String(mem.maxEntriesPerChat ?? 100);
-      document.getElementById('mem-max-global').value = String(mem.maxGlobalEntries ?? 100);
-      document.getElementById('mem-core-inject').value = String(mem.coreInjectCount ?? 10);
-      document.getElementById('mem-recall-k').value = String(mem.recallTopK ?? 4);
-      document.getElementById('mem-provider').value = mem.autoExtractProvider || 'aistudio_first';
-
-      const wx = settings?.wx || {};
-      document.getElementById('wx-bin-path').value = wx.binPath || '';
-      document.getElementById('wx-server-url').value = wx.serverUrl || '';
-      document.getElementById('wx-account').value = wx.account || '';
-      document.getElementById('wx-reconnect').value = String(wx.reconnectDelayMs ?? 3000);
-      document.getElementById('wx-send-wait').value = String(wx.sendWaitSeconds ?? 30);
-
-      const wu = settings?.webUi || {};
-      const au = wu.auth || {};
-      document.getElementById('webui-host').value = wu.host || '127.0.0.1';
-      document.getElementById('webui-port').value = String(wu.port ?? 3721);
-      document.getElementById('auth-ttl').value = String(au.tokenTtlSeconds ?? 10800);
-      document.getElementById('auth-enabled').checked = au.enabled !== false;
-      document.getElementById('auth-bypass-local').checked = au.bypassLocal !== false;
-      document.getElementById('auth-passkey-2fa').checked = au.requirePasskey2FA !== false;
-
-      const bot = settings?.bot || {};
-      document.getElementById('bot-max-logs').value = String(bot.maxLogEntries ?? 300);
-      document.getElementById('bot-autostart').checked = bot.autoStart !== false;
-
-      const m = settings?.media || {};
-      document.getElementById('media-enabled').checked = m.enabled !== false;
-      document.getElementById('media-stickers').checked = m.enableStickers !== false;
-      document.getElementById('media-images').checked = m.enableImages !== false;
-      document.getElementById('media-voice').checked = m.enableVoice !== false;
-      document.getElementById('media-files').checked = m.enableFiles !== false;
-      document.getElementById('media-ffmpeg').value = m.ffmpegPath || '';
-      document.getElementById('media-wait').value = String(m.downloadWaitSeconds ?? 20);
-      document.getElementById('media-cache').value = String(m.maxCacheFiles ?? 100);
-      const mRetEl = document.getElementById('media-retention-days');
-      if (mRetEl) mRetEl.value = String(m.cacheRetentionDays ?? 14);
-
-      const ls = settings?.linkSafety || {};
-      const lsEnabled = document.getElementById('link-safety-enabled');
-      if (lsEnabled) lsEnabled.checked = ls.enabled !== false;
-      const lsCurl = document.getElementById('link-curl-timeout');
-      if (lsCurl) lsCurl.value = String(ls.curlTimeoutSeconds ?? 8);
-      const lsProv = document.getElementById('link-scanner-provider');
-      if (lsProv) lsProv.value = ls.scannerProvider || 'none';
-      const lsScanT = document.getElementById('link-scanner-timeout');
-      if (lsScanT) lsScanT.value = String(ls.scannerTimeoutSeconds ?? 15);
-      const lsProxy = document.getElementById('link-proxy');
-      if (lsProxy) lsProxy.value = ls.proxyUrl || '';
-      const lsGsb = document.getElementById('link-gsb-key');
-      if (lsGsb) lsGsb.value = ls.googleSafeBrowsingApiKey || '';
-      const lsCfAcc = document.getElementById('link-cf-account');
-      if (lsCfAcc) lsCfAcc.value = ls.cloudflareAccountId || '';
-      const lsCfTok = document.getElementById('link-cf-token');
-      if (lsCfTok) lsCfTok.value = ls.cloudflareApiToken || '';
-      const lsCfVis = document.getElementById('link-cf-vis');
-      if (lsCfVis) lsCfVis.value = ls.cloudflareVisibility || 'public';
-      syncLinkScannerFields();
-
-      initThresholdDraftsFromSettings(settings);
-      window.renderChatThresholdEditor();
-      window.populateMemberGroupSelect();
-    }
-
-    function parseLines(id) {
-      return document.getElementById(id).value
-        .split(/\r?\n/)
-        .map(s => s.trim())
-        .filter(Boolean);
-    }
-
-    function numOr(id, fallback) {
-      const v = Number(document.getElementById(id).value);
-      return Number.isFinite(v) ? v : fallback;
-    }
-
-    window.saveVisualSettings = async function(successMsg) {
-      try {
-        const base = JSON.parse(JSON.stringify(currentSettings || {}));
-        const customModel = document.getElementById('agy-model-custom').value.trim();
-        const selectedBase = document.getElementById('agy-model-select').value || 'gemini-helium';
-        const effWrap = document.getElementById('agy-effort-wrap');
-        const selectedEffort = effWrap && effWrap.style.display !== 'none'
-          ? (document.getElementById('agy-effort').value || 'low')
-          : '';
-        let chosenModel = '';
-        let chosenEffort = selectedEffort || base.agy?.effort || 'low';
-        if (customModel) {
-          chosenModel = customModel;
-          const p = parseAgyModelId(customModel);
-          if (p.effort) chosenEffort = p.effort;
-        } else {
-          chosenModel = selectedEffort ? `${selectedBase}-${selectedEffort}` : selectedBase;
-        }
-
-        base.agy = {
-          ...(base.agy || {}),
-          binPath: document.getElementById('agy-bin-path').value.trim(),
-          model: chosenModel,
-          effort: chosenEffort,
-          sandbox: document.getElementById('agy-sandbox').checked,
-          sandboxDir: document.getElementById('agy-sandbox-dir').value.trim() || '.agy-sandbox',
-          disableTerminal: document.getElementById('agy-disable-term').checked,
-          disableSlashCommands: document.getElementById('agy-disable-slash').checked,
-          hotMount: document.getElementById('agy-hot-mount').checked,
-          useSharedServer: document.getElementById('agy-shared-server').checked,
-          printTimeoutSeconds: numOr('agy-print-timeout', 90),
-          decisionTimeoutSeconds: numOr('agy-dec-timeout', 30),
-          allowedMcpTools: parseLines('agy-mcp-allow'),
-          deniedMcpTools: parseLines('agy-mcp-deny'),
-        };
-
-        base.decision = {
-          ...(base.decision || {}),
-          provider: document.getElementById('dec-provider').value,
-          apiKey: document.getElementById('dec-apikey').value.trim(),
-          model: document.getElementById('dec-model').value.trim() || 'gemini-decision-1',
-          proxyUrl: document.getElementById('dec-proxy').value.trim(),
-          testTimeoutMs: numOr('dec-test-timeout', 5000),
-          chimeInThreshold: numOr('dec-chime-th', 0.6),
-          webSearchThreshold: numOr('dec-search-th', 0.65),
-          enableWebSearchDecision: document.getElementById('dec-enable-search').checked,
-          fallbackToAgy: document.getElementById('dec-fallback-agy').checked,
-          includeImages: Boolean(document.getElementById('dec-include-images')?.checked),
-        };
-
-        const aisModel = document.getElementById('ais-model').value.trim() || 'gemini-4-hydrogen';
-        base.aiStudio = {
-          ...(base.aiStudio || {}),
-          enabled: document.getElementById('ais-enabled').checked,
-          model: aisModel,
-          thinkingLevel: document.getElementById('ais-thinking').value,
-          apiKey: document.getElementById('ais-apikey').value.trim(),
-          proxyUrl: document.getElementById('ais-proxy').value.trim(),
-          timeoutSeconds: numOr('ais-timeout', 60),
-          displayName: `${aisModel} (AI Studio)`,
-        };
-
-        base.dshFallback = {
-          ...(base.dshFallback || {}),
-          enabled: document.getElementById('dsh-enabled').checked,
-          autoFailoverOnExhausted: document.getElementById('dsh-auto-failover').checked,
-          autoRecoverToAgy: document.getElementById('dsh-auto-recover').checked,
-          provider: document.getElementById('dsh-provider').value.trim() || 'workbuddy',
-          model: document.getElementById('dsh-model').value.trim() || 'deepseek-v4.1-flash',
-          effort: document.getElementById('dsh-effort').value.trim(),
-          displayName: document.getElementById('dsh-display-name').value.trim() || 'DeepSeek-V4.1-Flash (WorkBuddy)',
-          timeoutSeconds: numOr('dsh-timeout', 90),
-          dshBinPath: document.getElementById('dsh-bin-path').value.trim(),
-          workbuddyPluginPath: document.getElementById('dsh-plugin-path').value.trim(),
-        };
-
-        base.context = {
-          ...(base.context || {}),
-          enableCompaction: document.getElementById('ctx-enable-compaction').checked,
-          maxTurnsBeforeCompact: numOr('ctx-max-turns', 25),
-          maxCharsBeforeCompact: numOr('ctx-max-chars', 30000),
-          maxCompactionsBeforeReset: numOr('ctx-max-comp', 3),
-          summaryLookbackHours: numOr('ctx-summary-h', 6),
-          historyRetentionHours: numOr('ctx-retain-h', 24),
-          idleResetMinutes: numOr('ctx-idle-min', 30),
-          idleResetMinInputTokens: numOr('ctx-idle-tok', 122918),
-          contextWindowTokens: numOr('ctx-window', 1000000),
-          mentionContextMessages: Math.max(0, Math.floor(numOr('ctx-mention-bg', 8))),
-          groupBackgroundMessages: Math.max(0, Math.floor(numOr('ctx-group-bg', 6))),
-          enableQuoteContext: document.getElementById('ctx-quote-enabled').checked,
-          quoteContextBefore: Math.max(0, Math.floor(numOr('ctx-quote-before', 5))),
-          quoteContextAfter: Math.max(0, Math.floor(numOr('ctx-quote-after', 5))),
-          periodicBufferMaxMessages: Math.max(1, Math.floor(numOr('ctx-periodic-max', 30))),
-          queuedMergeMaxMessages: Math.max(1, Math.floor(numOr('ctx-queued-max', 12))),
-          summaryMaxMessages: Math.max(10, Math.floor(numOr('ctx-summary-max', 150))),
-          fastReplyDirectContextMessages: Math.max(0, Math.floor(numOr('ctx-direct-fast-bg', 6))),
-        };
-
-        base.lateNight = {
-          ...(base.lateNight || {}),
-          enabled: document.getElementById('ln-enabled').checked,
-          startTime: document.getElementById('ln-start').value.trim() || '00:45',
-          endTime: document.getElementById('ln-end').value.trim() || '06:00',
-          intervalSeconds: numOr('ln-interval', 10),
-          chimeInThreshold: numOr('ln-threshold', 0.55),
-        };
-        delete base.lateNight.debounceMs;
-
-        base.periodicChimeIn = {
-          ...(base.periodicChimeIn || {}),
-          enabled: document.getElementById('pc-enabled').checked,
-          intervalSeconds: numOr('pc-interval', 30),
-          threshold: numOr('pc-threshold', 0.65),
-        };
-
-        base.quota = {
-          ...(base.quota || {}),
-          pollIntervalSeconds: numOr('quota-interval', 300),
-          exhaustedThreshold: numOr('quota-exhausted-th', 0.001),
-        };
-
-        base.concurrency = {
-          ...(base.concurrency || {}),
-          enabled: document.getElementById('conc-enabled').checked,
-          fastReplyPoolSize: Math.max(0, Math.min(4, Math.floor(numOr('conc-pool-size', 1)))),
-          staleQueueTimeoutSeconds: Math.max(0, numOr('conc-stale-sec', 20)),
-          staleQueueMinNewMessages: Math.max(0, Math.floor(numOr('conc-stale-msgs', 5))),
-          quoteWhenBusy: document.getElementById('conc-quote-busy').checked,
-          syncFastReplyToMain: document.getElementById('conc-sync-main').checked,
-        };
-
-        const memHighThreshold = numOr('mem-threshold', 0.67);
-        const memLowThreshold = numOr('mem-secondary-threshold', 0.43);
-        const memSecondaryTtl = numOr('mem-secondary-ttl-hours', 72);
-        if (memLowThreshold < 0 || memLowThreshold > 1 || memHighThreshold < 0 || memHighThreshold > 1) {
-          toast('记忆阈值必须在 0~1 之间');
-          return;
-        }
-        if (memLowThreshold > memHighThreshold) {
-          toast('低档阈值 (二级记忆) 不能大于高档阈值 (长期记忆)');
-          return;
-        }
-        if (!Number.isFinite(memSecondaryTtl) || memSecondaryTtl < 1) {
-          toast('二级记忆有效期（小时）必须 >= 1');
-          return;
-        }
-
-        base.memory = {
-          ...(base.memory || {}),
-          enabled: document.getElementById('mem-enabled').checked,
-          dailyOrganizeEnabled: document.getElementById('mem-daily-organize').checked,
-          scanIntervalSeconds: Math.max(15, Math.floor(numOr('mem-scan-interval', 120))),
-          memorizeThreshold: memHighThreshold,
-          secondaryMemorizeThreshold: memLowThreshold,
-          secondaryTtlHours: memSecondaryTtl,
-          maxEntriesPerChat: Math.max(10, Math.floor(numOr('mem-max-chat', 100))),
-          maxGlobalEntries: Math.max(10, Math.floor(numOr('mem-max-global', 100))),
-          coreInjectCount: Math.max(0, Math.floor(numOr('mem-core-inject', 10))),
-          recallTopK: Math.max(0, Math.floor(numOr('mem-recall-k', 4))),
-          autoExtractProvider: document.getElementById('mem-provider').value || 'aistudio_first',
-        };
-
-        base.wx = {
-          ...(base.wx || {}),
-          binPath: document.getElementById('wx-bin-path').value.trim(),
-          serverUrl: document.getElementById('wx-server-url').value.trim(),
-          account: document.getElementById('wx-account').value.trim(),
-          reconnectDelayMs: numOr('wx-reconnect', 3000),
-          sendWaitSeconds: numOr('wx-send-wait', 30),
-        };
-
-        base.webUi = {
-          ...(base.webUi || {}),
-          host: document.getElementById('webui-host').value.trim() || '127.0.0.1',
-          port: numOr('webui-port', 3721),
-          auth: {
-            ...(base.webUi?.auth || {}),
-            enabled: document.getElementById('auth-enabled').checked,
-            bypassLocal: document.getElementById('auth-bypass-local').checked,
-            trustProxy: base.webUi?.auth?.trustProxy !== false,
-            tokenTtlSeconds: numOr('auth-ttl', 10800),
-            requirePasskey2FA: document.getElementById('auth-passkey-2fa').checked,
-          },
-        };
-
-        base.bot = {
-          ...(base.bot || {}),
-          autoStart: document.getElementById('bot-autostart').checked,
-          maxLogEntries: numOr('bot-max-logs', 300),
-        };
-
-        base.media = {
-          ...(base.media || {}),
-          enabled: document.getElementById('media-enabled').checked,
-          enableStickers: document.getElementById('media-stickers').checked,
-          enableImages: document.getElementById('media-images').checked,
-          enableVoice: document.getElementById('media-voice').checked,
-          enableFiles: document.getElementById('media-files').checked,
-          ffmpegPath: document.getElementById('media-ffmpeg').value.trim(),
-          downloadWaitSeconds: numOr('media-wait', 20),
-          maxCacheFiles: Math.max(0, Math.floor(numOr('media-cache', 100))),
-          cacheRetentionDays: Math.max(1, numOr('media-retention-days', 14)),
-        };
-
-        base.linkSafety = {
-          ...(base.linkSafety || {}),
-          enabled: document.getElementById('link-safety-enabled')?.checked !== false,
-          curlTimeoutSeconds: Math.max(2, Math.min(30, numOr('link-curl-timeout', 8))),
-          scannerProvider: document.getElementById('link-scanner-provider')?.value || 'none',
-          scannerTimeoutSeconds: Math.max(3, Math.min(60, numOr('link-scanner-timeout', 15))),
-          proxyUrl: (document.getElementById('link-proxy')?.value || '').trim(),
-          googleSafeBrowsingApiKey: (document.getElementById('link-gsb-key')?.value || '').trim(),
-          cloudflareAccountId: (document.getElementById('link-cf-account')?.value || '').trim(),
-          cloudflareApiToken: (document.getElementById('link-cf-token')?.value || '').trim(),
-          cloudflareVisibility: document.getElementById('link-cf-vis')?.value === 'unlisted' ? 'unlisted' : 'public',
-        };
-
-        // 合并单会话覆盖阈值与群聊单成员阈值草稿
-        const chatThError = applyThresholdDraftsToSettings(base);
-        if (chatThError) {
-          toast(chatThError);
-          return;
-        }
-
-        const res = await fetch('/api/settings', {
-          method: 'PUT',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(base),
-        });
-        const data = await res.json();
-        if (!data.ok) throw new Error(data.error);
-        currentSettings = data.settings;
-        snapshot = data.snapshot;
-        document.getElementById('settings-editor').value = JSON.stringify(data.settings, null, 2);
-        syncDecisionFormFromSettings(data.settings);
-        renderHeader();
-        renderUsage();
-        renderSessions();
-        toast(successMsg || '全部设置已保存并热重载');
-      } catch (err) {
-        toast('保存失败: ' + err.message);
-      }
-    };
-
-    function renderPersonaSelector(keepKey) {
-      const sel = document.getElementById('persona-select');
-      if (!personas.length) return;
-      if (keepKey && personas.some(p => p.key === keepKey)) {
-        selectedPersonaKey = keepKey;
-      } else if (!personas.some(p => p.key === selectedPersonaKey)) {
-        selectedPersonaKey = personas[0].key;
-      }
-      sel.innerHTML = personas.map(p =>
-        `<option value="${escapeHtml(p.key)}">${escapeHtml(String(p.label || '').replace(/\s*\u00b7\s*/g, ' / '))}</option>`
-      ).join('');
-      sel.value = selectedPersonaKey;
-      const cur = personas.find(p => p.key === selectedPersonaKey) || personas[0];
-      document.getElementById('persona-path').textContent = cur.filePath || '';
-      document.getElementById('persona-editor').value = cur.content || '';
-    }
-
-    async function loadInitial() {
-      const res = await fetch('/api/snapshot');
-      if (res.status === 401) {
-        showAuthOverlay(true);
-        return false;
-      }
-      const data = await res.json();
-      snapshot = data.snapshot;
-      currentSettings = data.settings;
-      logs = data.logs || [];
-      personas = data.personas || [];
-      document.getElementById('settings-editor').value = JSON.stringify(data.settings, null, 2);
-      syncDecisionFormFromSettings(data.settings);
-      renderPersonaSelector('agy');
-      renderHeader();
-      renderAlertsAndApprovals();
-      renderUsage();
-      renderSessions();
-      renderLogs({ forceBottom: true });
-      void loadAgyModels(false).then(() => { renderSessions(); renderAlertsAndApprovals(); });
-      return true;
-    }
-
-    function connectSSE() {
-      if (sseSource) {
-        sseSource.close();
-        sseSource = null;
-      }
-      sseSource = new EventSource('/api/events');
-      sseSource.addEventListener('state', (ev) => {
-        snapshot = JSON.parse(ev.data);
-        renderHeader();
-        renderAlertsAndApprovals();
-        renderUsage();
-        renderSessions();
-      });
-      sseSource.addEventListener('log', (ev) => {
-        logs.push(JSON.parse(ev.data));
-        if (logs.length > 400) logs.shift();
-        renderLogs({ addedCount: 1 });
-      });
-    }
-
-    async function bootstrap() {
-      const res = await fetch('/api/auth/status');
-      authStatus = await res.json();
-      renderAuthStatus();
-      if (!authStatus.authenticated) {
-        showAuthOverlay(true);
-        return;
-      }
-      showAuthOverlay(false);
-      const ok = await loadInitial();
-      if (ok) connectSSE();
-    }
-
-    // --- 登录与 Passkey 两步验证事件 ---
-    async function runPasskeyLogin() {
-      const errEl = document.getElementById('auth-error');
-      errEl.textContent = '';
-      if (!pending2fa) return;
-      if (!window.PublicKeyCredential || !navigator.credentials) {
-        errEl.textContent = '当前浏览器或非 HTTPS 远程环境不支持 Passkey WebAuthn';
-        return;
-      }
-      try {
-        const opts = pending2fa.options;
-        const publicKey = {
-          ...opts,
-          challenge: b64uToBuf(opts.challenge),
-          allowCredentials: (opts.allowCredentials || []).map(c => ({
-            ...c,
-            id: b64uToBuf(c.id),
-          })),
-        };
-        const cred = await navigator.credentials.get({ publicKey });
-        const payload = {
-          id: cred.id,
-          rawId: bufToB64u(cred.rawId),
-          type: cred.type,
-          response: {
-            authenticatorData: bufToB64u(cred.response.authenticatorData),
-            clientDataJSON: bufToB64u(cred.response.clientDataJSON),
-            signature: bufToB64u(cred.response.signature),
-            userHandle: cred.response.userHandle ? bufToB64u(cred.response.userHandle) : undefined,
-          },
-          clientExtensionResults: cred.getClientExtensionResults?.() || {},
-        };
-        const res = await fetch('/api/auth/passkey/login/verify', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ ticket: pending2fa.ticket, response: payload }),
-        });
-        const data = await res.json();
-        if (!data.ok) throw new Error(data.error);
-        authStatus = data.status;
-        renderAuthStatus();
-        showAuthOverlay(false);
-        await loadInitial();
-        connectSSE();
-        toast('Passkey 两步验证通过，Token 有效期 3 小时');
-      } catch (err) {
-        errEl.textContent = 'Passkey 验证失败: ' + (err.message || err);
-      }
-    }
-
-    document.getElementById('btn-login-submit').addEventListener('click', async () => {
-      const errEl = document.getElementById('auth-error');
-      errEl.textContent = '';
-      const password = document.getElementById('login-password').value;
-      if (!password) {
-        errEl.textContent = '请输入管理密码';
-        return;
-      }
-      try {
-        const res = await fetch('/api/auth/login', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ password }),
-        });
-        const data = await res.json();
-        if (!data.ok) throw new Error(data.error);
-        if (data.requiresPasskey) {
-          pending2fa = { ticket: data.ticket, options: data.options };
-          document.getElementById('auth-step-1').style.display = 'none';
-          document.getElementById('auth-step-2').style.display = 'block';
-          await runPasskeyLogin();
-          return;
-        }
-        authStatus = data.status;
-        renderAuthStatus();
-        showAuthOverlay(false);
-        await loadInitial();
-        connectSSE();
-        toast('登录成功，Token 有效期 3 小时');
-      } catch (err) {
-        errEl.textContent = err.message || String(err);
-      }
-    });
-
-    document.getElementById('login-password').addEventListener('keydown', (e) => {
-      if (e.key === 'Enter') document.getElementById('btn-login-submit').click();
-    });
-
-    document.getElementById('btn-login-passkey').addEventListener('click', runPasskeyLogin);
-    document.getElementById('btn-login-back').addEventListener('click', () => {
-      document.getElementById('auth-step-1').style.display = 'block';
-      document.getElementById('auth-step-2').style.display = 'none';
-      pending2fa = null;
-    });
-
-    document.getElementById('btn-logout').addEventListener('click', async () => {
-      await fetch('/api/auth/logout', { method: 'POST' });
-      if (sseSource) sseSource.close();
-      await bootstrap();
-      toast('已退出登录');
-    });
-
-    document.getElementById('btn-set-pwd').addEventListener('click', async () => {
-      const currentPassword = document.getElementById('sec-cur-pwd').value;
-      const newPassword = document.getElementById('sec-new-pwd').value;
-      try {
-        const body = { newPassword };
-        if (authStatus?.passwordSet && currentPassword) body.currentPassword = currentPassword;
-        const res = await fetch('/api/auth/password', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(body),
-        });
-        const data = await res.json();
-        if (!data.ok) throw new Error(data.error);
-        authStatus = data.status;
-        document.getElementById('sec-cur-pwd').value = '';
-        document.getElementById('sec-new-pwd').value = '';
-        renderAuthStatus();
-        toast('管理密码已更新（旧远程 Token 已全部失效）');
-      } catch (err) {
-        toast('设置失败: ' + err.message);
-      }
-    });
-
-    document.getElementById('btn-reg-passkey').addEventListener('click', async () => {
-      if (!window.PublicKeyCredential || !navigator.credentials) {
-        toast('当前浏览器或非 HTTPS/localhost 环境不支持 Passkey');
-        return;
-      }
-      try {
-        const optRes = await fetch('/api/auth/passkey/register/options', { method: 'POST' });
-        const optData = await optRes.json();
-        if (!optData.ok) throw new Error(optData.error);
-
-        const opts = optData.options;
-        const publicKey = {
-          ...opts,
-          challenge: b64uToBuf(opts.challenge),
-          user: { ...opts.user, id: b64uToBuf(opts.user.id) },
-          excludeCredentials: (opts.excludeCredentials || []).map(c => ({
-            ...c,
-            id: b64uToBuf(c.id),
-          })),
-        };
-        const cred = await navigator.credentials.create({ publicKey });
-        const response = {
-          id: cred.id,
-          rawId: bufToB64u(cred.rawId),
-          type: cred.type,
-          response: {
-            attestationObject: bufToB64u(cred.response.attestationObject),
-            clientDataJSON: bufToB64u(cred.response.clientDataJSON),
-            transports: cred.response.getTransports ? cred.response.getTransports() : undefined,
-          },
-          clientExtensionResults: cred.getClientExtensionResults?.() || {},
-        };
-        const name = document.getElementById('sec-pk-name').value.trim();
-        const verRes = await fetch('/api/auth/passkey/register/verify', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ challengeId: optData.challengeId, name, response }),
-        });
-        const verData = await verRes.json();
-        if (!verData.ok) throw new Error(verData.error);
-        authStatus = verData.status;
-        document.getElementById('sec-pk-name').value = '';
-        renderAuthStatus();
-        toast(`Passkey「${verData.passkey.name}」绑定成功`);
-      } catch (err) {
-        toast('Passkey 注册失败: ' + (err.message || err));
-      }
-    });
-
-    window.deletePasskey = async function(encodedId) {
-      if (!window.confirm('确定删除该 Passkey 吗？')) return;
-      const res = await fetch(`/api/auth/passkey/${encodedId}`, { method: 'DELETE' });
-      const data = await res.json();
-      if (data.ok) {
-        authStatus = data.status;
-        renderAuthStatus();
-        toast('Passkey 已删除');
-      } else {
-        toast('删除失败: ' + data.error);
-      }
-    };
-
-    // 活跃窗口与临时授权倒计时每秒刷新（确保归零瞬间执行最后一次重绘以切回休眠巡检状态）
-    let hadActiveCountdown = false;
-    setInterval(() => {
-      const now = Date.now();
-      const hasActiveCountdown = Boolean(snapshot?.sessions?.some(s =>
-        Boolean(s.activeUntil && s.activeUntil > now)
-      ));
-      const domHasActiveBand = Boolean(document.querySelector('#sessions-grid .inset-band.active'));
-      if (hasActiveCountdown || hadActiveCountdown || domHasActiveBand) {
-        hadActiveCountdown = hasActiveCountdown;
-        renderSessions();
-      }
-    }, 1000);
-
-    document.getElementById('btn-clear-alerts').addEventListener('click', async () => {
-      const res = await fetch('/api/alerts/clear', { method: 'POST' });
-      const data = await res.json();
-      if (data.ok) {
-        snapshot = data.snapshot;
-        renderAlertsAndApprovals();
-        toast('安全告警已清空');
-      }
-    });
-
-    document.getElementById('btn-toggle').addEventListener('click', async () => {
-      const url = snapshot?.running ? '/api/bot/stop' : '/api/bot/start';
-      const res = await fetch(url, { method: 'POST' });
-      const data = await res.json();
-      if (data.ok) {
-        snapshot = data.snapshot;
-        renderHeader();
-        toast(snapshot.running ? '已启动监听' : '已暂停监听');
-      } else {
-        toast('操作失败: ' + data.error);
-      }
-    });
-
-    document.getElementById('btn-refresh').addEventListener('click', async () => {
-      const res = await fetch('/api/bot/refresh-wx', { method: 'POST' });
-      const data = await res.json();
-      if (data.ok) {
-        snapshot = data.snapshot;
-        renderHeader();
-        renderUsage();
-        renderSessions();
-        toast('已刷新 wx 状态');
-      }
-    });
-
-    document.getElementById('btn-refresh-usage').addEventListener('click', async () => {
-      const btn = document.getElementById('btn-refresh-usage');
-      btn.disabled = true;
-      btn.textContent = '刷新中...';
-      try {
-        const res = await fetch('/api/usage/refresh', { method: 'POST' });
-        const data = await res.json();
-        if (!data.ok) throw new Error(data.error);
-        snapshot = data.snapshot;
-        renderHeader();
-        renderUsage();
-        toast('账户剩余额度已更新');
-      } catch (err) {
-        toast('刷新失败: ' + err.message);
-      } finally {
-        btn.disabled = false;
-        btn.textContent = '刷新剩余额度';
-      }
-    });
-
-    document.getElementById('btn-switch-backend').addEventListener('click', async () => {
-      const target = document.getElementById('backend-select').value;
-      const btn = document.getElementById('btn-switch-backend');
-      btn.disabled = true;
-      btn.textContent = '切换并迁移上下文中...';
-      try {
-        const res = await fetch('/api/backend/switch', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ backend: target }),
-        });
-        const data = await res.json();
-        if (!data.ok) throw new Error(data.error);
-        snapshot = data.snapshot;
-        renderHeader();
-        renderUsage();
-        renderSessions();
-        const label = target === 'dsh' ? 'dsh-tui 替班' : target === 'aistudio' ? 'AI Studio API' : 'agy (Gemini)';
-        toast(`已切换至 ${label}，上下文已压缩迁移`);
-      } catch (err) {
-        toast('切换失败: ' + err.message);
-      } finally {
-        btn.disabled = false;
-        btn.textContent = '切换主引擎';
-        renderHeader();
-      }
-    });
-
-    document.getElementById('log-filter').addEventListener('change', () => renderLogs({ forceBottom: true }));
-
-    document.getElementById('btn-clear-logs').addEventListener('click', async () => {
-      await fetch('/api/logs/clear', { method: 'POST' });
-      logs = [];
-      renderLogs({ forceBottom: true });
-      toast('日志已清空');
-    });
-
-    document.querySelectorAll('.btn-save-all-visual').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        void saveVisualSettings('全部设置已保存并热重载');
-      });
-    });
-
-    // --- Link Safety conditional field visibility ---
-    function syncLinkScannerFields() {
-      const prov = document.getElementById('link-scanner-provider')?.value || 'none';
-      const gsbWrap = document.getElementById('link-gsb-wrap');
-      const cfAcc = document.getElementById('link-cf-account-wrap');
-      const cfTok = document.getElementById('link-cf-token-wrap');
-      const cfVis = document.getElementById('link-cf-vis-wrap');
-      if (gsbWrap) gsbWrap.style.display = prov === 'google_safe_browsing' ? '' : 'none';
-      const showCf = prov === 'cloudflare_url_scanner';
-      if (cfAcc) cfAcc.style.display = showCf ? '' : 'none';
-      if (cfTok) cfTok.style.display = showCf ? '' : 'none';
-      if (cfVis) cfVis.style.display = showCf ? '' : 'none';
-    }
-    document.getElementById('link-scanner-provider')?.addEventListener('change', syncLinkScannerFields);
-
-    // --- Manual Cache Cleanup ---
-    document.getElementById('btn-run-cache-cleanup')?.addEventListener('click', async () => {
-      const btn = document.getElementById('btn-run-cache-cleanup');
-      if (btn) { btn.disabled = true; btn.textContent = '清理中...'; }
-      try {
-        const res = await fetch('/api/cache/cleanup', { method: 'POST' });
-        const data = await res.json();
-        if (!data.ok) throw new Error(data.error || '清理失败');
-        const mb = ((data.freedBytes || 0) / (1024 * 1024)).toFixed(2);
-        toast(`已清理 ${data.deletedFiles} 个过期文件、${data.deletedDirs} 个空目录（释放 ${mb} MB，保留 ${data.retentionDays} 天）`);
-      } catch (err) {
-        toast('清理缓存失败: ' + err.message);
-      } finally {
-        if (btn) { btn.disabled = false; btn.textContent = '立即清理过期缓存'; }
-      }
-    });
-
-    // --- Per-Chat & Per-Member Threshold Drafts ---
-    const MEMBER_TH_FIELDS = [
-      { key: 'chimeInThreshold', label: '活跃插话' },
-      { key: 'periodicChimeInThreshold', label: '白天巡检' },
-      { key: 'lateNightChimeInThreshold', label: '深夜巡检' },
-      { key: 'webSearchThreshold', label: '联网搜索' },
-      { key: 'memorizeThreshold', label: '长期记忆' },
-      { key: 'secondaryMemorizeThreshold', label: '二级记忆' },
-    ];
-    let chatThresholdDrafts = {}; // chatId -> override fields
-    let memberThresholdDrafts = {}; // chatId -> { [wxid]: { displayName?, ...fields } }
-    let memberDirectoryCache = {}; // chatId -> Array<{ id, displayName, aliases }>
-
-    function initThresholdDraftsFromSettings(settings) {
-      chatThresholdDrafts = {};
-      memberThresholdDrafts = {};
-      const chats = Array.isArray(settings?.watchChats) ? settings.watchChats : [];
-      for (const c of chats) {
-        if (!c || !c.chatId) continue;
-        chatThresholdDrafts[c.chatId] = {
-          activeWindowSeconds: c.activeWindowSeconds ?? '',
-          maxChimeInsPerWindow: c.maxChimeInsPerWindow ?? '',
-          debounceMs: c.debounceMs ?? '',
-          recentContextMessages: c.recentContextMessages ?? '',
-          periodicChimeInIntervalSeconds: c.periodicChimeInIntervalSeconds ?? '',
-          periodicChimeInThreshold: c.periodicChimeInThreshold ?? '',
-          idleResetMinutes: c.idleResetMinutes ?? '',
-          idleResetMinInputTokens: c.idleResetMinInputTokens ?? '',
-        };
-        const mt = c.memberThresholds && typeof c.memberThresholds === 'object' ? c.memberThresholds : {};
-        memberThresholdDrafts[c.chatId] = JSON.parse(JSON.stringify(mt));
-      }
-    }
-
-    function applyThresholdDraftsToSettings(base) {
-      const chats = Array.isArray(base?.watchChats) ? base.watchChats : [];
-      const parseOptNum = (v) => {
-        const s = String(v ?? '').trim();
-        if (!s) return undefined;
-        const n = Number(s);
-        return Number.isFinite(n) ? n : NaN;
-      };
-      for (const c of chats) {
-        if (!c || !c.chatId) continue;
-        const cd = chatThresholdDrafts[c.chatId];
-        if (cd) {
-          const keys = [
-            'activeWindowSeconds',
-            'maxChimeInsPerWindow',
-            'debounceMs',
-            'recentContextMessages',
-            'periodicChimeInIntervalSeconds',
-            'periodicChimeInThreshold',
-            'idleResetMinutes',
-            'idleResetMinInputTokens',
-          ];
-          for (const k of keys) {
-            const parsed = parseOptNum(cd[k]);
-            if (Number.isNaN(parsed)) return `会话「${c.name || c.chatId}」的 ${k} 必须是数字`;
-            if (parsed === undefined) delete c[k];
-            else {
-              if (k === 'periodicChimeInThreshold' && (parsed < 0 || parsed > 1)) {
-                return `会话「${c.name || c.chatId}」的白天巡检阈值必须在 0~1 之间`;
-              }
-              c[k] = parsed;
-            }
-          }
-        }
-        const md = memberThresholdDrafts[c.chatId];
-        if (md && typeof md === 'object') {
-          const clean = {};
-          for (const [uid, ov] of Object.entries(md)) {
-            if (!uid || !ov || typeof ov !== 'object') continue;
-            const entry = {};
-            let hasVal = false;
-            for (const f of MEMBER_TH_FIELDS) {
-              const parsed = parseOptNum(ov[f.key]);
-              if (Number.isNaN(parsed)) return `成员 ${ov.displayName || uid} 的「${f.label}」阈值必须是 0~1 的数字`;
-              if (parsed !== undefined) {
-                if (parsed < 0 || parsed > 1) return `成员 ${ov.displayName || uid} 的「${f.label}」阈值必须在 0~1 之间`;
-                entry[f.key] = parsed;
-                hasVal = true;
-              }
-            }
-            if (entry.secondaryMemorizeThreshold !== undefined && entry.memorizeThreshold !== undefined && entry.secondaryMemorizeThreshold > entry.memorizeThreshold) {
-              return `成员 ${ov.displayName || uid} 的二级记忆阈值不能大于长期记忆阈值`;
-            }
-            if (hasVal) {
-              if (ov.displayName) entry.displayName = String(ov.displayName);
-              clean[uid] = entry;
-            }
-          }
-          if (Object.keys(clean).length > 0) c.memberThresholds = clean;
-          else delete c.memberThresholds;
-        }
-      }
-      return null;
-    }
-
-    const CHAT_TH_INPUT_MAP = [
-      ['th-chat-active-win', 'activeWindowSeconds'],
-      ['th-chat-max-chime', 'maxChimeInsPerWindow'],
-      ['th-chat-debounce', 'debounceMs'],
-      ['th-chat-recent-ctx', 'recentContextMessages'],
-      ['th-chat-pc-interval', 'periodicChimeInIntervalSeconds'],
-      ['th-chat-pc-th', 'periodicChimeInThreshold'],
-      ['th-chat-idle-min', 'idleResetMinutes'],
-      ['th-chat-idle-tok', 'idleResetMinInputTokens'],
-    ];
-
-    window.renderChatThresholdEditor = function() {
-      const sel = document.getElementById('th-chat-select');
-      if (!sel) return;
-      const chats = Array.isArray(currentSettings?.watchChats) ? currentSettings.watchChats : [];
-      const prev = sel.value;
-      if (!chats.length) {
-        sel.innerHTML = '<option value="">暂无监听会话</option>';
-        return;
-      }
-      sel.innerHTML = chats.map(c =>
-        `<option value="${escapeHtml(c.chatId)}">${escapeHtml(c.name || c.chatId)} (${c.type === 'group' ? '群聊' : '私聊'})</option>`
-      ).join('');
-      if (prev && chats.some(c => c.chatId === prev)) sel.value = prev;
-      const curId = sel.value;
-      const draft = chatThresholdDrafts[curId] || {};
-      for (const [elId, field] of CHAT_TH_INPUT_MAP) {
-        const el = document.getElementById(elId);
-        if (el) el.value = draft[field] !== undefined && draft[field] !== '' ? String(draft[field]) : '';
-      }
-    };
-
-    document.getElementById('th-chat-select')?.addEventListener('change', () => {
-      window.renderChatThresholdEditor();
-    });
-    for (const [elId, field] of CHAT_TH_INPUT_MAP) {
-      document.getElementById(elId)?.addEventListener('input', (e) => {
-        const chatId = document.getElementById('th-chat-select')?.value;
-        if (!chatId) return;
-        if (!chatThresholdDrafts[chatId]) chatThresholdDrafts[chatId] = {};
-        chatThresholdDrafts[chatId][field] = e.target.value;
-      });
-    }
-    document.getElementById('btn-th-chat-clear')?.addEventListener('click', () => {
-      const chatId = document.getElementById('th-chat-select')?.value;
-      if (!chatId) return;
-      chatThresholdDrafts[chatId] = {};
-      window.renderChatThresholdEditor();
-      toast('已清空当前会话覆写草稿，点击保存后生效');
-    });
-
-    function getInheritedPlaceholder(chatId, fieldKey) {
-      const chat = (currentSettings?.watchChats || []).find(c => c.chatId === chatId);
-      const d = currentSettings?.decision || {};
-      const pc = currentSettings?.periodicChimeIn || {};
-      const ln = currentSettings?.lateNight || {};
-      const mem = currentSettings?.memory || {};
-      if (fieldKey === 'chimeInThreshold') return `默认 ${d.chimeInThreshold ?? 0.6}`;
-      if (fieldKey === 'periodicChimeInThreshold') return `默认 ${chat?.periodicChimeInThreshold ?? pc.threshold ?? d.chimeInThreshold ?? 0.65}`;
-      if (fieldKey === 'lateNightChimeInThreshold') return `默认 ${ln.chimeInThreshold ?? d.chimeInThreshold ?? 0.55}`;
-      if (fieldKey === 'webSearchThreshold') return `默认 ${d.webSearchThreshold ?? 0.65}`;
-      if (fieldKey === 'memorizeThreshold') return `默认 ${mem.memorizeThreshold ?? 0.67}`;
-      if (fieldKey === 'secondaryMemorizeThreshold') return `默认 ${mem.secondaryMemorizeThreshold ?? 0.43}`;
-      return '继承默认';
-    }
-
-    window.populateMemberGroupSelect = function() {
-      const sel = document.getElementById('th-member-group-select');
-      if (!sel) return;
-      const groups = (currentSettings?.watchChats || []).filter(c => c.type === 'group' && c.chatId);
-      const prev = sel.value;
-      if (!groups.length) {
-        sel.innerHTML = '<option value="">暂无监听群聊</option>';
-        return;
-      }
-      sel.innerHTML = groups.map(g =>
-        `<option value="${escapeHtml(g.chatId)}">${escapeHtml(g.name || g.chatId)}</option>`
-      ).join('');
-      if (prev && groups.some(g => g.chatId === prev)) sel.value = prev;
-    };
-
-    function renderThresholdMembersList() {
-      const container = document.getElementById('th-members-list');
-      const groupId = document.getElementById('th-member-group-select')?.value;
-      if (!container) return;
-      if (!groupId) {
-        container.innerHTML = '<div class="subtext" style="padding:12px;">请先选择监听中的群聊</div>';
-        return;
-      }
-      const query = (document.getElementById('th-member-search')?.value || '').trim().toLowerCase();
-      const onlyCustom = Boolean(document.getElementById('th-member-only-custom')?.checked);
-      const drafts = memberThresholdDrafts[groupId] || {};
-      const dir = memberDirectoryCache[groupId] || [];
-      const mergedMap = new Map();
-      for (const m of dir) {
-        mergedMap.set(m.id, { id: m.id, displayName: m.displayName || m.id, aliases: m.aliases || [] });
-      }
-      for (const [uid, ov] of Object.entries(drafts)) {
-        if (!mergedMap.has(uid)) {
-          mergedMap.set(uid, { id: uid, displayName: ov?.displayName || uid, aliases: [] });
-        }
-      }
-
-      const items = Array.from(mergedMap.values()).map(m => {
-        const ov = drafts[m.id] || {};
-        const hasOverride = MEMBER_TH_FIELDS.some(f => ov[f.key] !== undefined && String(ov[f.key]).trim() !== '');
-        return { ...m, ov, hasOverride };
-      }).filter(item => {
-        if (onlyCustom && !item.hasOverride) return false;
-        if (!query) return true;
-        const hay = [item.displayName, item.id, ...(item.aliases || [])].join(' ').toLowerCase();
-        return hay.includes(query);
-      });
-
-      items.sort((a, b) => {
-        if (a.hasOverride !== b.hasOverride) return a.hasOverride ? -1 : 1;
-        return a.displayName.localeCompare(b.displayName, 'zh-CN');
-      });
-
-      if (!items.length) {
-        container.innerHTML = `<div class="subtext" style="padding:12px;">${onlyCustom ? '暂无已自定义阈值的成员' : '未匹配到群成员（可点击「刷新群成员」或手动输入 wxid 添加）'}</div>`;
-        return;
-      }
-
-      container.innerHTML = items.map(item => `
-        <div class="member-th-row ${item.hasOverride ? 'has-override' : ''}" data-uid="${escapeHtml(item.id)}">
-          <div class="member-th-head">
-            <div>
-              <span class="member-th-name">${escapeHtml(item.displayName)}</span>
-              ${item.aliases && item.aliases.length ? `<span class="subtext" style="margin-left:8px;">曾用名: ${escapeHtml(item.aliases.slice(0, 3).join('/'))}</span>` : ''}
-              <div class="subtext mono">${escapeHtml(item.id)}</div>
-            </div>
-            <button type="button" class="compact" onclick="resetMemberThreshold('${escapeHtml(groupId)}', '${escapeHtml(item.id)}')">恢复继承</button>
-          </div>
-          <div class="member-th-grid">
-            ${MEMBER_TH_FIELDS.map(f => {
-              const val = item.ov[f.key] !== undefined && item.ov[f.key] !== null ? String(item.ov[f.key]) : '';
-              return `
-                <div class="member-th-field">
-                  <span class="subtext">${escapeHtml(f.label)}</span>
-                  <input type="text"
-                    value="${escapeHtml(val)}"
-                    placeholder="${escapeHtml(getInheritedPlaceholder(groupId, f.key))}"
-                    data-group-id="${escapeHtml(groupId)}"
-                    data-uid="${escapeHtml(item.id)}"
-                    data-uname="${escapeHtml(item.displayName)}"
-                    data-field="${f.key}"
-                    oninput="onMemberThresholdInput(this)" />
-                </div>
-              `;
-            }).join('')}
-          </div>
-        </div>
-      `).join('');
-    }
-
-    window.onMemberThresholdInput = function(el) {
-      const groupId = el.dataset.groupId;
-      const uid = el.dataset.uid;
-      const uname = el.dataset.uname;
-      const field = el.dataset.field;
-      if (!groupId || !uid || !field) return;
-      if (!memberThresholdDrafts[groupId]) memberThresholdDrafts[groupId] = {};
-      if (!memberThresholdDrafts[groupId][uid]) memberThresholdDrafts[groupId][uid] = { displayName: uname };
-      const val = el.value.trim();
-      if (val === '') {
-        delete memberThresholdDrafts[groupId][uid][field];
-      } else {
-        memberThresholdDrafts[groupId][uid][field] = val;
-        if (uname) memberThresholdDrafts[groupId][uid].displayName = uname;
-      }
-      const row = el.closest('.member-th-row');
-      if (row) {
-        const ov = memberThresholdDrafts[groupId][uid];
-        const hasAny = MEMBER_TH_FIELDS.some(f => ov[f.key] !== undefined && String(ov[f.key]).trim() !== '');
-        row.classList.toggle('has-override', hasAny);
-      }
-    };
-
-    window.resetMemberThreshold = function(groupId, uid) {
-      if (memberThresholdDrafts[groupId]) {
-        delete memberThresholdDrafts[groupId][uid];
-      }
-      renderThresholdMembersList();
-      toast('已恢复该成员继承默认阈值，点击保存后生效');
-    };
-
-    window.loadThresholdMembers = async function(force = false) {
-      const groupId = document.getElementById('th-member-group-select')?.value;
-      const container = document.getElementById('th-members-list');
-      const btn = document.getElementById('btn-th-members-refresh');
-      if (!groupId) {
-        renderThresholdMembersList();
-        return;
-      }
-      if (!force && memberDirectoryCache[groupId]) {
-        renderThresholdMembersList();
-        return;
-      }
-      if (btn) { btn.disabled = true; btn.textContent = '拉取中...'; }
-      if (container && !memberDirectoryCache[groupId]) {
-        container.innerHTML = '<div class="subtext" style="padding:12px;">正在拉取群成员列表...</div>';
-      }
-      try {
-        const res = await fetch(`/api/sessions/${encodeURIComponent(groupId)}/members${force ? '?refresh=1' : ''}`);
-        const data = await res.json();
-        if (!data.ok) throw new Error(data.error || '拉取失败');
-        memberDirectoryCache[groupId] = Array.isArray(data.items) ? data.items : [];
-        if (force) toast(`已刷新 ${memberDirectoryCache[groupId].length} 位群成员`);
-        renderThresholdMembersList();
-      } catch (err) {
-        if (container) container.innerHTML = `<div class="subtext" style="padding:12px;color:var(--red);">拉取群成员失败: ${escapeHtml(err.message)}</div>`;
-      } finally {
-        if (btn) { btn.disabled = false; btn.textContent = '刷新群成员'; }
-      }
-    };
-
-    document.getElementById('th-member-group-select')?.addEventListener('change', () => {
-      void window.loadThresholdMembers(false);
-    });
-    document.getElementById('btn-th-members-refresh')?.addEventListener('click', () => {
-      void window.loadThresholdMembers(true);
-    });
-    document.getElementById('th-member-search')?.addEventListener('input', renderThresholdMembersList);
-    document.getElementById('th-member-only-custom')?.addEventListener('change', renderThresholdMembersList);
-    document.getElementById('btn-th-member-add')?.addEventListener('click', () => {
-      const groupId = document.getElementById('th-member-group-select')?.value;
-      const uid = (document.getElementById('th-member-manual-id')?.value || '').trim();
-      const uname = (document.getElementById('th-member-manual-name')?.value || '').trim() || uid;
-      if (!groupId || !uid) {
-        toast('请选择群聊并填写成员 wxid');
-        return;
-      }
-      if (!memberThresholdDrafts[groupId]) memberThresholdDrafts[groupId] = {};
-      if (!memberThresholdDrafts[groupId][uid]) {
-        memberThresholdDrafts[groupId][uid] = { displayName: uname };
-      } else if (uname) {
-        memberThresholdDrafts[groupId][uid].displayName = uname;
-      }
-      if (!memberDirectoryCache[groupId]) memberDirectoryCache[groupId] = [];
-      if (!memberDirectoryCache[groupId].some(m => m.id === uid)) {
-        memberDirectoryCache[groupId].unshift({ id: uid, displayName: uname, aliases: [] });
-      }
-      document.getElementById('th-member-manual-id').value = '';
-      document.getElementById('th-member-manual-name').value = '';
-      renderThresholdMembersList();
-      toast(`已添加成员 ${uname}，请填写阈值后保存`);
-    });
-
-    document.getElementById('btn-refresh-agy-models').addEventListener('click', () => {
-      void loadAgyModels(true);
-    });
-
-    document.getElementById('btn-format-json').addEventListener('click', () => {
-      try {
-        const parsed = JSON.parse(document.getElementById('settings-editor').value);
-        document.getElementById('settings-editor').value = JSON.stringify(parsed, null, 2);
-        toast('JSON 已格式化');
-      } catch (err) {
-        toast('JSON 语法错误: ' + err.message);
-      }
-    });
-
-    document.getElementById('btn-save-settings').addEventListener('click', async () => {
-      try {
-        const parsed = JSON.parse(document.getElementById('settings-editor').value);
-        const res = await fetch('/api/settings', {
-          method: 'PUT',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(parsed),
-        });
-        const data = await res.json();
-        if (!data.ok) throw new Error(data.error);
-        currentSettings = data.settings;
-        snapshot = data.snapshot;
-        syncDecisionFormFromSettings(data.settings);
-        renderHeader();
-        renderSessions();
-        toast('settings.json 已保存并热重载');
-      } catch (err) {
-        toast('保存失败: ' + err.message);
-      }
-    });
-
-    document.getElementById('btn-toggle-key').addEventListener('click', () => {
-      const inp = document.getElementById('dec-apikey');
-      const btn = document.getElementById('btn-toggle-key');
-      if (inp.type === 'password') {
-        inp.type = 'text';
-        btn.textContent = '隐藏';
-      } else {
-        inp.type = 'password';
-        btn.textContent = '显示';
-      }
-    });
-
-    document.getElementById('btn-save-decision').addEventListener('click', () => {
-      void saveVisualSettings('Gemini Decision 配置已保存并热重载');
-    });
-
-    document.getElementById('btn-save-aistudio').addEventListener('click', () => {
-      void saveVisualSettings('AI Studio API 配置已保存并热重载');
-    });
-
-    document.getElementById('btn-test-aistudio').addEventListener('click', async () => {
-      const btn = document.getElementById('btn-test-aistudio');
-      const oldText = btn.textContent;
-      btn.disabled = true;
-      btn.textContent = '测试中...';
-      try {
-        const res = await fetch('/api/aistudio/test', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            apiKey: document.getElementById('ais-apikey').value.trim(),
-            proxyUrl: document.getElementById('ais-proxy').value.trim(),
-            model: document.getElementById('ais-model').value.trim(),
-          }),
-        });
-        const data = await res.json();
-        if (!data.ok) throw new Error(data.error);
-        toast(`AI Studio 连通成功！${data.model} (${data.durationMs}ms) 回复: ${data.reply}`);
-      } catch (err) {
-        toast('测试失败: ' + err.message);
-      } finally {
-        btn.disabled = false;
-        btn.textContent = oldText;
-      }
-    });
-
-    document.getElementById('btn-test-decision').addEventListener('click', async () => {
-      const btn = document.getElementById('btn-test-decision');
-      const oldText = btn.textContent;
-      btn.disabled = true;
-      btn.textContent = '测试中 (5s)...';
-      try {
-        const res = await fetch('/api/decision/test', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            apiKey: document.getElementById('dec-apikey').value.trim(),
-            proxyUrl: document.getElementById('dec-proxy').value.trim(),
-            model: document.getElementById('dec-model').value.trim(),
-          }),
-        });
-        const data = await res.json();
-        if (!data.ok) throw new Error(data.error);
-        const proxyInfo = data.proxyUsed ? ` / 代理 ${data.proxyUsed}` : ' / 直连';
-        toast(`连通成功！${data.model} (${data.durationMs}ms${proxyInfo})，测试联网概率 ${(data.sampleProb * 100).toFixed(1)}%`);
-      } catch (err) {
-        toast('测试失败: ' + err.message);
-      } finally {
-        btn.disabled = false;
-        btn.textContent = oldText;
-      }
-    });
-
-    document.getElementById('persona-select').addEventListener('change', (e) => {
-      selectedPersonaKey = e.target.value;
-      const cur = personas.find(p => p.key === selectedPersonaKey);
-      if (cur) {
-        document.getElementById('persona-path').textContent = cur.filePath || '';
-        document.getElementById('persona-editor').value = cur.content || '';
-      }
-    });
-
-    document.getElementById('btn-add-model-persona').addEventListener('click', () => {
-      const modelId = window.prompt('输入要绑定专属人设的模型 ID（例如 deepseek-v4.1-flash 或 gemini-helium-low）：');
-      if (!modelId || !modelId.trim()) return;
-      const key = modelId.trim();
-      if (!personas.some(p => p.key === key)) {
-        const safe = key.replace(/[^a-zA-Z0-9._-]/g, '_');
-        personas.push({
-          key,
-          label: `自定义模型 / ${key}`,
-          filePath: `prompts/persona-${safe}.md`,
-          content: `# Role: ${key} 专属人设\n\n请在这里编写该模型的角色设定与说话风格...`,
-        });
-      }
-      renderPersonaSelector(key);
-      toast(`已切换到「${key}」，编辑后点击「保存当前人设」即可自动写入配置`);
-    });
-
-    document.getElementById('btn-save-persona').addEventListener('click', async () => {
-      try {
-        const content = document.getElementById('persona-editor').value;
-        const res = await fetch('/api/persona', {
-          method: 'PUT',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ key: selectedPersonaKey, content }),
-        });
-        const data = await res.json();
-        if (!data.ok) throw new Error(data.error);
-        if (data.personas) personas = data.personas;
-        if (data.settings) {
-          currentSettings = data.settings;
-          document.getElementById('settings-editor').value = JSON.stringify(data.settings, null, 2);
-        }
-        renderPersonaSelector(selectedPersonaKey);
-        toast(`人设 [${selectedPersonaKey}] 已保存并热重载（新会话生效）`);
-      } catch (err) {
-        toast('保存失败: ' + err.message);
-      }
-    });
-
-    function renderWxChats() {
-      const q = document.getElementById('wx-chat-search').value.trim().toLowerCase();
-      const filtered = wxChats.filter(c =>
-        !q || (c.displayName || '').toLowerCase().includes(q) || (c.id || '').toLowerCase().includes(q)
-      );
-      const box = document.getElementById('wx-chat-list');
-      if (!filtered.length) {
-        box.innerHTML = '<div style="padding:12px;color:var(--muted);font-size:12px;">无匹配会话</div>';
-        return;
-      }
-      const watchList = currentSettings?.watchChats || [];
-      const countById = new Map();
-      for (const w of watchList) {
-        countById.set(w.chatId, (countById.get(w.chatId) || 0) + 1);
-      }
-
-      box.innerHTML = filtered.slice(0, 80).map(c => {
-        const count = countById.get(c.id) || 0;
-        const added = count > 0;
-        const dup = count > 1;
-        return `
-          <div class="wx-chat-item">
-            <div style="min-width:0;">
-              <div style="font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">
-                ${escapeHtml(c.displayName || c.id)}
-                ${added ? `<span class="pill-ok">已引入${dup ? ` (重复 ${count} 条)` : ''}</span>` : ''}
-              </div>
-              <div class="subtext">${escapeHtml(c.id)} (${c.kind === 'group' ? '群聊' : '私聊'})</div>
-            </div>
-            <div class="actions" style="flex-shrink:0;">
-              ${added
-                ? `<button class="danger" onclick="removeChatFromPicker('${encodeURIComponent(c.id)}', '${escapeHtml(c.displayName || c.id)}')">删除</button>`
-                : `<button onclick="addWatchChat('${escapeHtml(c.id)}', '${escapeHtml(c.displayName || c.id)}', '${c.kind === 'group' ? 'group' : 'direct'}')">添加</button>`}
-            </div>
-          </div>
-        `;
-      }).join('');
-    }
-
-    document.getElementById('btn-load-wx-chats').addEventListener('click', async () => {
-      const res = await fetch('/api/wx/chats');
-      const data = await res.json();
-      if (data.ok) {
-        wxChats = data.items || [];
-        renderWxChats();
-        toast(`已加载 ${wxChats.length} 个微信会话`);
-      } else {
-        toast('加载失败: ' + data.error);
-      }
-    });
-
-    document.getElementById('wx-chat-search').addEventListener('input', renderWxChats);
-
-    window.addWatchChat = async function(chatId, name, type) {
-      try {
-        const obj = JSON.parse(JSON.stringify(currentSettings || {}));
-        if (!Array.isArray(obj.watchChats)) obj.watchChats = [];
-        if (obj.watchChats.some(c => c.chatId === chatId)) {
-          toast('该会话已在监听列表中');
-          return;
-        }
-        obj.watchChats.push(type === 'group' ? {
-          name,
-          chatId,
-          type: 'group',
-          enabled: true,
-          replyQuoteOnMention: true,
-          activeWindowSeconds: 60,
-          maxChimeInsPerWindow: 3,
-          debounceMs: 5000,
-          recentContextMessages: 10
-        } : {
-          name,
-          chatId,
-          type: 'direct',
-          enabled: true,
-          debounceMs: 2000,
-          recentContextMessages: 10
-        });
-        const res = await fetch('/api/settings', {
-          method: 'PUT',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(obj),
-        });
-        const data = await res.json();
-        if (!data.ok) throw new Error(data.error);
-        currentSettings = data.settings;
-        snapshot = data.snapshot;
-        document.getElementById('settings-editor').value = JSON.stringify(data.settings, null, 2);
-        renderSessions();
-        renderWxChats();
-        toast(`已添加并启用监听线程：${name}`);
-      } catch (err) {
-        toast('添加失败: ' + err.message);
-      }
-    };
-
-    window.removeChatFromPicker = async function(encodedId, chatName) {
-      await window.removeChat(encodedId, chatName);
-      renderWxChats();
-    };
-
-    window.setThreadModelBase = async function(encodedId, baseId) {
-      if (!baseId) {
-        await window.setThreadModel(encodedId, '', '');
-        return;
-      }
-      const group = getGroupedAgyModels().find(g => g.baseId === baseId);
-      const chatId = decodeURIComponent(encodedId);
-      const cfg = snapshot?.watchChats?.find(c => c.chatId === chatId) || {};
-      const prevParsed = cfg.modelOverride ? parseAgyModelId(cfg.modelOverride) : { effort: '' };
-      const chosenEffort = getDefaultEffortForGroup(group, prevParsed.effort || cfg.effortOverride || currentSettings?.agy?.effort || 'low');
-      const fullId = chosenEffort ? `${baseId}-${chosenEffort}` : baseId;
-      await window.setThreadModel(encodedId, fullId, chosenEffort);
-    };
-
-    window.setThreadModelEffort = async function(encodedId, baseId, effort) {
-      if (!baseId) {
-        await window.setThreadModel(encodedId, '', '');
-        return;
-      }
-      const fullId = effort ? `${baseId}-${effort}` : baseId;
-      await window.setThreadModel(encodedId, fullId, effort || '');
-    };
-
-    window.setThreadModel = async function(encodedId, modelOverride, effortOverride = '') {
-      const res = await fetch(`/api/sessions/${encodedId}/model`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ modelOverride, effortOverride }),
-      });
-      const data = await res.json();
-      if (data.ok) {
-        currentSettings = data.settings;
-        snapshot = data.snapshot;
-        document.getElementById('settings-editor').value = JSON.stringify(data.settings, null, 2);
-        renderSessions();
-        toast(`已更新该线程专属模型: ${modelOverride || '跟随全局'}`);
-      } else {
-        toast('更新模型失败: ' + data.error);
-      }
-    };
-
-    window.toggleChat = async function(encodedId, nextEnabled) {
-      const res = await fetch(`/api/sessions/${encodedId}/toggle`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ enabled: nextEnabled }),
-      });
-      const data = await res.json();
-      if (data.ok) {
-        currentSettings = data.settings;
-        snapshot = data.snapshot;
-        document.getElementById('settings-editor').value = JSON.stringify(data.settings, null, 2);
-        renderSessions();
-        toast(nextEnabled ? '已恢复该聊天监听线程' : '已暂停并回收该聊天监听线程');
-      } else {
-        toast('操作失败: ' + data.error);
-      }
-    };
-
-    window.removeChat = async function(encodedId, chatName) {
-      if (!window.confirm(`确定要移除「${chatName}」的监听线程吗？（历史聊天记录文件会保留，后续可随时重新添加）`)) {
-        return;
-      }
-      const res = await fetch(`/api/sessions/${encodedId}`, { method: 'DELETE' });
-      const data = await res.json();
-      if (data.ok) {
-        currentSettings = data.settings;
-        snapshot = data.snapshot;
-        document.getElementById('settings-editor').value = JSON.stringify(data.settings, null, 2);
-        renderSessions();
-        toast(`已移除「${chatName}」并终止其独立线程`);
-      } else {
-        toast('移除失败: ' + data.error);
-      }
-    };
-
-    window.compactChat = async function(encodedId) {
-      const res = await fetch(`/api/sessions/${encodedId}/compact`, { method: 'POST' });
-      const data = await res.json();
-      toast(data.ok ? '已触发会话压缩' : '压缩失败: ' + data.error);
-    };
-
-    window.rotateChat = async function(encodedId) {
-      const res = await fetch(`/api/sessions/${encodedId}/rotate`, { method: 'POST' });
-      const data = await res.json();
-      toast(data.ok ? '已生成近 6 小时总结并切换新会话' : '操作失败: ' + data.error);
-    };
-
-    window.sendManual = async function(encodedId, rawId) {
-      const input = document.getElementById('send-' + rawId);
-      const text = input?.value?.trim();
-      if (!text) return;
-      const res = await fetch(`/api/sessions/${encodedId}/send`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ text }),
-      });
-      const data = await res.json();
-      if (data.ok) {
-        input.value = '';
-        toast('消息已发送');
-      } else {
-        toast('发送失败: ' + data.error);
-      }
-    };
-
-    let currentMemoryScope = 'global';
-    let currentMemoryEnabled = false;
-
-    window.loadMemoryScopes = async function() {
-      try {
-        const res = await fetch('/api/memory/scopes');
-        const data = await res.json();
-        if (!data.ok) return;
-        currentMemoryEnabled = Boolean(data.enabled);
-        const btn = document.getElementById('btn-mem-toggle');
-        const banner = document.getElementById('mem-status-banner');
-        if (btn) {
-          btn.textContent = currentMemoryEnabled ? '暂停长期记忆' : '启用长期记忆';
-          btn.className = currentMemoryEnabled ? 'danger' : 'primary';
-        }
-        if (banner) {
-          banner.textContent = `当前状态: ${currentMemoryEnabled ? '运行中（Decision 自动判定归档）' : '已暂停（不读写、不注入）'} | 本地日记格式: diary.md`;
-        }
-        const sel = document.getElementById('mem-scope-select');
-        const scopes = data.scopes || [];
-        sel.innerHTML = scopes.map(s => {
-          const lt = typeof s.longTermCount === 'number' ? s.longTermCount : s.count;
-          const sec = typeof s.secondaryCount === 'number' ? s.secondaryCount : 0;
-          const countText = sec > 0 ? `长期 ${lt} / 二级 ${sec}` : `${s.count} 条`;
-          return `<option value="${escapeHtml(s.scope)}">${escapeHtml(s.label)} [${countText}]</option>`;
-        }).join('');
-        if (!scopes.some(s => s.scope === currentMemoryScope)) {
-          currentMemoryScope = 'global';
-        }
-        sel.value = currentMemoryScope;
-        await window.loadMemoryScope(currentMemoryScope);
-      } catch (e) {
-        toast('加载记忆库失败: ' + e.message);
-      }
-    };
-
-    window.loadMemoryScope = async function(scope) {
-      currentMemoryScope = scope || 'global';
-      const res = await fetch(`/api/memory/${encodeURIComponent(currentMemoryScope)}`);
-      const data = await res.json();
-      if (!data.ok) {
-        toast('读取 diary.md 失败: ' + data.error);
-        return;
-      }
-      document.getElementById('mem-file-path').textContent = data.filePath || '';
-      document.getElementById('mem-raw-editor').value = data.rawMarkdown || '';
-      const list = document.getElementById('mem-entries-list');
-      const entries = data.entries || [];
-      if (!entries.length) {
-        list.innerHTML = '<div class="subtext">当前作用域 diary.md 暂无长期记忆条目。</div>';
-        return;
-      }
-      list.innerHTML = entries.map(e => {
-        const isSecondary = (e.tier || 'long_term') === 'secondary';
-        const tierBadge = isSecondary
-          ? '<span class="log-tag compaction" style="margin-right:6px;">二级记忆</span>'
-          : '<span class="log-tag message" style="margin-right:6px;">长期记忆</span>';
-        const expText = isSecondary && e.expiresAt ? ` | 有效期至 ${escapeHtml(e.expiresAt)}` : '';
-        return `
-        <div class="list-row">
-          <div style="flex:1;">
-            <div style="font-size:var(--text-body);line-height:1.55;">${tierBadge}${escapeHtml(e.content)}</div>
-            <div class="subtext" style="margin-top:4px;">
-              <span class="mono">${escapeHtml(e.id)}</span> | 权重 ${e.weight} | 命中 ${e.hits} 次 | ${escapeHtml(e.updatedAt || '')}${expText}${e.subject ? ` | 对象: ${escapeHtml(e.subject)}` : ''}${e.tags && e.tags.length ? ` | 标签: ${escapeHtml(e.tags.join(', '))}` : ''}
-            </div>
-          </div>
-          <div style="display:flex;gap:6px;align-items:center;">
-            ${isSecondary ? `<button type="button" class="compact" onclick="promoteMemoryEntry('${escapeHtml(e.id)}')">转长期</button>` : ''}
-            <button type="button" class="danger compact" onclick="deleteMemoryEntry('${escapeHtml(e.id)}')">删除</button>
-          </div>
-        </div>
-      `;
-      }).join('');
-    };
-
-    window.toggleMemoryGlobal = async function() {
-      const next = !currentMemoryEnabled;
-      const res = await fetch('/api/memory/toggle', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ enabled: next }),
-      });
-      const data = await res.json();
-      if (data.ok) {
-        currentSettings = data.settings;
-        snapshot = data.snapshot;
-        document.getElementById('settings-editor').value = JSON.stringify(data.settings, null, 2);
-        syncDecisionFormFromSettings(data.settings);
-        renderUsage();
-        await window.loadMemoryScopes();
-        toast(next ? '已启用长期记忆 (diary.md)' : '已暂停长期记忆功能');
-      } else {
-        toast('切换失败: ' + data.error);
-      }
-    };
-
-    window.addMemoryEntry = async function() {
-      const contentEl = document.getElementById('mem-add-content');
-      const subjectEl = document.getElementById('mem-add-subject');
-      const tagsEl = document.getElementById('mem-add-tags');
-      const weightEl = document.getElementById('mem-add-weight');
-      const tierEl = document.getElementById('mem-add-tier');
-      const content = contentEl.value.trim();
-      if (!content) {
-        toast('请先填写记忆内容');
-        return;
-      }
-      const tier = tierEl ? tierEl.value : 'long_term';
-      const res = await fetch(`/api/memory/${encodeURIComponent(currentMemoryScope)}/entries`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          content,
-          subject: subjectEl.value.trim(),
-          tags: tagsEl.value.trim(),
-          weight: Number(weightEl.value) || (tier === 'secondary' ? 2 : 3),
-          tier,
-        }),
-      });
-      const data = await res.json();
-      if (data.ok) {
-        contentEl.value = '';
-        subjectEl.value = '';
-        tagsEl.value = '';
-        await window.loadMemoryScopes();
-        toast(data.promoted ? '已升级为长期记忆' : data.action === 'updated' ? '已合并更新相似记忆条目' : '已写入 diary.md');
-      } else {
-        toast('添加失败: ' + data.error);
-      }
-    };
-
-    window.promoteMemoryEntry = async function(entryId) {
-      const res = await fetch(`/api/memory/${encodeURIComponent(currentMemoryScope)}/entries/${encodeURIComponent(entryId)}/promote`, {
-        method: 'POST',
-      });
-      const data = await res.json();
-      if (data.ok) {
-        await window.loadMemoryScopes();
-        toast('已转为长期记忆');
-      } else {
-        toast('升级失败: ' + data.error);
-      }
-    };
-
-    window.deleteMemoryEntry = async function(entryId) {
-      const res = await fetch(`/api/memory/${encodeURIComponent(currentMemoryScope)}/entries/${encodeURIComponent(entryId)}`, {
-        method: 'DELETE',
-      });
-      const data = await res.json();
-      if (data.ok) {
-        await window.loadMemoryScopes();
-        toast('已删除该记忆条目');
-      } else {
-        toast('删除失败: ' + data.error);
-      }
-    };
-
-    window.saveRawDiary = async function() {
-      const rawMarkdown = document.getElementById('mem-raw-editor').value;
-      const res = await fetch(`/api/memory/${encodeURIComponent(currentMemoryScope)}/raw`, {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ rawMarkdown }),
-      });
-      const data = await res.json();
-      if (data.ok) {
-        await window.loadMemoryScopes();
-        toast('diary.md 已保存');
-      } else {
-        toast('保存失败: ' + data.error);
-      }
-    };
-
-    bootstrap();
-  </script>
+  <script src="/app.js"></script>
 </body>
 </html>

@@ -7,6 +7,7 @@ import { BotEngine } from './botEngine.js';
 import { ConfigManager } from './config.js';
 import { GeminiDecisionClient } from './decisionClient.js';
 import { DshClient } from './dshClient.js';
+import { GeminiLiveClient } from './geminiLiveClient.js';
 import { BotLogger } from './logger.js';
 import { createServer } from './server.js';
 import { StateStore } from './stateStore.js';
@@ -26,10 +27,11 @@ async function main(): Promise<void> {
   const dsh = new DshClient(config, logger);
   const aiStudio = new AiStudioClient(config);
   const decision = new GeminiDecisionClient(config);
+  const geminiLive = new GeminiLiveClient(config);
   const auth = new AuthManager(rootDir, config);
-  const engine = new BotEngine(config, logger, wx, agy, dsh, aiStudio, decision, store);
+  const engine = new BotEngine(config, logger, wx, agy, dsh, aiStudio, decision, store, geminiLive);
 
-  const app = createServer(rootDir, config, logger, wx, agy, decision, aiStudio, auth, engine);
+  const app = createServer(rootDir, config, logger, wx, agy, decision, aiStudio, auth, engine, geminiLive);
   const { host, port } = settings.webUi;
 
   const server = app.listen(port, host, () => {
