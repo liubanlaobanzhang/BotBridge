@@ -33,6 +33,7 @@ export interface AgySettings {
 export interface PersonaSettings {
   systemPromptFile: string;
   dshSystemPromptFile?: string;
+  workbenchSystemPromptFile?: string;
   modelPromptFiles?: Record<string, string>;
 }
 
@@ -293,6 +294,8 @@ export interface WorkbenchNotifySettings {
 
 export interface WorkbenchSettings {
   enabled: boolean;
+  /** 是否将工作台系统提示词注入到工作台 agy 会话（默认 true） */
+  systemPromptEnabled?: boolean;
   /** gemini-decision-2 判定需要工作台的概率阈值 (0~1) */
   detectThreshold: number;
   /** gemini-decision-2 判定建议开启受控外网的概率阈值 (0~1) */
@@ -377,6 +380,7 @@ export interface WorkbenchGrant {
   expiresAt: number;
   approvedBy: string;
   conversationId: string | null;
+  systemPromptHash?: string | null;
   revokedAt?: number | null;
 }
 
@@ -451,6 +455,80 @@ export interface WorkbenchErrorReport {
   isSecurityViolation?: boolean;
 }
 
+export type WorkbenchTraceStepKind =
+  | 'thinking'
+  | 'tool_call'
+  | 'command_exec'
+  | 'agent_response'
+  | 'system';
+
+export interface WorkbenchTraceStep {
+  id: string;
+  timestamp: number;
+  stepIndex?: number;
+  kind: WorkbenchTraceStepKind;
+  status: 'running' | 'done' | 'error' | 'blocked';
+  title: string;
+  content?: string;
+  toolName?: string;
+  toolParameters?: Record<string, unknown> | null;
+  toolOutput?: string;
+  command?: string;
+  cwd?: string;
+  exitCode?: number | null;
+  stdout?: string;
+  stderr?: string;
+  durationMs?: number;
+}
+
+export interface WorkbenchRunRecord {
+  runId: string;
+  chatId: string;
+  chatName: string;
+  grantId: string;
+  model: string;
+  effort: EffortLevel;
+  allowNetwork: boolean;
+  conversationId: string | null;
+  baselineStepIndex?: number;
+  status: 'running' | 'completed' | 'failed' | 'aborted';
+  startedAt: number;
+  finishedAt?: number | null;
+  durationSeconds?: number;
+  promptPreview: string;
+  deliverables: Array<{ displayName: string; relativePath: string }>;
+  error?: string;
+  usage?: {
+    input_tokens?: number;
+    output_tokens?: number;
+    thinking_tokens?: number;
+    total_tokens?: number;
+  };
+  steps: WorkbenchTraceStep[];
+}
+
+export interface WorkbenchRunSummary {
+  runId: string;
+  chatId: string;
+  chatName: string;
+  model: string;
+  effort: EffortLevel;
+  allowNetwork: boolean;
+  conversationId: string | null;
+  baselineStepIndex?: number;
+  status: 'running' | 'completed' | 'failed' | 'aborted';
+  startedAt: number;
+  finishedAt?: number | null;
+  durationSeconds?: number;
+  promptPreview: string;
+  deliverables: Array<{ displayName: string; relativePath: string }>;
+  error?: string;
+  stepCount: number;
+  thinkingCount: number;
+  commandCount: number;
+  usage?: WorkbenchRunRecord['usage'];
+}
+
 export interface WorkbenchSnapshot {
   enabled: boolean;
   pendingRequests: WorkbenchApprovalRequest[];
@@ -459,6 +537,7 @@ export interface WorkbenchSnapshot {
   sandboxes: WorkbenchSandboxMeta[];
   auditLogs: WorkbenchAuditEntry[];
   recentErrors: WorkbenchErrorReport[];
+  recentRuns: WorkbenchRunSummary[];
 }
 
 export interface WebUiAuthSettings {

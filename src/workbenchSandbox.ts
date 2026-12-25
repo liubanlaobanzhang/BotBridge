@@ -1,7 +1,11 @@
 import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import { sanitizeSandboxTree } from './securityUtils.js';
+import {
+  chownForSandboxUser,
+  detectNonRootSandboxIdentity,
+  sanitizeSandboxTree,
+} from './securityUtils.js';
 
 export interface WorkbenchExecRequest {
   command: string;
@@ -38,16 +42,20 @@ const MAX_OUTPUT_CHARS = 120_000;
 let cachedFullSandboxSupport: boolean | null = null;
 
 /**
- * 探测当前 Linux 内核是否支持完整的 `unshare -U -r -m -p -n --fork` 硬隔离。
+ * 探测当前 Linux 内核是否支持完整的 `unshare -U -r -m -p -n --fork --kill-child=SIGKILL` 硬隔离。
  */
 export function detectLinuxHardSandboxSupport(): boolean {
   if (process.platform !== 'linux') return false;
   if (cachedFullSandboxSupport !== null) return cachedFullSandboxSupport;
   try {
-    const res = spawnSync('unshare', ['-U', '-r', '-m', '-p', '-n', '--fork', 'true'], {
-      stdio: 'ignore',
-      timeout: 3000,
-    });
+    const res = spawnSync(
+      'unshare',
+      ['-U', '-r', '-m', '-p', '-n', '--fork', '--kill-child=SIGKILL', 'true'],
+      {
+        stdio: 'ignore',
+        timeout: 3000,
+      },
+    );
     cachedFullSandboxSupport = res.status === 0;
   } catch {
     cachedFullSandboxSupport = false;
@@ -190,7 +198,7 @@ def start_uds_proxy_bridge(sock_path: str, listen_port: int = 18080):
 
     threading.Thread(target=accept_loop, daemon=True).start()
 
-def apply_rlimits(max_fsize_mb: int, max_nproc: int, cpu_sec: int):
+def apply_rlimits(max_fsize_mb: int, max_nproc: int, cpu_sec: int, max_as_mb: int):
     fsize = max(1, max_fsize_mb) * 1024 * 1024
     try:
         resource.setrlimit(resource.RLIMIT_FSIZE, (fsize, fsize))
@@ -208,6 +216,11 @@ def apply_rlimits(max_fsize_mb: int, max_nproc: int, cpu_sec: int):
         resource.setrlimit(resource.RLIMIT_CPU, (cpu_sec, cpu_sec + 5))
     except Exception:
         pass
+    try:
+        as_bytes = max(2048, max_as_mb) * 1024 * 1024
+        resource.setrlimit(resource.RLIMIT_AS, (as_bytes, as_bytes))
+    except Exception:
+        pass
 
 def main():
     detach_oldroot()
@@ -217,6 +230,7 @@ def main():
     max_nproc = int(sys.argv[4])
     cpu_sec = int(sys.argv[5])
     has_net = sys.argv[6] == "1"
+    max_as_mb = int(sys.argv[7]) if len(sys.argv) > 7 else 4096
 
     egress_sock = "/run/egress.sock"
     if has_net and os.path.exists(egress_sock):
@@ -251,7 +265,7 @@ def main():
 
     def preexec():
         os.setsid()
-        apply_rlimits(max_fsize_mb, max_nproc, cpu_sec)
+        apply_rlimits(max_fsize_mb, max_nproc, cpu_sec, max_as_mb)
 
     proc = subprocess.Popen(
         ["/bin/bash", "-c", cmd],
@@ -276,6 +290,72 @@ def main():
 if __name__ == "__main__":
     main()
 `.trim();
+}
+
+/**
+ * 遍历 /proc 收集某根 PID 的全部子孙进程 PID（用于超时/强停后的兜底彻底清理，R-04）。
+ */
+export function collectDescendantPidsFromProc(rootPid: number): number[] {
+  if (process.platform !== 'linux' || !rootPid) return [];
+  try {
+    const entries = fs.readdirSync('/proc');
+    const childrenMap = new Map<number, number[]>();
+    for (const name of entries) {
+      if (!/^\d+$/.test(name)) continue;
+      const pid = Number(name);
+      try {
+        const status = fs.readFileSync(`/proc/${pid}/status`, 'utf-8');
+        const ppidMatch = status.match(/^PPid:\s+(\d+)/m);
+        if (ppidMatch) {
+          const ppid = Number(ppidMatch[1]);
+          const list = childrenMap.get(ppid) || [];
+          list.push(pid);
+          childrenMap.set(ppid, list);
+        }
+      } catch {
+        // exited
+      }
+    }
+    const descendants: number[] = [];
+    const queue = [...(childrenMap.get(rootPid) || [])];
+    const visited = new Set<number>([rootPid]);
+    while (queue.length > 0) {
+      const cur = queue.shift()!;
+      if (visited.has(cur)) continue;
+      visited.add(cur);
+      descendants.push(cur);
+      const kids = childrenMap.get(cur);
+      if (kids) queue.push(...kids);
+    }
+    return descendants;
+  } catch {
+    return [];
+  }
+}
+
+function killProcessTree(rootPid: number | undefined, trackedPids: Set<number>): void {
+  if (!rootPid && trackedPids.size === 0) return;
+  if (rootPid) {
+    for (const p of collectDescendantPidsFromProc(rootPid)) {
+      trackedPids.add(p);
+    }
+  }
+  // 逆序先杀子孙再杀根进程
+  const list = Array.from(trackedPids).reverse();
+  for (const pid of list) {
+    try {
+      process.kill(pid, 'SIGKILL');
+    } catch {
+      // ignore ESRCH
+    }
+  }
+  if (rootPid) {
+    try {
+      process.kill(rootPid, 'SIGKILL');
+    } catch {
+      // ignore ESRCH
+    }
+  }
 }
 
 /**
@@ -403,8 +483,13 @@ export async function executeInWorkbenchSandbox(
     opts.commandTimeoutSeconds,
     Math.max(5, Math.floor(req.timeoutSeconds ?? opts.commandTimeoutSeconds)),
   );
+  const maxAsMb = Math.max(4096, opts.maxMemoryMb * 4);
   const hasNet = Boolean(opts.egressSocketPath && fs.existsSync(opts.egressSocketPath));
   const innerPy = buildInnerPythonRunner();
+  const nonRoot = detectNonRootSandboxIdentity();
+  if (nonRoot) {
+    chownForSandboxUser(opts.workspaceDir, true);
+  }
 
   const jailSetupScript = [
     'set -euo pipefail',
@@ -419,34 +504,34 @@ export async function executeInWorkbenchSandbox(
     'MAX_NPROC="$1"; shift',
     'CPU_SEC="$1"; shift',
     'HAS_NET="$1"; shift',
-    'JAIL="/tmp/.wb-pivot-jail"',
-    'mkdir -p "$JAIL"',
-    'mount --make-rprivate /',
-    'mount -t tmpfs -o size=32m tmpfs "$JAIL"',
+    'MAX_AS_MB="$1"; shift',
+    'JAIL="/mnt"',
+    'mount -n --make-rprivate /',
+    'mount -n -t tmpfs -o size=32m tmpfs "$JAIL"',
     'mkdir -p "$JAIL"/{bin,lib,lib64,usr,etc,etc/ssl,tmp,dev,run,opt,workspace,oldroot}',
-    'mount --bind /usr "$JAIL/usr" && mount -o remount,bind,ro "$JAIL/usr"',
-    'if [ -d /usr/local ]; then mount --bind /usr/local "$JAIL/usr/local" 2>/dev/null || true; mount -o remount,bind,ro "$JAIL/usr/local" 2>/dev/null || true; fi',
-    'if [ -L /lib ]; then rmdir "$JAIL/lib" && ln -s usr/lib "$JAIL/lib"; elif [ -d /lib ]; then mount --bind /lib "$JAIL/lib" && mount -o remount,bind,ro "$JAIL/lib"; fi',
-    'if [ -L /lib64 ]; then rmdir "$JAIL/lib64" && ln -s usr/lib64 "$JAIL/lib64"; elif [ -d /lib64 ]; then mount --bind /lib64 "$JAIL/lib64" && mount -o remount,bind,ro "$JAIL/lib64"; fi',
-    'if [ -L /bin ]; then rmdir "$JAIL/bin" && ln -s usr/bin "$JAIL/bin"; elif [ -d /bin ]; then mount --bind /bin "$JAIL/bin" && mount -o remount,bind,ro "$JAIL/bin"; fi',
+    'mount -n --bind /usr "$JAIL/usr" && mount -n -o remount,bind,ro "$JAIL/usr"',
+    'if [ -d /usr/local ]; then mount -n --bind /usr/local "$JAIL/usr/local" 2>/dev/null || true; mount -n -o remount,bind,ro "$JAIL/usr/local" 2>/dev/null || true; fi',
+    'if [ -L /lib ]; then rmdir "$JAIL/lib" && ln -s usr/lib "$JAIL/lib"; elif [ -d /lib ]; then mount -n --bind /lib "$JAIL/lib" && mount -n -o remount,bind,ro "$JAIL/lib"; fi',
+    'if [ -L /lib64 ]; then rmdir "$JAIL/lib64" && ln -s usr/lib64 "$JAIL/lib64"; elif [ -d /lib64 ]; then mount -n --bind /lib64 "$JAIL/lib64" && mount -n -o remount,bind,ro "$JAIL/lib64"; fi',
+    'if [ -L /bin ]; then rmdir "$JAIL/bin" && ln -s usr/bin "$JAIL/bin"; elif [ -d /bin ]; then mount -n --bind /bin "$JAIL/bin" && mount -n -o remount,bind,ro "$JAIL/bin"; fi',
     // 极简只读 /etc（绝不挂载宿主机 /etc 全目录）
     'printf "127.0.0.1 localhost\\n::1 localhost\\n" > "$JAIL/etc/hosts"',
     'printf "root:x:0:0:sandbox:/workspace:/bin/bash\\nnobody:x:65534:65534:nobody:/nonexistent:/usr/sbin/nologin\\n" > "$JAIL/etc/passwd"',
     'printf "root:x:0:\\nnogroup:x:65534:\\n" > "$JAIL/etc/group"',
-    'if [ -d /etc/ssl/certs ]; then mkdir -p "$JAIL/etc/ssl/certs" && mount --bind /etc/ssl/certs "$JAIL/etc/ssl/certs" && mount -o remount,bind,ro "$JAIL/etc/ssl/certs"; fi',
-    'if [ -d /etc/fonts ]; then mkdir -p "$JAIL/etc/fonts" && mount --bind /etc/fonts "$JAIL/etc/fonts" && mount -o remount,bind,ro "$JAIL/etc/fonts"; fi',
-    'if [ -f /etc/mime.types ]; then touch "$JAIL/etc/mime.types" && mount --bind /etc/mime.types "$JAIL/etc/mime.types" && mount -o remount,bind,ro "$JAIL/etc/mime.types"; fi',
-    'if [ -f /etc/localtime ]; then touch "$JAIL/etc/localtime" && mount --bind /etc/localtime "$JAIL/etc/localtime" && mount -o remount,bind,ro "$JAIL/etc/localtime"; fi',
+    'if [ -d /etc/ssl/certs ]; then mkdir -p "$JAIL/etc/ssl/certs" && mount -n --bind /etc/ssl/certs "$JAIL/etc/ssl/certs" && mount -n -o remount,bind,ro "$JAIL/etc/ssl/certs"; fi',
+    'if [ -d /etc/fonts ]; then mkdir -p "$JAIL/etc/fonts" && mount -n --bind /etc/fonts "$JAIL/etc/fonts" && mount -n -o remount,bind,ro "$JAIL/etc/fonts"; fi',
+    'if [ -f /etc/mime.types ]; then touch "$JAIL/etc/mime.types" && mount -n --bind /etc/mime.types "$JAIL/etc/mime.types" && mount -n -o remount,bind,ro "$JAIL/etc/mime.types"; fi',
+    'if [ -f /etc/localtime ]; then touch "$JAIL/etc/localtime" && mount -n --bind /etc/localtime "$JAIL/etc/localtime" && mount -n -o remount,bind,ro "$JAIL/etc/localtime"; fi',
     // 按需只读挂载 NAS 持久化办公工具链与中文字体
-    'if [ -n "$VENV_PATH" ] && [ -d "$VENV_PATH" ]; then mkdir -p "$JAIL/opt/workbench-venv" && mount --bind "$VENV_PATH" "$JAIL/opt/workbench-venv" && mount -o remount,bind,ro "$JAIL/opt/workbench-venv"; fi',
-    'if [ -n "$FONTS_PATH" ] && [ -d "$FONTS_PATH" ]; then mkdir -p "$JAIL/opt/workbench-fonts" && mount --bind "$FONTS_PATH" "$JAIL/opt/workbench-fonts" && mount -o remount,bind,ro "$JAIL/opt/workbench-fonts"; fi',
+    'if [ -n "$VENV_PATH" ] && [ -d "$VENV_PATH" ]; then mkdir -p "$JAIL/opt/workbench-venv" && mount -n --bind "$VENV_PATH" "$JAIL/opt/workbench-venv" && mount -n -o remount,bind,ro "$JAIL/opt/workbench-venv"; fi',
+    'if [ -n "$FONTS_PATH" ] && [ -d "$FONTS_PATH" ]; then mkdir -p "$JAIL/opt/workbench-fonts" && mount -n --bind "$FONTS_PATH" "$JAIL/opt/workbench-fonts" && mount -n -o remount,bind,ro "$JAIL/opt/workbench-fonts"; fi',
     // 最小设备节点
-    'for d in null zero urandom random; do touch "$JAIL/dev/$d" && mount --bind "/dev/$d" "$JAIL/dev/$d"; done',
+    'for d in null zero urandom random; do touch "$JAIL/dev/$d" && mount -n --bind "/dev/$d" "$JAIL/dev/$d"; done',
     // 瞬时内存 /tmp 与本私聊专属可写 /workspace
-    'mount -t tmpfs -o size=256m tmpfs "$JAIL/tmp"',
-    'mount --bind "$WORKSPACE" "$JAIL/workspace"',
+    'mount -n -t tmpfs -o size=256m tmpfs "$JAIL/tmp"',
+    'mount -n --bind "$WORKSPACE" "$JAIL/workspace"',
     // 仅在管理员批准受控外网时挂载本会话 UDS 代理套接字
-    'if [ "$HAS_NET" = "1" ] && [ -n "$EGRESS_SOCK" ] && [ -S "$EGRESS_SOCK" ]; then touch "$JAIL/run/egress.sock" && mount --bind "$EGRESS_SOCK" "$JAIL/run/egress.sock"; fi',
+    'if [ "$HAS_NET" = "1" ] && [ -n "$EGRESS_SOCK" ] && [ -S "$EGRESS_SOCK" ]; then touch "$JAIL/run/egress.sock" && mount -n --bind "$EGRESS_SOCK" "$JAIL/run/egress.sock"; fi',
     // 写入极简内层引导脚本到只读 /opt/wb_runner.py
     'printf "%s" "$INNER_PY" > "$JAIL/opt/wb_runner.py"',
     'chmod 0555 "$JAIL/opt/wb_runner.py"',
@@ -454,41 +539,48 @@ export async function executeInWorkbenchSandbox(
     'cd "$JAIL"',
     'pivot_root . oldroot',
     'cd /',
-    'exec /usr/bin/python3 /opt/wb_runner.py "$CMD_TEXT" "$CWD_IN" "$MAX_FSIZE_MB" "$MAX_NPROC" "$CPU_SEC" "$HAS_NET"',
+    'exec /usr/bin/python3 /opt/wb_runner.py "$CMD_TEXT" "$CWD_IN" "$MAX_FSIZE_MB" "$MAX_NPROC" "$CPU_SEC" "$HAS_NET" "$MAX_AS_MB"',
   ].join('\n');
 
+  const unshareArgs = [
+    '-U',
+    '-r',
+    '-m',
+    '-p',
+    '-n',
+    '--fork',
+    '--kill-child=SIGKILL',
+    '/bin/bash',
+    '--norc',
+    '--noprofile',
+    '-c',
+    jailSetupScript,
+    '--',
+    opts.workspaceDir,
+    hasNet ? String(opts.egressSocketPath) : '',
+    opts.toolchainVenvPath || '',
+    opts.toolchainFontsPath || '',
+    innerPy,
+    cmd,
+    sandboxCwd,
+    String(opts.maxSingleFileMb),
+    String(opts.maxProcesses),
+    String(effectiveTimeoutSec + 5),
+    hasNet ? '1' : '0',
+    String(maxAsMb),
+  ];
+
+  const spawnCmd = nonRoot ? 'setpriv' : 'unshare';
+  const spawnArgs = nonRoot
+    ? [`--reuid=${nonRoot.uid}`, `--regid=${nonRoot.gid}`, '--clear-groups', 'unshare', ...unshareArgs]
+    : unshareArgs;
+
   return new Promise<WorkbenchExecResult>((resolve) => {
-    const child = spawn(
-      'unshare',
-      [
-        '-U',
-        '-r',
-        '-m',
-        '-p',
-        '-n',
-        '--fork',
-        '/bin/bash',
-        '-c',
-        jailSetupScript,
-        '--',
-        opts.workspaceDir,
-        hasNet ? String(opts.egressSocketPath) : '',
-        opts.toolchainVenvPath || '',
-        opts.toolchainFontsPath || '',
-        innerPy,
-        cmd,
-        sandboxCwd,
-        String(opts.maxSingleFileMb),
-        String(opts.maxProcesses),
-        String(effectiveTimeoutSec + 5),
-        hasNet ? '1' : '0',
-      ],
-      {
-        shell: false,
-        env: { PATH: '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin' },
-        stdio: ['ignore', 'pipe', 'pipe'],
-      },
-    );
+    const child = spawn(spawnCmd, spawnArgs, {
+      shell: false,
+      env: { PATH: '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin' },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
 
     let stdout = '';
     let stderr = '';
@@ -496,31 +588,35 @@ export async function executeInWorkbenchSandbox(
     let timedOut = false;
     let aborted = false;
     let killedReason: string | undefined;
+    const trackedDescendants = new Set<number>();
 
     const killChild = (reason: string, flags?: { timedOut?: boolean; aborted?: boolean }) => {
       if (killedReason) return;
       killedReason = reason;
       if (flags?.timedOut) timedOut = true;
       if (flags?.aborted) aborted = true;
-      try {
-        if (!child.killed) child.kill('SIGKILL');
-      } catch {
-        // ignore
-      }
+      killProcessTree(child.pid, trackedDescendants);
     };
 
     const timer = setTimeout(() => {
       killChild(`命令执行超时 (${effectiveTimeoutSec}s)`, { timedOut: true });
     }, effectiveTimeoutSec * 1000);
 
-    // RSS 内存看门狗（每 500ms 巡检整棵沙箱进程树）
+    // RSS 内存看门狗（每 400ms 巡检整棵沙箱进程树并记录子孙 PID；直到 finalize 清除前持续监控）
     const rssMonitor = setInterval(() => {
-      if (!child.pid || child.killed) return;
+      if (!child.pid) return;
+      for (const p of collectDescendantPidsFromProc(child.pid)) {
+        trackedDescendants.add(p);
+      }
+      if (killedReason) {
+        killProcessTree(child.pid, trackedDescendants);
+        return;
+      }
       const rssMb = readProcessTreeRssMb(child.pid);
       if (rssMb > opts.maxMemoryMb) {
         killChild(`沙箱内存超限 (${rssMb.toFixed(0)}MB > ${opts.maxMemoryMb}MB)`);
       }
-    }, 500);
+    }, 400);
 
     const onAbort = () => {
       killChild('管理员在控制台强制中止了工作台任务', { aborted: true });
@@ -554,6 +650,8 @@ export async function executeInWorkbenchSandbox(
       if (opts.signal) {
         opts.signal.removeEventListener('abort', onAbort);
       }
+      // 兜底确保整棵子孙进程树已彻底退出后再清洗工作区（R-04）
+      killProcessTree(child.pid, trackedDescendants);
       // 命令结束后立刻二次清洗工作区中的符号链接/FIFO/设备节点，并检查总容量
       try {
         const cleaned = sanitizeSandboxTree(opts.workspaceDir, { removeUnsafe: true });

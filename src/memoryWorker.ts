@@ -6,7 +6,7 @@ import { AiStudioClient, type AiStudioImageAttachment } from './aiStudioClient.j
 import { ConfigManager } from './config.js';
 import { GeminiDecisionClient } from './decisionClient.js';
 import { IdentityStore } from './identityStore.js';
-import { DiaryMemoryStore, isConfiguredAdmin } from './memoryStore.js';
+import { DiaryMemoryStore, evaluateAutoMemoryPolicy, isConfiguredAdmin } from './memoryStore.js';
 import { detectInstructionLikeMemory } from './securityUtils.js';
 import { resolveEffectiveMemoryThresholds } from './thresholdResolver.js';
 import type {
@@ -468,20 +468,25 @@ class MemoryWorkerRunner {
       const incomingRecords = windowRecords.filter((r) => r.direction === 'incoming');
       const requireApproval = memCfg.requireApprovalForAutoExtract !== false;
       const allowGroupAuto = memCfg.allowGroupAutoMemory === true;
-      const validMsgIds = new Set(windowRecords.map((r) => r.id));
+      const batchMsgs = incomingRecords.map((r) => ({ id: r.id, senderId: r.senderId }));
 
       for (const item of rawFacts.slice(0, 3)) {
         const content = (item.text || item.content || '').trim();
         if (!content) continue;
 
-        const sourceMsgIds = Array.isArray(item.sourceMessageIds)
-          ? item.sourceMessageIds.map((m) => String(m).trim()).filter((id) => validMsgIds.has(id))
-          : incomingRecords.map((r) => r.id).slice(-3);
-        const primaryMsg =
-          incomingRecords.find((r) => sourceMsgIds.includes(r.id)) ||
-          incomingRecords[incomingRecords.length - 1];
-        const authorId = primaryMsg?.senderId;
-        const authorIsAdmin = isConfiguredAdmin(authorId, adminIds);
+        // R-06: 宿主级归因与待审门控（群聊永远进待审，禁止靠模型挑选管理员 sourceMessageIds 提权）
+        const policy = evaluateAutoMemoryPolicy({
+          chatType: chat.type,
+          content,
+          tier,
+          defaultTtlHours,
+          requireApproval,
+          allowGroupAuto,
+          adminIds,
+          batchMessages: batchMsgs,
+          claimedSourceMessageIds: item.sourceMessageIds,
+        });
+        const { sourceMessageIds: sourceMsgIds, authorId, authorIsAdmin, effectiveTier, effectiveTtlHours, mustQueueForApproval } = policy;
 
         const subjectId = this.identityStore.resolveIdByName(
           item.subject,
@@ -493,22 +498,6 @@ class MemoryWorkerRunner {
         const scopeLabel = chat.name;
         const kind: MemoryFactKind =
           item.kind === 'preference' || item.kind === 'event' ? item.kind : 'fact';
-
-        // 群聊普通成员强制降级为 secondary 且 TTL <= 72h
-        const effectiveTier: MemoryTier =
-          chat.type === 'group' && !authorIsAdmin ? 'secondary' : tier;
-        const effectiveTtlHours =
-          effectiveTier === 'secondary'
-            ? Math.min(72, Math.max(1, defaultTtlHours))
-            : undefined;
-
-        const instrCheck = detectInstructionLikeMemory(content);
-
-        // F-03: 默认全部先进入待审队列；群聊关闭直接写长期库；指令式内容严禁自动入库
-        const mustQueueForApproval =
-          requireApproval ||
-          instrCheck.flagged ||
-          (chat.type === 'group' && (!allowGroupAuto || !authorIsAdmin));
 
         if (mustQueueForApproval) {
           const queued = this.memoryStore.enqueuePendingCandidate({
@@ -810,7 +799,17 @@ class MemoryWorkerRunner {
   }
 
   private async handleWorkbenchCheck(msg: Record<string, unknown>): Promise<void> {
-    if (!this.running) return;
+    const reqId = typeof msg.reqId === 'string' ? msg.reqId : '';
+    const replyRpc = (result: Record<string, unknown>) => {
+      if (reqId) {
+        port.postMessage({ type: 'workbench_check_reply', reqId, ...result });
+      }
+    };
+
+    if (!this.running) {
+      replyRpc({ needWorkbench: false });
+      return;
+    }
     const chatId = String(msg.chatId || '').trim();
     const chatName = String(msg.chatName || chatId).trim();
     const senderId = String(msg.senderId || '').trim();
@@ -821,7 +820,10 @@ class MemoryWorkerRunner {
       : [];
     const hasOfficeAttachment = Boolean(msg.hasOfficeAttachment);
 
-    if (!chatId || this.workbenchCheckingChats.has(chatId)) return;
+    if (!chatId || this.workbenchCheckingChats.has(chatId)) {
+      replyRpc({ needWorkbench: false });
+      return;
+    }
     this.workbenchCheckingChats.add(chatId);
 
     try {
@@ -831,7 +833,10 @@ class MemoryWorkerRunner {
         // ignore transient reload error
       }
       const wbCfg = this.config.getWorkbenchSettings();
-      if (!wbCfg.enabled) return;
+      if (!wbCfg.enabled) {
+        replyRpc({ needWorkbench: false });
+        return;
+      }
 
       const myNick = this.me?.nickname || '哈基米猫猫';
       const history = this.loadHistory(chatId);
@@ -914,15 +919,17 @@ class MemoryWorkerRunner {
         needWorkbench = hasOfficeAttachment;
       }
 
-      if (!needWorkbench) return;
+      if (!needWorkbench) {
+        replyRpc({ needWorkbench: false, decisionProb: workbenchProb });
+        return;
+      }
 
       const summaryRaw =
         latestText ||
         (attachmentNames.length > 0 ? `发送附件：${attachmentNames.join('、')}` : '请求工作台处理文档或写稿');
       const triggerSummary = summaryRaw.length > 180 ? `${summaryRaw.slice(0, 180)}…` : summaryRaw;
 
-      port.postMessage({
-        type: 'workbench_detected',
+      const payload = {
         chatId,
         chatName,
         senderId,
@@ -934,7 +941,16 @@ class MemoryWorkerRunner {
         decisionProb: workbenchProb,
         networkRecommended: workbenchNeedNetwork,
         networkProb: workbenchNetworkProb,
-      });
+      };
+
+      if (reqId) {
+        replyRpc({ needWorkbench: true, payload });
+      } else {
+        port.postMessage({
+          type: 'workbench_detected',
+          ...payload,
+        });
+      }
     } finally {
       this.workbenchCheckingChats.delete(chatId);
     }

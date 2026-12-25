@@ -60,6 +60,91 @@ export function isConfiguredAdmin(senderId: string | undefined, adminIds?: strin
   return adminIds.some((id) => String(id || '').trim() === clean);
 }
 
+/**
+ * R-06: 由宿主持有的自动记忆作者归因与待审门控策略。
+ * - 群聊自动提炼永远进入待审队列（即使 requireApproval=false 且 allowGroupAutoMemory=true）
+ * - `authorIsAdmin` 仅当引用的全部来源消息（且均存在于本批）均来自管理员时才为 true
+ * - 当模型未提供有效 `sourceMessageIds` 时，默认取本批最新一条实际消息，而非第一条
+ */
+export function evaluateAutoMemoryPolicy(params: {
+  chatType: 'group' | 'direct';
+  content: string;
+  tier: MemoryTier;
+  defaultTtlHours: number;
+  requireApproval: boolean;
+  allowGroupAuto: boolean;
+  adminIds?: string[];
+  batchMessages: Array<{ id: string; senderId?: string }>;
+  claimedSourceMessageIds?: unknown[];
+}): {
+  sourceMessageIds: string[];
+  authorId: string | undefined;
+  authorIsAdmin: boolean;
+  effectiveTier: MemoryTier;
+  effectiveTtlHours: number | undefined;
+  mustQueueForApproval: boolean;
+  instructionFlagged: boolean;
+} {
+  const validMap = new Map<string, { id: string; senderId?: string }>();
+  for (const m of params.batchMessages) {
+    if (m?.id) validMap.set(String(m.id), m);
+  }
+  const claimed = Array.isArray(params.claimedSourceMessageIds)
+    ? Array.from(
+        new Set(
+          params.claimedSourceMessageIds
+            .map((x) => String(x || '').trim())
+            .filter((id) => validMap.has(id)),
+        ),
+      )
+    : [];
+
+  const latestMsg = params.batchMessages[params.batchMessages.length - 1];
+  const sourceMessageIds = claimed.length > 0 ? claimed : latestMsg ? [latestMsg.id] : [];
+  const referencedMsgs = sourceMessageIds
+    .map((id) => validMap.get(id))
+    .filter((m): m is { id: string; senderId?: string } => Boolean(m));
+
+  const primaryMsg = referencedMsgs[referencedMsgs.length - 1] || latestMsg;
+  const authorId = primaryMsg?.senderId;
+
+  const allReferencedAdmin =
+    referencedMsgs.length > 0 &&
+    referencedMsgs.every((m) => isConfiguredAdmin(m.senderId, params.adminIds));
+  const allBatchAdmin =
+    params.batchMessages.length > 0 &&
+    params.batchMessages.every((m) => isConfiguredAdmin(m.senderId, params.adminIds));
+
+  // 群聊中若本批混有非管理员消息，严禁因模型挑选管理员 ID 而提权
+  const authorIsAdmin =
+    params.chatType === 'group' ? allReferencedAdmin && allBatchAdmin : allReferencedAdmin;
+
+  const effectiveTier: MemoryTier =
+    params.chatType === 'group' && !authorIsAdmin ? 'secondary' : params.tier;
+  const effectiveTtlHours =
+    effectiveTier === 'secondary'
+      ? Math.min(72, Math.max(1, params.defaultTtlHours))
+      : undefined;
+
+  const instrCheck = detectInstructionLikeMemory(params.content);
+
+  // R-06: 群聊自动提炼永远进入待审队列，禁止自动直写长期库
+  const mustQueueForApproval =
+    params.requireApproval ||
+    instrCheck.flagged ||
+    params.chatType === 'group';
+
+  return {
+    sourceMessageIds,
+    authorId,
+    authorIsAdmin,
+    effectiveTier,
+    effectiveTtlHours,
+    mustQueueForApproval,
+    instructionFlagged: instrCheck.flagged,
+  };
+}
+
 function makeId(prefix = 'mem'): string {
   return `${prefix}_${crypto.randomBytes(4).toString('hex')}`;
 }

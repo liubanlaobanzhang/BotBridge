@@ -13,6 +13,7 @@ export function resolveEffectiveWorkbenchSettings(settings: Settings): Workbench
   const wb = settings.workbench;
   return {
     enabled: wb?.enabled !== false,
+    systemPromptEnabled: wb?.systemPromptEnabled !== false,
     detectThreshold: Number.isFinite(wb?.detectThreshold) ? Number(wb!.detectThreshold) : 0.65,
     networkRecommendThreshold: Number.isFinite(wb?.networkRecommendThreshold)
       ? Number(wb!.networkRecommendThreshold)
@@ -116,6 +117,10 @@ export class ConfigManager {
     return this.getPersonaPromptFor('agy', this.settings.agy.model);
   }
 
+  getWorkbenchSystemPrompt(): string {
+    return this.personaCache.get('workbench') || '';
+  }
+
   getPersonaPromptFor(backend: BackendKind, model?: string): string {
     if (model && this.settings.persona.modelPromptFiles?.[model]) {
       const hit = this.personaCache.get(model);
@@ -165,6 +170,12 @@ export class ConfigManager {
         'dsh',
       );
     }
+    if (key === 'workbench') {
+      return this.assertPersonaRelPath(
+        this.settings.persona.workbenchSystemPromptFile || 'prompts/workbench-system.md',
+        'workbench',
+      );
+    }
     const trimmedKey = String(key || '').trim();
     if (!trimmedKey || trimmedKey === '.' || trimmedKey === '..' || trimmedKey.includes('/') || trimmedKey.includes('\\') || trimmedKey.includes('..')) {
       throw new Error(`非法的人设键名: ${key}`);
@@ -184,6 +195,7 @@ export class ConfigManager {
   getAllPersonas(): PersonaEntry[] {
     const agyRel = this.settings.persona.systemPromptFile || 'prompts/persona.md';
     const dshRel = this.settings.persona.dshSystemPromptFile || 'prompts/persona-dsh.md';
+    const wbRel = this.settings.persona.workbenchSystemPromptFile || 'prompts/workbench-system.md';
     const list: PersonaEntry[] = [
       {
         key: 'agy',
@@ -196,6 +208,12 @@ export class ConfigManager {
         label: `替班 | dsh-tui (${this.settings.dshFallback?.model || 'deepseek-v4.1-flash'})`,
         filePath: dshRel,
         content: this.personaCache.get('dsh') || '',
+      },
+      {
+        key: 'workbench',
+        label: `工作台 | agy 系统提示词`,
+        filePath: wbRel,
+        content: this.personaCache.get('workbench') || '',
       },
     ];
 
@@ -244,7 +262,7 @@ export class ConfigManager {
     this.personaCache.set(key, content.trim());
 
     // 如果是新模型的自定义人设，自动写回 settings.json 的 modelPromptFiles
-    if (key !== 'agy' && key !== 'dsh') {
+    if (key !== 'agy' && key !== 'dsh' && key !== 'workbench') {
       const rel = path.relative(this.rootDir, filePath).replace(/\\/g, '/');
       if (!this.settings.persona.modelPromptFiles) {
         this.settings.persona.modelPromptFiles = {};
@@ -286,6 +304,10 @@ export class ConfigManager {
         '你是前来替班的 DeepSeek 小鲸鱼，正在微信群和私聊里陪大家轻松聊天。',
       ),
     );
+    this.personaCache.set(
+      'workbench',
+      readOrDefault(this.getPersonaFilePath('workbench'), ''),
+    );
 
     const extras = this.settings.persona.modelPromptFiles || {};
     for (const [modelId] of Object.entries(extras)) {
@@ -323,6 +345,9 @@ export class ConfigManager {
     }
     if (s.persona?.dshSystemPromptFile) {
       this.assertPersonaRelPath(s.persona.dshSystemPromptFile, 'persona.dshSystemPromptFile');
+    }
+    if (s.persona?.workbenchSystemPromptFile) {
+      this.assertPersonaRelPath(s.persona.workbenchSystemPromptFile, 'persona.workbenchSystemPromptFile');
     }
     if (s.persona?.modelPromptFiles && typeof s.persona.modelPromptFiles === 'object') {
       for (const [modelKey, relPath] of Object.entries(s.persona.modelPromptFiles)) {

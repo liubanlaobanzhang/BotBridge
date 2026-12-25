@@ -1,13 +1,24 @@
+import fs from 'node:fs';
 import net from 'node:net';
 import readline from 'node:readline';
 
 /**
  * 极简无状态 MCP stdio 桥接进程（运行在 agy 隔离挂载命名空间内）：
  * - 不直接执行任何宿主机命令，只把 MCP JSON-RPC 工具调用转发至宿主挂载的专属 Unix Socket
- * - 真正命令执行由宿主 WorkbenchManager 在全新 pivot_root + unshare(-U -r -m -p -n) 硬沙箱中完成
+ * - 每轮携带一次性随机 authToken（来自只读 token 文件 argv[3] 或环境变量 WB_MCP_TOKEN），由宿主恒定时间校验
+ * - 真正命令执行由宿主 WorkbenchManager 在全新 pivot_root + unshare(-U -r -m -p -n --kill-child=SIGKILL) 硬沙箱中完成
  */
 
 const socketPath = process.argv[2] || '/tmp/.agy-ns-jail/wb-mcp.sock';
+const tokenFilePath = process.argv[3] || '';
+let authToken = (process.env.WB_MCP_TOKEN || '').trim();
+if (!authToken && tokenFilePath) {
+  try {
+    authToken = fs.readFileSync(tokenFilePath, 'utf-8').trim();
+  } catch {
+    authToken = '';
+  }
+}
 
 interface JsonRpcReq {
   jsonrpc?: string;
@@ -135,6 +146,7 @@ async function handleRequest(req: JsonRpcReq): Promise<void> {
     try {
       const hostRes = await callHostOverUds({
         action: 'exec',
+        authToken,
         command: String(args.command || ''),
         cwdRel: typeof args.cwd === 'string' ? args.cwd : undefined,
         timeoutSeconds:

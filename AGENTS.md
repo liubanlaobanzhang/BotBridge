@@ -20,9 +20,9 @@
 - **常用脚本**：
   - `npm run build`：编译 TypeScript 到 `dist/`
   - `npm run start:prod`：`node dist/index.js`（线上 `supervisord` 托管）
-  - `npm run test:security`：`node --test tests/security.regression.test.mjs`（9 项安全与 Gemini Live 回归测试）
-  - `node --test tests/workbench.security.test.mjs`（6 项工作台模型规范化、工具白名单、外网拦截、cwd 防穿越、交付文件 diff 与系统提示词限长隔离测试）
-  - `node --test tests/mention.utils.test.mjs` / `tests/wx.file_upload.test.mjs`：@ 提及与文件上传相关测试
+  - `npm run test:security`：`node --test tests/security.regression.test.mjs`（15 项安全、R-01~R-08、密钥轮换同步与 Gemini Live 回归测试）
+- `node --test tests/workbench.security.test.mjs`（9 项工作台模型规范化、工具白名单、外网拦截、cwd 防穿越、交付文件 diff、系统提示词限长隔离、UDS token 鉴权、轨迹去重/上限与 V-01 禁止内置 `search_web` 测试）
+- `node --test tests/mention.utils.test.mjs` / `tests/wx.file_upload.test.mjs`：@ 提及与文件上传相关测试（合计 31 项）
 
 ## 2. 模块结构（`src/`）
 
@@ -67,7 +67,7 @@
 ### 2.5 前端与提示词
 - `public/index.html`、`public/app.js`、`public/theme-init.js`、`public/logo.jpg`：
   - 主导航标签：`总览`、`监听会话`、`工作台`、`实时日志`、`记忆与人设`、`引擎与策略`、`阈值设置`、`系统与安全`。
-  - 工作台页面含：顶部授权/异常提醒横幅、异常报告卡片、待审批队列（复用监听会话同款分组模型/思考强度选择器、Passkey 二次验证审批、Decision 外网建议预选）、生效中授权窗口与一键强停（已融合可点击的任务横条列表，点击横条弹出原生 `<dialog id="wb-trace-dialog">` 悬浮窗查看 **Agent 思维链与命令执行实时视图**：SSE 实时更新 + 运行历史切换 + 类型筛选 + 单条思维链/工具调用参数/工具返回/沙箱命令及 `stdout/stderr` 均默认折叠并记忆展开状态）、手动主动授权、6h 沙箱文件浏览/下载/续期/清空、**工作台系统提示词（agy）编辑器**（独立于聊天人设，支持启停开关/字符计数/热重载，并同步到「记忆与人设」下拉框）、工作台参数与 Telegram/方糖推送配置。
+  - 工作台页面采用左右两栏布局（`<980px` 自动单栏）：左栏为「生效中授权窗口 & 运行中任务」（任务横条格式 `[状态]HH:MM:SS ·会话名·模型 (N思维链/M命令)`，点击弹出原生 `<dialog id="wb-trace-dialog">` 悬浮窗查看 **Agent 思维链与命令执行实时视图**：SSE 实时更新 + 运行历史切换 + 类型筛选 + 单条思维链/工具调用参数/工具返回/沙箱命令及 `stdout/stderr` 均默认折叠并记忆展开状态）与「实时命令与外网安检审计流」；右栏为「待审批工作台授权队列」（复用监听会话同款分组模型/思考强度选择器、Passkey 二次验证审批、Decision 外网建议预选）与「6 小时独立隔离沙箱文件管理」。已移除工作台选项卡下的独立「工作台系统提示词（agy）」板块；「工作台参数、护栏与外部提醒推送」改为顶部按钮打开高度占屏幕 70% 的悬浮窗（`<dialog id="wb-settings-dialog">`，符合 `DESIGN.md` 悬浮窗高度不超过窗口 70% 规范）。
   - 「记忆与人设」页面含：`diary.md` 记忆库增删改查、待审记忆候选队列（含一键 `审批：开/关` 切换按钮）、记忆参数区 `requireApprovalForAutoExtract` 与 `allowGroupAutoMemory` 开关。
 - `prompts/`：`persona.md`（主班 `agy`，线上较新）、`persona-dsh.md`（替班 `dsh-tui`）、`workbench-system.md`（工作台 `agy` 专用系统提示词，Antigravity 风格工程与沙箱协作规范）。
 
@@ -75,9 +75,14 @@
 
 ## 3. 核心设计约束与安全不变量
 
-- **工作台双层硬隔离**：`agy` 侧永远禁用原生 `run_command`/浏览器/无关 MCP；仅允许 `workbench_exec` 经短路径 UDS（`/tmp/.wb-run/m-*.sock`，规避 Linux 107 字节 `UNIX_PATH_MAX` 与 NFS 限制）交由宿主 `pivot_root` 沙箱执行。
-- **安全告警纯净化**：正常的工作台审批申请和沙箱到期提示仅走工作台专属横幅与面板；红框「安全与权限墙实时告警」仅记录越权调用终端/禁用工具、沙箱非法符号链接、高危回传附件拦截、登录锁定等真实安全事件。
-- **审批强保护**：工作台「批准并执行」与「主动授权」强制通过服务端 Passkey 二次验证验签，且用途（`approve:<reqId>` / `manual_grant:<chatId>`）单次绑定消费。
+- **工作台与聊天隔离架构（复审加固后）**：
+  - 所有沙箱与私有 HOME 位于 `<rootDir>/sandboxes/`（`0710 root:node`，与 `0700 root:root` 的 `data/` 解耦）：`chat/<hash>`、`workbench/<hash>`、`fast/<slotId>`、`homes/<kind>_<hash>`、`ro-auth/`（仅复制最小 9 个 OAuth/状态文件 `0440` + 空只读 `mcp_config.json`/`plugins`/`node_modules`）。
+  - `agy` 与工作台命令子进程在 Linux root 下通过 `setpriv --reuid=1000 --regid=1000 --clear-groups` + `unshare -U -r -m` + `mount -n` 降权隔离运行，私有 `tmpfs /tmp` 遮蔽宿主 `/tmp` 与 `/tmp/.wb-run`，宿主预解析真实 `agy.real` 二进制；不支持隔离时 fail-closed 拒绝执行。
+  - `agy` 侧永远禁用原生 `run_command`/浏览器/无关 MCP；聊天模式始终注入 inline `permissions.deny` 并在宿主 `step_update` 强制校验读写路径（`validateToolCallPaths`）与 `jsonSchema` 统一走受审计 `stream-json`（禁止 `execAgy` 跑 `-p`/`--json-schema`）；工作台命令通过短路径 UDS（`/tmp/.wb-run/m-*.sock` + 每轮 32 字节 `authToken` + 串行 FIFO 队列）交由宿主 `pivot_root` + `--kill-child=SIGKILL` 沙箱执行。
+  - **V-01 工作台联网约束**：工作台策略（`isToolAllowedInWorkbench`）与 `buildWorkbenchPermissionsInlineJson` 均禁止内置 `search_web`（并写入 `permissions.deny`），因为 agy 主进程共享宿主网络、内置搜索不会经过 `allowNetwork` 开关与 `WorkbenchEgressProxy` 审计；工作台联网调研必须通过 `workbench_exec` 子沙箱和受控外网代理。聊天模式仍保留 `search_web`。
+  - **注**：`agy 1.6.4` 的 `init.tools` 固定广播 60 个内置工具名，代码默认 `enforceStrictToolAllowlist !== false`（fail-closed），线上 `settings.json` 因版本限制显式置 `false` 并由 `permissions.deny` + 宿主拦截 + 降权隔离兜底。
+- **审批与配置强保护**：工作台「批准并执行」「主动授权」「续期授权」「续期沙箱」全部强制通过服务端 Passkey 二次验证（用途单次绑定消费）；`allowAdminAutoApprove` 开启时强制断网 `allowNetwork=false`；`/api/settings` 锁定 `agy` 安全开关、`webUi.auth.*` 与 `security.adminIds`；`verifySessionToken` 拒绝无 `jti` / `v !== 2` 的旧 Token。
+- **记忆归因与出站附件**：群聊自动提炼永远进入待审队列（`evaluateAutoMemoryPolicy`）；自动回传附件移除 `.rtf`，文本全文件扫描、PDF 全文件 + FlateDecode 解压扫描、OOXML ZIP 中央目录与外部关系校验。
 - **私聊并发语义**：私聊生成或判定期间收到新消息，严格追加到当前主会话队列（`queuedDirectBatch` / `directEvalInFlight`），默认不进入备用快反槽位；识别到需工作台且待审批时，主动通知私聊用户并跳过本轮普通回复；工作台异常不扣减授权轮数且后台弹出异常报告。
 - **模型后缀规则**：`agy` 模型 ID 最后一个 `-` 后即思考强度（如 `gemini-helium-low`、`gemini-4-neon-medium`），不得出现 `--model xxx-low --effort medium` 冲突。
 
@@ -180,11 +185,14 @@ curl -sf http://127.0.0.1:3721/api/auth/status
 ## 5. 当前 Git 与同步状态（2026-12-25）
 
 - 最近已提交：`f160164`（工作台初版上线）、`3b46d5c`（模型-思考强度规范化、Passkey 审批二次验证、CSS 与告警修复）。
-- 当前工作区与 `qwenpaw` 线上保持 SHA-256 一致，但包含上一轮尚未 `git commit` 的改动：
+- 当前工作区与 `qwenpaw` 线上保持 SHA-256 一致（含本轮复审修复，尚未 `git commit`）：
+  - **密钥轮换同步修复（2026-12-26）**：修复通过 Web UI `PUT /api/settings` 更新密钥时新 Key 仅写入 `settings.json` 而被 `data/.env.secrets` 旧 Key 覆盖导致 401 的问题（新增 `extractIncomingSecretUpdates` + `upsertExternalSecrets` 原子写入 `data/.env.secrets` `0600` 并清空 `settings.json` 明文字段；`TRACE_SECRET_RE` 增加 `AQ.` 前缀脱敏）；已同步 `qwenpaw` 并通过 30/30 回归测试，实测 `gemini-decision-2` 恢复 HTTP 200（`295ms`）。
+  - **安全复审修复（R-01 ～ R-09，详见 `SECURITY_REAUDIT_FIX_REPORT_2026-12-25.md`）**：已同步 `qwenpaw`、远端 `npm run build` 与 **29/29 回归测试通过**、重启 `gemini-wechat` 正常运行；`decision.apiKey`/`aiStudio.apiKey` 已迁移至 `data/.env.secrets`（`0600`）并从 `settings.json` 清空；旧 `.agy-sandbox` 与 `data/workbench-san` 已清理；全部 4 组线上临时目录探针（`setpriv uid 1000` + 私有 HOME + `--conversation` 续聊、默认 strict init 拒绝、`stream-json --json-schema`、沙箱超时/abort 零孤儿进程）均通过；公网伪造三头仍 `isLocal=false`。
+  - **V-01 / V-02 补救（2026-12-26，详见 `SECURITY_REAUDIT_FIX_VERIFICATION_2026-12-26.md`）**：① V-01 已修复并同步 `qwenpaw`、远端 `npm run build` + **31/31 回归测试通过**（security 15 + workbench 9 + mention 4 + wx 3）、重启 `gemini-wechat` 正常运行；`search_web` 在工作台被宿主策略拒绝且不在 `permissions.allow`、已加入 `permissions.deny`，聊天模式不变；② V-02 已删除线上两份含旧明文 Key 的备份 `settings.json.bak.20261225` 与 `settings.json.bak.reaudit.20261225234241`，项目/日志明文 Key 模式扫描仅剩 `data/.env.secrets`（0600，预期）与测试中的合成 dummy 串；**旧的 `decision.apiKey`/`aiStudio.apiKey` 仍需用户在 Google 控制台手动吊销并轮换**。
   - UDS 套接字短路径 `/tmp/.wb-run/` 修复 `EADDRINUSE`
   - 命中工作台待审批时聊天线程跳过回复 + 私聊繁忙严格追加主会话
   - 修复 `agy` MCP 权限规则 `mcp(workbench/workbench_exec)` 与 `--mode auto`（实测生成 `out.docx` 成功）
-  - 后台工作台新增「Agent 思维链与命令执行实时视图」（`workbench_trace` SSE + `data/workbench-runs.json`），并已融合进「生效中授权窗口 & 运行中任务」板块（已同步 `qwenpaw`）：任务以横条展示，点击横条弹出 `<dialog id="wb-trace-dialog">` 悬浮窗，单条思维链、工具调用参数、工具返回、沙箱命令及 `stdout`/`stderr` 默认折叠且保留用户手动展开状态
+  - 工作台布局重构（已同步 `qwenpaw`，待 `git commit`）：任务横条改为 `[状态]HH:MM:SS ·会话名·模型 (N思维链/M命令)`；`DESIGN.md` 新增「悬浮窗高度最高不超过整个窗口的 70%」规范（`max-height: 70vh; max-height: 70dvh;`）；移除工作台选项卡下的「工作台系统提示词（agy）」板块；工作台改为左右两栏（左：生效中授权窗口 & 运行中任务、实时命令与外网安检审计流；右：待审批工作台授权队列、6 小时独立隔离沙箱文件管理）；「工作台参数、护栏与外部提醒推送」改为顶部按钮触发 `70vh/70dvh` 悬浮窗（`<dialog id="wb-settings-dialog">`）
   - 新增工作台 `agy` 独立系统提示词通道（`prompts/workbench-system.md`、`persona.workbenchSystemPromptFile`、`workbench.systemPromptEnabled`、`grant.systemPromptHash` 首次及变更后自动注入、`/api/workbench/system-prompt`、`composeWorkbenchPrompt` 24,000 字符独立预算、前端工作台编辑器与「记忆与人设」联动）
   - 调优 `src/decisionClient.ts` 提示词：`should_reply` 增强负面情绪安慰识别并在 `false_description` 显式豁免；修复 `secondary_ttl` 错别字与跨天/当日时间刻度语义冲突（注：`askSecondaryTtl` 当前无调用入口）
   - 新增记忆模块审批可选开关（已同步 `qwenpaw` 并重启生效，SHA-256 一致，待 `git commit`）：`POST /api/memory/approval-toggle`、`GET /api/memory/scopes` 返回 `requireApprovalForAutoExtract` / `allowGroupAutoMemory`、`mergeClientSettingsUpdate` 布尔规范化，以及前端待审队列一键 `审批：开/关` 按钮与记忆参数复选框（关闭审批后私聊普通事实直写本会话 `diary.md`，疑似指令风险内容仍强制待审，禁止自动写入 `global`）。

@@ -1,9 +1,106 @@
+import { spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import zlib from 'node:zlib';
 import type { Settings } from './types.js';
 
 export const SECRET_MASK_PLACEHOLDER = '__CONFIGURED_SECRET__';
+
+export interface NonRootSandboxIdentity {
+  uid: number;
+  gid: number;
+  user: string;
+}
+
+let cachedNonRootIdentity: NonRootSandboxIdentity | null | undefined = undefined;
+
+/**
+ * 探测当前 Linux 环境（当主进程以 root 运行时）是否支持通过 setpriv 降权至专用非特权用户（node, uid=1000）。
+ */
+export function detectNonRootSandboxIdentity(): NonRootSandboxIdentity | null {
+  if (cachedNonRootIdentity !== undefined) return cachedNonRootIdentity;
+  if (process.platform !== 'linux') {
+    cachedNonRootIdentity = null;
+    return null;
+  }
+  if (typeof process.getuid === 'function' && process.getuid() !== 0) {
+    cachedNonRootIdentity = null;
+    return null;
+  }
+  try {
+    const setprivCheck = spawnSync('which', ['setpriv'], { stdio: 'ignore', timeout: 2000 });
+    if (setprivCheck.status !== 0) {
+      cachedNonRootIdentity = null;
+      return null;
+    }
+    const passwd = fs.readFileSync('/etc/passwd', 'utf-8');
+    const candidates = ['node', 'nobody'];
+    for (const user of candidates) {
+      for (const line of passwd.split(/\r?\n/)) {
+        if (!line || line.startsWith('#')) continue;
+        const parts = line.split(':');
+        if (parts[0] === user && parts.length >= 4) {
+          const uid = Number(parts[2]);
+          const gid = Number(parts[3]);
+          if (Number.isInteger(uid) && uid > 0 && Number.isInteger(gid) && gid > 0) {
+            cachedNonRootIdentity = { uid, gid, user };
+            return cachedNonRootIdentity;
+          }
+        }
+      }
+    }
+  } catch {
+    // ignore
+  }
+  cachedNonRootIdentity = null;
+  return null;
+}
+
+/**
+ * 尝试在 Linux root 环境下递归或单层设置目录/文件属主为非特权沙箱用户。
+ */
+export function chownForSandboxUser(targetPath: string, recursive = false): void {
+  const ident = detectNonRootSandboxIdentity();
+  if (!ident || process.platform !== 'linux') return;
+  try {
+    const st = fs.lstatSync(targetPath);
+    if (st.isSymbolicLink()) return;
+    fs.chownSync(targetPath, ident.uid, ident.gid);
+    if (recursive && st.isDirectory()) {
+      for (const name of fs.readdirSync(targetPath)) {
+        chownForSandboxUser(path.join(targetPath, name), true);
+      }
+    }
+  } catch {
+    // ignore
+  }
+}
+
+/**
+ * 返回独立于 `data/`（保持 0700 root:root）的沙箱根目录 `<rootDir>/sandboxes`。
+ */
+export function getSandboxesBaseDir(rootDir: string): string {
+  return path.join(rootDir, 'sandboxes');
+}
+
+/**
+ * 创建 traverse-only（0710 root:<gid>）根目录：非特权 uid 可通过已知哈希路径进入自己的子目录，但无法列举其他会话。
+ */
+export function ensureTraverseOnlyDir(dirPath: string): void {
+  const ident = detectNonRootSandboxIdentity();
+  if (ident && process.platform === 'linux') {
+    fs.mkdirSync(dirPath, { recursive: true, mode: 0o710 });
+    try {
+      fs.chownSync(dirPath, 0, ident.gid);
+      fs.chmodSync(dirPath, 0o710);
+    } catch {
+      // ignore
+    }
+  } else {
+    ensureSecureDir(dirPath, 0o700);
+  }
+}
 
 /**
  * 以最小权限创建目录（POSIX 上设为 0o700）。
@@ -234,6 +331,7 @@ export function computeChatSandboxHash(chatId: string, salt = 'gemini-wechat-san
 
 /**
  * 为某个会话（或单轮）创建私有沙箱目录。
+ * 位于 `<rootDir>/sandboxes/chat/<chatHash>`（与 0700 root:root 的 `data/` 解耦，支持非特权 uid 1000 隔离）。
  */
 export function ensureIsolatedSandboxDir(
   rootDir: string,
@@ -241,18 +339,165 @@ export function ensureIsolatedSandboxDir(
   turnId?: string,
   salt?: string,
 ): string {
-  const base = path.join(rootDir, 'data', 'agent-sandboxes');
-  ensureSecureDir(base, 0o700);
+  const sandboxesRoot = getSandboxesBaseDir(rootDir);
+  ensureTraverseOnlyDir(sandboxesRoot);
+  const base = path.join(sandboxesRoot, 'chat');
+  ensureTraverseOnlyDir(base);
   const chatHash = computeChatSandboxHash(chatId, salt || rootDir);
   const chatDir = path.join(base, chatHash);
   ensureSecureDir(chatDir, 0o700);
+  chownForSandboxUser(chatDir, false);
   if (!turnId) {
     return chatDir;
   }
   const safeTurn = turnId.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 48);
-  const turnDir = path.join(chatDir, 'turns', safeTurn);
+  const turnsDir = path.join(chatDir, 'turns');
+  ensureSecureDir(turnsDir, 0o700);
+  chownForSandboxUser(turnsDir, false);
+  const turnDir = path.join(turnsDir, safeTurn);
   ensureSecureDir(turnDir, 0o700);
+  chownForSandboxUser(turnDir, false);
   return turnDir;
+}
+
+/**
+ * 为 agy 会话创建独立私有 HOME 目录，绝不共享宿主 `~/.gemini`、`brain/` 或 `config/mcp_config.json`。
+ */
+export function ensurePrivateAgyHomeDir(
+  rootDir: string,
+  key: string,
+  kind: 'chat' | 'workbench' | 'fast' | 'system' = 'chat',
+): string {
+  const sandboxesRoot = getSandboxesBaseDir(rootDir);
+  ensureTraverseOnlyDir(sandboxesRoot);
+  const homesBase = path.join(sandboxesRoot, 'homes');
+  ensureTraverseOnlyDir(homesBase);
+  const hash = computeChatSandboxHash(key, `${rootDir}:home:${kind}`);
+  const homeDir = path.join(homesBase, `${kind}_${hash}`);
+  ensureSecureDir(homeDir, 0o700);
+  ensureSecureDir(path.join(homeDir, '.gemini', 'antigravity-cli'), 0o700);
+  ensureSecureDir(path.join(homeDir, '.gemini', 'config', 'plugins'), 0o700);
+  ensureSecureDir(path.join(homeDir, '.gemini', 'config', 'node_modules'), 0o700);
+  ensureSecureDir(path.join(homeDir, '.config', 'antigravity'), 0o700);
+  chownForSandboxUser(homeDir, true);
+  return homeDir;
+}
+
+const MINIMAL_RO_GEMINI_FILES = [
+  'jetski-standalone-oauth-token-unified',
+  'jetski-standalone-oauth-token-unified-session',
+  'antigravity-cli/antigravity-oauth-token-unified',
+  'antigravity-cli/antigravity-oauth-token-unified-session',
+  'antigravity-cli/antigravity_state.pbtxt',
+  'antigravity-cli/jetski_state.pbtxt',
+  'antigravity-cli/installation_id',
+  'antigravity-cli/settings.json',
+];
+
+const MINIMAL_RO_ANTIGRAVITY_CFG_FILES = ['credential-user-scope'];
+
+/**
+ * 同步 agy 运行所需的最小只读凭据目录 `<rootDir>/sandboxes/ro-auth/`：
+ * - 仅复制 OAuth token 与最小状态文件（0440 root:<gid>）
+ * - 生成空的只读 `mcp_config.json`（`{}\n`）以及空的只读 `plugins/`、`node_modules/`
+ * - 严禁复制 `brain/`、`conversations/`、`config/config.json`、`config/mcp_config.json`、`config/plugins/`、`config/node_modules/`
+ */
+export function syncReadOnlyAgyAuthDir(rootDir: string, hostHome?: string): string {
+  const srcHome = hostHome || process.env.HOME || '/root';
+  const ident = detectNonRootSandboxIdentity();
+  const sandboxesRoot = getSandboxesBaseDir(rootDir);
+  ensureTraverseOnlyDir(sandboxesRoot);
+  const roRoot = path.join(sandboxesRoot, 'ro-auth');
+  const roGemini = path.join(roRoot, 'gemini');
+  const roCfg = path.join(roRoot, 'antigravity-cfg');
+  const roEmptyPlugins = path.join(roRoot, 'empty-plugins');
+  const roEmptyNodeModules = path.join(roRoot, 'empty-node-modules');
+
+  const mkRoDir = (d: string, mode = 0o750) => {
+    fs.mkdirSync(d, { recursive: true, mode });
+    if (process.platform !== 'win32') {
+      try {
+        if (ident) fs.chownSync(d, 0, ident.gid);
+        fs.chmodSync(d, mode);
+      } catch {
+        // ignore
+      }
+    }
+  };
+
+  mkRoDir(roRoot, 0o750);
+  mkRoDir(roGemini, 0o750);
+  mkRoDir(path.join(roGemini, 'antigravity-cli'), 0o750);
+  mkRoDir(roCfg, 0o750);
+  mkRoDir(roEmptyPlugins, 0o550);
+  mkRoDir(roEmptyNodeModules, 0o550);
+
+  const copyIfExists = (src: string, dst: string) => {
+    try {
+      if (!fs.existsSync(src)) return;
+      const lst = fs.lstatSync(src);
+      if (!lst.isFile() || lst.isSymbolicLink()) return;
+      const data = fs.readFileSync(src);
+      fs.mkdirSync(path.dirname(dst), { recursive: true });
+      const tmp = `${dst}.tmp.${process.pid}.${crypto.randomBytes(4).toString('hex')}`;
+      fs.writeFileSync(tmp, data, { mode: 0o440 });
+      if (process.platform !== 'win32') {
+        try {
+          if (ident) fs.chownSync(tmp, 0, ident.gid);
+          fs.chmodSync(tmp, 0o440);
+        } catch {
+          // ignore
+        }
+      }
+      fs.renameSync(tmp, dst);
+      if (process.platform !== 'win32') {
+        try {
+          if (ident) fs.chownSync(dst, 0, ident.gid);
+          fs.chmodSync(dst, 0o440);
+        } catch {
+          // ignore
+        }
+      }
+    } catch {
+      // ignore missing/unreadable credential file
+    }
+  };
+
+  const resolveRealDir = (p: string): string => {
+    try {
+      return fs.existsSync(p) ? fs.realpathSync(p) : p;
+    } catch {
+      return p;
+    }
+  };
+
+  const srcGeminiRoot = resolveRealDir(path.join(srcHome, '.gemini'));
+  for (const rel of MINIMAL_RO_GEMINI_FILES) {
+    copyIfExists(path.join(srcGeminiRoot, rel), path.join(roGemini, rel));
+  }
+
+  const srcCfgRoot = resolveRealDir(path.join(srcHome, '.config', 'antigravity'));
+  for (const rel of MINIMAL_RO_ANTIGRAVITY_CFG_FILES) {
+    copyIfExists(path.join(srcCfgRoot, rel), path.join(roCfg, rel));
+  }
+
+  // 始终覆盖写入空的只读 mcp_config.json
+  const emptyMcpPath = path.join(roRoot, 'empty-mcp_config.json');
+  try {
+    fs.writeFileSync(emptyMcpPath, '{}\n', { encoding: 'utf-8', mode: 0o440 });
+    if (process.platform !== 'win32') {
+      try {
+        if (ident) fs.chownSync(emptyMcpPath, 0, ident.gid);
+        fs.chmodSync(emptyMcpPath, 0o440);
+      } catch {
+        // ignore
+      }
+    }
+  } catch {
+    // ignore
+  }
+
+  return roRoot;
 }
 
 // ============================================================================
@@ -273,7 +518,6 @@ export const PASSIVE_OUTBOUND_EXTENSIONS = new Set([
   '.docx',
   '.xlsx',
   '.pptx',
-  '.rtf',
   '.mp3',
   '.wav',
   '.ogg',
@@ -415,11 +659,182 @@ function detectMagicBytes(head: Buffer): { mime: string; activeDanger?: string }
   return { mime: 'application/octet-stream' };
 }
 
+const MAX_INSPECT_FILE_BYTES = 25 * 1024 * 1024;
+const MAX_OOXML_ENTRIES = 500;
+const MAX_OOXML_TOTAL_INFLATED_BYTES = 64 * 1024 * 1024;
+
+const PDF_DANGEROUS_NAME_RE =
+  /\/(JavaScript|JS|Launch|OpenAction|AA|RichMedia|EmbeddedFile|EmbeddedFiles|GoToR|GoToE|SubmitForm|ImportData|XFA)\b/;
+
+const TEXT_ACTIVE_CONTENT_RE =
+  /(<!doctype\s+html|<html\b|<script\b|<iframe\b|<object\b|<embed\b|<applet\b|<svg\b|<form\b|<meta\s+http-equiv\s*=\s*["']?refresh\b|\bon(load|error|click|mouseover|focus|submit|animationstart|toggle)\s*=|javascript\s*:|vbscript\s*:|data\s*:\s*text\/html|\[internetshortcut\])/i;
+
+const OOXML_FORBIDDEN_ENTRY_RE =
+  /(?:^|\/)(vbaProject\.bin|vbaData\.xml|altChunk\b|embeddings\/|activeX\/|macros\/|externalLinks\/)/i;
+
+function decodePdfHexEscapes(input: string): string {
+  return input.replace(/#([0-9a-fA-F]{2})/g, (_m, hex: string) => {
+    const code = parseInt(hex, 16);
+    return Number.isFinite(code) && code >= 0x20 && code <= 0x7e ? String.fromCharCode(code) : _m;
+  });
+}
+
+function scanPdfBufferForActiveContent(buf: Buffer): string | null {
+  const checkText = (txt: string): string | null => {
+    if (PDF_DANGEROUS_NAME_RE.test(txt)) {
+      return '检测到 PDF 包含潜在活动内容（JavaScript/Launch/OpenAction/AA/EmbeddedFile 等）';
+    }
+    if (txt.includes('#')) {
+      const decoded = decodePdfHexEscapes(txt);
+      if (PDF_DANGEROUS_NAME_RE.test(decoded)) {
+        return '检测到 PDF 包含编码混淆的潜在活动内容（#xx 转义）';
+      }
+    }
+    return null;
+  };
+
+  const fullLatin = buf.toString('latin1');
+  const rawHit = checkText(fullLatin);
+  if (rawHit) return rawHit;
+
+  // 解压扫描所有 stream ... endstream 块（含 FlateDecode 对象流）
+  const STREAM_START = Buffer.from('stream', 'ascii');
+  const STREAM_END = Buffer.from('endstream', 'ascii');
+  let offset = 0;
+  let inflatedBudget = 32 * 1024 * 1024;
+  while (offset < buf.length && inflatedBudget > 0) {
+    const sIdx = buf.indexOf(STREAM_START, offset);
+    if (sIdx < 0) break;
+    let dataStart = sIdx + STREAM_START.length;
+    if (buf[dataStart] === 0x0d && buf[dataStart + 1] === 0x0a) dataStart += 2;
+    else if (buf[dataStart] === 0x0a || buf[dataStart] === 0x0d) dataStart += 1;
+    else {
+      offset = dataStart;
+      continue;
+    }
+    const eIdx = buf.indexOf(STREAM_END, dataStart);
+    if (eIdx < 0) break;
+    let dataEnd = eIdx;
+    while (dataEnd > dataStart && (buf[dataEnd - 1] === 0x0a || buf[dataEnd - 1] === 0x0d)) {
+      dataEnd -= 1;
+    }
+    const slice = buf.subarray(dataStart, dataEnd);
+    offset = eIdx + STREAM_END.length;
+    if (slice.length === 0 || slice.length > 16 * 1024 * 1024) continue;
+
+    let inflated: Buffer | null = null;
+    try {
+      inflated = zlib.inflateSync(slice, { maxOutputLength: Math.min(8 * 1024 * 1024, inflatedBudget) });
+    } catch {
+      try {
+        inflated = zlib.inflateRawSync(slice, { maxOutputLength: Math.min(8 * 1024 * 1024, inflatedBudget) });
+      } catch {
+        inflated = null;
+      }
+    }
+    if (inflated) {
+      inflatedBudget -= inflated.length;
+      const hit = checkText(inflated.toString('latin1'));
+      if (hit) return `${hit}（位于压缩对象流内）`;
+    }
+  }
+  return null;
+}
+
+function inspectOoxmlZipSafety(buf: Buffer): string | null {
+  // 查找 End of Central Directory (EOCD: 0x06054b50)
+  const minEocd = 22;
+  if (buf.length < minEocd) return 'OOXML 文件过短或已损坏';
+  const searchStart = Math.max(0, buf.length - 65557);
+  let eocdOffset = -1;
+  for (let i = buf.length - minEocd; i >= searchStart; i--) {
+    if (buf.readUInt32LE(i) === 0x06054b50) {
+      eocdOffset = i;
+      break;
+    }
+  }
+  if (eocdOffset < 0) return '无法解析 OOXML ZIP 中央目录（拒绝自动回传）';
+
+  const totalEntries = buf.readUInt16LE(eocdOffset + 10);
+  const cdSize = buf.readUInt32LE(eocdOffset + 12);
+  const cdOffset = buf.readUInt32LE(eocdOffset + 16);
+  if (totalEntries > MAX_OOXML_ENTRIES) {
+    return `OOXML 条目数过多 (${totalEntries} > ${MAX_OOXML_ENTRIES})，拒绝自动回传`;
+  }
+  if (cdOffset + cdSize > buf.length) {
+    return 'OOXML ZIP 中央目录越界或损坏';
+  }
+
+  let cursor = cdOffset;
+  let totalInflated = 0;
+  for (let i = 0; i < totalEntries; i++) {
+    if (cursor + 46 > buf.length || buf.readUInt32LE(cursor) !== 0x02014b50) {
+      return 'OOXML ZIP 中央目录条目损坏';
+    }
+    const method = buf.readUInt16LE(cursor + 10);
+    const compSize = buf.readUInt32LE(cursor + 20);
+    const uncompSize = buf.readUInt32LE(cursor + 24);
+    const nameLen = buf.readUInt16LE(cursor + 28);
+    const extraLen = buf.readUInt16LE(cursor + 30);
+    const commentLen = buf.readUInt16LE(cursor + 32);
+    const localHeaderOffset = buf.readUInt32LE(cursor + 42);
+    const nameEnd = cursor + 46 + nameLen;
+    if (nameEnd > buf.length) return 'OOXML 条目名越界';
+    const entryName = buf.subarray(cursor + 46, nameEnd).toString('utf-8');
+    cursor = nameEnd + extraLen + commentLen;
+
+    if (OOXML_FORBIDDEN_ENTRY_RE.test(entryName)) {
+      return `检测到 OOXML 包含禁止的宏/嵌入/外部链接部件 (${entryName})`;
+    }
+
+    const lower = entryName.toLowerCase();
+    if (!lower.endsWith('.rels') && !lower.endsWith('.xml')) continue;
+    if (uncompSize > 12 * 1024 * 1024 || totalInflated + uncompSize > MAX_OOXML_TOTAL_INFLATED_BYTES) {
+      return `OOXML XML/关系部件解压体积超限 (${entryName})`;
+    }
+    if (localHeaderOffset + 30 > buf.length || buf.readUInt32LE(localHeaderOffset) !== 0x04034b50) {
+      return `OOXML 本地文件头损坏 (${entryName})`;
+    }
+    const lNameLen = buf.readUInt16LE(localHeaderOffset + 26);
+    const lExtraLen = buf.readUInt16LE(localHeaderOffset + 28);
+    const dataStart = localHeaderOffset + 30 + lNameLen + lExtraLen;
+    const dataEnd = dataStart + compSize;
+    if (dataEnd > buf.length) return `OOXML 数据区越界 (${entryName})`;
+    const compSlice = buf.subarray(dataStart, dataEnd);
+    let contentBuf: Buffer;
+    try {
+      if (method === 0) {
+        contentBuf = compSlice;
+      } else if (method === 8) {
+        contentBuf = zlib.inflateRawSync(compSlice, { maxOutputLength: 12 * 1024 * 1024 });
+      } else {
+        return `OOXML 使用了不支持的压缩方法 (${method})`;
+      }
+    } catch {
+      return `OOXML 部件解压失败 (${entryName})`;
+    }
+    totalInflated += contentBuf.length;
+    const text = contentBuf.toString('utf-8');
+    if (lower.endsWith('.rels') && /targetmode\s*=\s*["']external["']/i.test(text)) {
+      return `检测到 OOXML 包含外部关系链接 (${entryName}: TargetMode="External")`;
+    }
+    if (lower.endsWith('.xml')) {
+      if (/<(?:\w+:)?altChunk\b/i.test(text)) {
+        return `检测到 OOXML 包含 altChunk 嵌入块 (${entryName})`;
+      }
+      if (/\bDDEAUTO\b|\bDDE\s+(?:EXCEL|WORD|AUTO|CMD)\b/i.test(text)) {
+        return `检测到 OOXML 包含潜在 DDE 动态指令 (${entryName})`;
+      }
+    }
+  }
+  return null;
+}
+
 /**
  * 校验沙箱中准备自动发回微信的文件：
  * - 必须是普通文件（不可为符号链接）
  * - 扩展名必须在被动文件白名单中，且不在活动/宏/压缩黑名单中
- * - Magic bytes + MIME 双重匹配，拦截伪装扩展名、含脚本 PDF、含宏 OOXML
+ * - Magic bytes + MIME 双重匹配，全文件扫描文本活动内容、解压扫描 PDF 对象流、解析校验 OOXML ZIP 内部关系与部件
  */
 export function validateOutboundAttachment(
   filePath: string,
@@ -457,6 +872,14 @@ export function validateOutboundAttachment(
       requiresAdminApproval: true,
     };
   }
+  if (lst.size > MAX_INSPECT_FILE_BYTES) {
+    return {
+      allowed: false,
+      detectedMime: 'application/octet-stream',
+      reason: `文件体积超过自动安全扫描上限 (${Math.round(MAX_INSPECT_FILE_BYTES / (1024 * 1024))}MB)`,
+      requiresAdminApproval: true,
+    };
+  }
 
   const head = readHeadBytes(filePath, 8192);
   const magic = detectMagicBytes(head);
@@ -470,32 +893,52 @@ export function validateOutboundAttachment(
     };
   }
 
-  // 扩展名与 Magic Bytes 一致性校验
-  if (ext === '.png' && magic.mime !== 'image/png') {
-    return { allowed: false, detectedMime: magic.mime, reason: `文件头 (${magic.mime}) 与 .png 不匹配`, requiresAdminApproval: true };
+  // 扩展名与 Magic Bytes 一致性校验 + 图片多态活动标记检查
+  if (ext === '.png' || ext === '.jpg' || ext === '.jpeg' || ext === '.webp' || ext === '.gif') {
+    const expectedMime =
+      ext === '.png'
+        ? 'image/png'
+        : ext === '.webp'
+          ? 'image/webp'
+          : ext === '.gif'
+            ? 'image/gif'
+            : 'image/jpeg';
+    if (magic.mime !== expectedMime) {
+      return {
+        allowed: false,
+        detectedMime: magic.mime,
+        reason: `文件头 (${magic.mime}) 与 ${ext} 不匹配`,
+        requiresAdminApproval: true,
+      };
+    }
+    try {
+      const imgBuf = fs.readFileSync(filePath);
+      const latin = imgBuf.toString('latin1');
+      if (/<script\b|<svg\b|<!doctype\s+html/i.test(latin)) {
+        return {
+          allowed: false,
+          detectedMime: expectedMime,
+          reason: `检测到图片文件内嵌可疑 HTML/SVG/脚本内容`,
+          requiresAdminApproval: true,
+        };
+      }
+    } catch {
+      return { allowed: false, detectedMime: expectedMime, reason: '无法读取图片内容进行安全校验', requiresAdminApproval: true };
+    }
   }
-  if ((ext === '.jpg' || ext === '.jpeg') && magic.mime !== 'image/jpeg') {
-    return { allowed: false, detectedMime: magic.mime, reason: `文件头 (${magic.mime}) 与 JPEG 不匹配`, requiresAdminApproval: true };
-  }
-  if (ext === '.webp' && magic.mime !== 'image/webp') {
-    return { allowed: false, detectedMime: magic.mime, reason: `文件头 (${magic.mime}) 与 WebP 不匹配`, requiresAdminApproval: true };
-  }
-  if (ext === '.gif' && magic.mime !== 'image/gif') {
-    return { allowed: false, detectedMime: magic.mime, reason: `文件头 (${magic.mime}) 与 GIF 不匹配`, requiresAdminApproval: true };
-  }
+
   if (ext === '.pdf') {
     if (magic.mime !== 'application/pdf') {
       return { allowed: false, detectedMime: magic.mime, reason: `文件头 (${magic.mime}) 与 PDF 不匹配`, requiresAdminApproval: true };
     }
-    // 扫描 PDF 活动脚本 / 自动动作特征（最多读前 2MB）
     try {
-      const pdfBuf = readHeadBytes(filePath, Math.min(lst.size, 2 * 1024 * 1024));
-      const pdfLatin = pdfBuf.toString('latin1');
-      if (/\/(JavaScript|JS|Launch|OpenAction|AA|RichMedia|EmbeddedFile)\b/.test(pdfLatin)) {
+      const pdfBuf = fs.readFileSync(filePath);
+      const pdfDanger = scanPdfBufferForActiveContent(pdfBuf);
+      if (pdfDanger) {
         return {
           allowed: false,
           detectedMime: 'application/pdf',
-          reason: '检测到 PDF 包含潜在活动内容（JavaScript/Launch/OpenAction/EmbeddedFile），禁止自动回传',
+          reason: `${pdfDanger}，禁止自动回传`,
           requiresAdminApproval: true,
         };
       }
@@ -503,25 +946,28 @@ export function validateOutboundAttachment(
       return { allowed: false, detectedMime: 'application/pdf', reason: '无法校验 PDF 安全性', requiresAdminApproval: true };
     }
   }
+
   if (ext === '.docx' || ext === '.xlsx' || ext === '.pptx') {
     if (magic.mime !== 'application/zip') {
       return { allowed: false, detectedMime: magic.mime, reason: `文件头 (${magic.mime}) 与 OOXML (${ext}) 不匹配`, requiresAdminApproval: true };
     }
     try {
-      const ooxmlBuf = readHeadBytes(filePath, Math.min(lst.size, 2 * 1024 * 1024));
-      if (ooxmlBuf.includes(Buffer.from('vbaProject.bin', 'ascii'))) {
+      const ooxmlBuf = fs.readFileSync(filePath);
+      const zipErr = inspectOoxmlZipSafety(ooxmlBuf);
+      if (zipErr) {
         return {
           allowed: false,
-          detectedMime: 'application/vnd.ms-office.vba',
-          reason: '检测到 Office 文档包含 VBA 宏 (vbaProject.bin)，禁止自动回传',
+          detectedMime: 'application/vnd.ms-office',
+          reason: `${zipErr}，禁止自动回传`,
           requiresAdminApproval: true,
         };
       }
     } catch {
-      // ignore
+      return { allowed: false, detectedMime: 'application/zip', reason: '无法解析校验 OOXML 文档', requiresAdminApproval: true };
     }
   }
-  if (ext === '.txt' || ext === '.md' || ext === '.csv' || ext === '.json' || ext === '.rtf') {
+
+  if (ext === '.txt' || ext === '.md' || ext === '.csv' || ext === '.json') {
     if (magic.mime !== 'text/plain') {
       return {
         allowed: false,
@@ -529,6 +975,28 @@ export function validateOutboundAttachment(
         reason: `文本扩展名 (${ext}) 的内容实际为 ${magic.mime}，禁止自动回传`,
         requiresAdminApproval: true,
       };
+    }
+    try {
+      const rawBuf = fs.readFileSync(filePath);
+      if (rawBuf.includes(0)) {
+        return {
+          allowed: false,
+          detectedMime: 'application/octet-stream',
+          reason: `文本文件 (${ext}) 包含非法 NUL 字节，禁止自动回传`,
+          requiresAdminApproval: true,
+        };
+      }
+      const fullText = rawBuf.toString('utf-8');
+      if (TEXT_ACTIVE_CONTENT_RE.test(fullText)) {
+        return {
+          allowed: false,
+          detectedMime: 'text/html',
+          reason: `检测到文本文件 (${ext}) 内含 HTML/SVG/脚本/快捷方式等活动内容，禁止自动回传`,
+          requiresAdminApproval: true,
+        };
+      }
+    } catch {
+      return { allowed: false, detectedMime: 'text/plain', reason: '无法校验文本文件安全性', requiresAdminApproval: true };
     }
   }
 
@@ -719,6 +1187,91 @@ function isPlaceholderOrEmptySecret(val: unknown): boolean {
   return !t || t === SECRET_MASK_PLACEHOLDER || /^\*+$/.test(t);
 }
 
+const EXTERNAL_SECRET_ENV_MAP: Array<{ field: keyof ExternalSecrets; envKey: string }> = [
+  { field: 'decisionApiKey', envKey: 'GEMINI_DECISION_API_KEY' },
+  { field: 'aiStudioApiKey', envKey: 'GEMINI_AISTUDIO_API_KEY' },
+  { field: 'geminiLiveApiKey', envKey: 'GEMINI_LIVE_API_KEY' },
+  { field: 'googleSafeBrowsingApiKey', envKey: 'GOOGLE_SAFE_BROWSING_API_KEY' },
+  { field: 'cloudflareApiToken', envKey: 'CLOUDFLARE_API_TOKEN' },
+  { field: 'workbenchTelegramBotToken', envKey: 'WORKBENCH_TELEGRAM_BOT_TOKEN' },
+  { field: 'workbenchServerChanKey', envKey: 'WORKBENCH_SERVERCHAN_KEY' },
+];
+
+/**
+ * 从客户端 `PUT /api/settings` 请求体中提取所有显式传入的非空、非占位符密钥更新。
+ */
+export function extractIncomingSecretUpdates(incomingRaw: unknown): Partial<ExternalSecrets> {
+  const out: Partial<ExternalSecrets> = {};
+  if (!incomingRaw || typeof incomingRaw !== 'object' || Array.isArray(incomingRaw)) return out;
+  const inc = incomingRaw as Record<string, unknown>;
+  const pickVal = (obj: unknown, key: string): string | undefined => {
+    if (!obj || typeof obj !== 'object') return undefined;
+    const raw = (obj as Record<string, unknown>)[key];
+    if (isPlaceholderOrEmptySecret(raw)) return undefined;
+    return String(raw).replace(/[\r\n]/g, '').trim();
+  };
+
+  const dec = pickVal(inc.decision, 'apiKey');
+  if (dec) out.decisionApiKey = dec;
+  const ais = pickVal(inc.aiStudio, 'apiKey');
+  if (ais) out.aiStudioApiKey = ais;
+  const gl = pickVal(inc.geminiLive, 'apiKey');
+  if (gl) out.geminiLiveApiKey = gl;
+  const gsb = pickVal(inc.linkSafety, 'googleSafeBrowsingApiKey');
+  if (gsb) out.googleSafeBrowsingApiKey = gsb;
+  const cf = pickVal(inc.linkSafety, 'cloudflareApiToken');
+  if (cf) out.cloudflareApiToken = cf;
+  const wbNotify = inc.workbench && typeof inc.workbench === 'object' ? (inc.workbench as Record<string, unknown>).notify : undefined;
+  const tg = pickVal(wbNotify, 'telegramBotToken');
+  if (tg) out.workbenchTelegramBotToken = tg;
+  const sc = pickVal(wbNotify, 'serverChanKey');
+  if (sc) out.workbenchServerChanKey = sc;
+  return out;
+}
+
+/**
+ * 原子更新 `data/.env.secrets`（0600），保留已有注释与未变更键。
+ */
+export function upsertExternalSecrets(rootDir: string, updates: Partial<ExternalSecrets>): void {
+  const entriesToWrite = EXTERNAL_SECRET_ENV_MAP.filter(({ field }) => {
+    const v = updates[field];
+    return typeof v === 'string' && v.trim().length > 0;
+  });
+  if (entriesToWrite.length === 0) return;
+
+  const secretFile = path.join(rootDir, 'data', '.env.secrets');
+  const existingLines = fs.existsSync(secretFile)
+    ? fs.readFileSync(secretFile, 'utf-8').split(/\r?\n/)
+    : [];
+
+  const pending = new Map<string, string>();
+  for (const { field, envKey } of entriesToWrite) {
+    const clean = String(updates[field]).replace(/[\r\n]/g, '').trim().replace(/"/g, '\\"');
+    pending.set(envKey, `${envKey}="${clean}"`);
+  }
+
+  const outLines: string[] = [];
+  for (const rawLine of existingLines) {
+    const trimmed = rawLine.trim();
+    if (!trimmed || trimmed.startsWith('#') || !trimmed.includes('=')) {
+      if (rawLine !== '') outLines.push(rawLine);
+      continue;
+    }
+    const key = trimmed.slice(0, trimmed.indexOf('=')).trim();
+    if (pending.has(key)) {
+      outLines.push(pending.get(key)!);
+      pending.delete(key);
+    } else {
+      outLines.push(rawLine);
+    }
+  }
+  for (const line of pending.values()) {
+    outLines.push(line);
+  }
+
+  writeFileSecureAtomic(secretFile, outLines.join('\n') + '\n', 0o600);
+}
+
 /**
  * 严格合并客户端 PUT /api/settings 请求：
  * - 禁止客户端修改二进制可执行路径、沙箱路径、人设文件路径（F-07）
@@ -748,19 +1301,94 @@ export function mergeClientSettingsUpdate(current: Settings, incomingRaw: unknow
     }
   };
 
-  // 1. 校验只读路径/可执行字段不得被篡改
+  const checkLockedBool = (
+    section: string,
+    field: string,
+    incomingObj: unknown,
+    currentVal: boolean | undefined,
+  ): void => {
+    if (!incomingObj || typeof incomingObj !== 'object') return;
+    const obj = incomingObj as Record<string, unknown>;
+    if (field in obj && obj[field] !== undefined) {
+      if (typeof obj[field] !== 'boolean' || obj[field] !== currentVal) {
+        throw new Error(`安全策略禁止通过 Web API 修改只读安全字段: ${section}.${field}`);
+      }
+    }
+  };
+
+  const checkLockedNumber = (
+    section: string,
+    field: string,
+    incomingObj: unknown,
+    currentVal: number | undefined,
+  ): void => {
+    if (!incomingObj || typeof incomingObj !== 'object') return;
+    const obj = incomingObj as Record<string, unknown>;
+    if (field in obj && obj[field] !== undefined) {
+      if (Number(obj[field]) !== Number(currentVal)) {
+        throw new Error(`安全策略禁止通过 Web API 修改只读安全字段: ${section}.${field}`);
+      }
+    }
+  };
+
+  const checkLockedStringArray = (
+    section: string,
+    field: string,
+    incomingObj: unknown,
+    currentArr: string[] | undefined,
+  ): void => {
+    if (!incomingObj || typeof incomingObj !== 'object') return;
+    const obj = incomingObj as Record<string, unknown>;
+    if (field in obj && obj[field] !== undefined) {
+      if (!Array.isArray(obj[field])) {
+        throw new Error(`安全策略禁止通过 Web API 修改只读安全字段: ${section}.${field}`);
+      }
+      const norm = (arr: unknown[]) => arr.map((x) => String(x).trim()).filter(Boolean);
+      const curNorm = norm(currentArr || []);
+      const inNorm = norm(obj[field] as unknown[]);
+      if (curNorm.length !== inNorm.length || curNorm.some((v, idx) => v !== inNorm[idx])) {
+        throw new Error(`安全策略禁止通过 Web API 修改只读安全字段: ${section}.${field}`);
+      }
+    }
+  };
+
+  // 1. 校验只读路径/可执行字段与锁定安全开关不得被篡改 (F-07 / R-08)
   checkLockedString('wx', 'binPath', incoming.wx, current.wx?.binPath);
   checkLockedString('wx', 'cursorFile', incoming.wx, current.wx?.cursorFile);
   checkLockedString('agy', 'binPath', incoming.agy, current.agy?.binPath);
   checkLockedString('agy', 'sandboxDir', incoming.agy, current.agy?.sandboxDir);
+  checkLockedBool('agy', 'sandbox', incoming.agy, current.agy?.sandbox);
+  checkLockedBool('agy', 'disableTerminal', incoming.agy, current.agy?.disableTerminal);
+  checkLockedBool('agy', 'useSharedServer', incoming.agy, current.agy?.useSharedServer);
+  checkLockedBool('agy', 'isolateProcess', incoming.agy, current.agy?.isolateProcess);
+  checkLockedBool('agy', 'enforceStrictToolAllowlist', incoming.agy, current.agy?.enforceStrictToolAllowlist);
+  checkLockedStringArray('agy', 'allowedTools', incoming.agy, current.agy?.allowedTools);
+  checkLockedStringArray('agy', 'allowedMcpTools', incoming.agy, current.agy?.allowedMcpTools);
+  checkLockedStringArray('agy', 'deniedMcpTools', incoming.agy, current.agy?.deniedMcpTools);
   checkLockedString('media', 'ffmpegPath', incoming.media, current.media?.ffmpegPath);
   checkLockedString('dshFallback', 'dshBinPath', incoming.dshFallback, current.dshFallback?.dshBinPath);
   checkLockedString('dshFallback', 'workbuddyPluginPath', incoming.dshFallback, current.dshFallback?.workbuddyPluginPath);
   checkLockedString('dshFallback', 'dshTuiPatchPath', incoming.dshFallback, current.dshFallback?.dshTuiPatchPath);
   checkLockedString('persona', 'systemPromptFile', incoming.persona, current.persona?.systemPromptFile);
   checkLockedString('persona', 'dshSystemPromptFile', incoming.persona, current.persona?.dshSystemPromptFile);
+  checkLockedString('persona', 'workbenchSystemPromptFile', incoming.persona, current.persona?.workbenchSystemPromptFile);
   checkLockedString('workbench', 'toolchainVenvPath', incoming.workbench, current.workbench?.toolchainVenvPath);
   checkLockedString('workbench', 'toolchainFontsPath', incoming.workbench, current.workbench?.toolchainFontsPath);
+  checkLockedStringArray('security', 'adminIds', incoming.security, current.security?.adminIds);
+
+  if (incoming.webUi && typeof incoming.webUi === 'object') {
+    const wu = incoming.webUi as Record<string, unknown>;
+    if (wu.auth && typeof wu.auth === 'object') {
+      const curAuth = current.webUi?.auth;
+      checkLockedBool('webUi.auth', 'enabled', wu.auth, curAuth?.enabled);
+      checkLockedBool('webUi.auth', 'bypassLocal', wu.auth, curAuth?.bypassLocal);
+      checkLockedBool('webUi.auth', 'requirePasskey2FA', wu.auth, curAuth?.requirePasskey2FA);
+      checkLockedBool('webUi.auth', 'trustProxy', wu.auth, curAuth?.trustProxy);
+      checkLockedString('webUi.auth', 'trustedIpHeader', wu.auth, curAuth?.trustedIpHeader);
+      checkLockedNumber('webUi.auth', 'tokenTtlSeconds', wu.auth, curAuth?.tokenTtlSeconds);
+      checkLockedStringArray('webUi.auth', 'allowedHosts', wu.auth, curAuth?.allowedHosts);
+    }
+  }
 
   if (incoming.persona && typeof incoming.persona === 'object') {
     const pObj = incoming.persona as Record<string, unknown>;
@@ -803,8 +1431,6 @@ export function mergeClientSettingsUpdate(current: Settings, incomingRaw: unknow
     if (typeof a.effort === 'string' && ['none', 'low', 'medium', 'high', 'xhigh', 'max'].includes(a.effort)) {
       next.agy.effort = a.effort as Settings['agy']['effort'];
     }
-    if (typeof a.sandbox === 'boolean') next.agy.sandbox = a.sandbox;
-    if (typeof a.disableTerminal === 'boolean') next.agy.disableTerminal = a.disableTerminal;
     if (typeof a.disableSlashCommands === 'boolean') next.agy.disableSlashCommands = a.disableSlashCommands;
     if (typeof a.printTimeoutSeconds === 'number' && Number.isFinite(a.printTimeoutSeconds)) {
       next.agy.printTimeoutSeconds = Math.max(10, Math.floor(a.printTimeoutSeconds));
@@ -813,22 +1439,6 @@ export function mergeClientSettingsUpdate(current: Settings, incomingRaw: unknow
       next.agy.decisionTimeoutSeconds = Math.max(5, Math.floor(a.decisionTimeoutSeconds));
     }
     if (typeof a.hotMount === 'boolean') next.agy.hotMount = a.hotMount;
-    if (typeof a.useSharedServer === 'boolean') next.agy.useSharedServer = a.useSharedServer;
-    if (typeof a.enforceStrictToolAllowlist === 'boolean') {
-      next.agy.enforceStrictToolAllowlist = a.enforceStrictToolAllowlist;
-    }
-    if (typeof a.isolateProcess === 'boolean') {
-      next.agy.isolateProcess = a.isolateProcess;
-    }
-    if (Array.isArray(a.allowedTools)) {
-      next.agy.allowedTools = a.allowedTools.map((x) => String(x).trim()).filter(Boolean);
-    }
-    if (Array.isArray(a.allowedMcpTools)) {
-      next.agy.allowedMcpTools = a.allowedMcpTools.map((x) => String(x).trim()).filter(Boolean);
-    }
-    if (Array.isArray(a.deniedMcpTools)) {
-      next.agy.deniedMcpTools = a.deniedMcpTools.map((x) => String(x).trim()).filter(Boolean);
-    }
   }
 
   if (Array.isArray(incoming.watchChats)) {
@@ -1108,17 +1718,22 @@ export function mergeClientSettingsUpdate(current: Settings, incomingRaw: unknow
     } as Settings['concurrency'];
   }
   if (incoming.memory && typeof incoming.memory === 'object') {
-    next.memory = { ...next.memory, ...(incoming.memory as Record<string, unknown>) } as Settings['memory'];
+    const inMem = incoming.memory as Record<string, unknown>;
+    const curMem = next.memory || ({} as Record<string, unknown>);
+    next.memory = {
+      ...curMem,
+      ...inMem,
+      requireApprovalForAutoExtract:
+        typeof inMem.requireApprovalForAutoExtract === 'boolean'
+          ? inMem.requireApprovalForAutoExtract
+          : curMem.requireApprovalForAutoExtract !== false,
+      allowGroupAutoMemory:
+        typeof inMem.allowGroupAutoMemory === 'boolean'
+          ? inMem.allowGroupAutoMemory
+          : curMem.allowGroupAutoMemory === true,
+    } as Settings['memory'];
   }
-  if (incoming.security && typeof incoming.security === 'object') {
-    const sec = incoming.security as Record<string, unknown>;
-    next.security = {
-      ...(next.security || {}),
-      adminIds: Array.isArray(sec.adminIds)
-        ? Array.from(new Set(sec.adminIds.map((x) => String(x).trim()).filter(Boolean)))
-        : next.security?.adminIds || [],
-    };
-  }
+  // security.adminIds 与 webUi.auth.* 已在上方锁定为只读安全字段（禁止 Web API 修改）
   if (incoming.workbench && typeof incoming.workbench === 'object') {
     const wb = incoming.workbench as Record<string, unknown>;
     const curWb = next.workbench || {
@@ -1154,6 +1769,10 @@ export function mergeClientSettingsUpdate(current: Settings, incomingRaw: unknow
     next.workbench = {
       ...curWb,
       enabled: typeof wb.enabled === 'boolean' ? wb.enabled : curWb.enabled,
+      systemPromptEnabled:
+        typeof wb.systemPromptEnabled === 'boolean'
+          ? wb.systemPromptEnabled
+          : curWb.systemPromptEnabled !== false,
       detectThreshold: clampNum(wb.detectThreshold, 0.05, 0.99, curWb.detectThreshold, true),
       networkRecommendThreshold: clampNum(wb.networkRecommendThreshold, 0.05, 0.99, curWb.networkRecommendThreshold, true),
       directAttachmentDebounceMs: clampNum(wb.directAttachmentDebounceMs, 0, 30000, curWb.directAttachmentDebounceMs),
@@ -1221,32 +1840,7 @@ export function mergeClientSettingsUpdate(current: Settings, incomingRaw: unknow
         : curNotify,
     };
   }
-  if (incoming.webUi && typeof incoming.webUi === 'object') {
-    const wu = incoming.webUi as Record<string, unknown>;
-    if (wu.auth && typeof wu.auth === 'object') {
-      const au = wu.auth as Record<string, unknown>;
-      next.webUi.auth = {
-        enabled: typeof au.enabled === 'boolean' ? au.enabled : next.webUi.auth?.enabled !== false,
-        bypassLocal: typeof au.bypassLocal === 'boolean' ? au.bypassLocal : next.webUi.auth?.bypassLocal === true,
-        trustProxy: typeof au.trustProxy === 'boolean' ? au.trustProxy : next.webUi.auth?.trustProxy === true,
-        tokenTtlSeconds:
-          typeof au.tokenTtlSeconds === 'number' && Number.isFinite(au.tokenTtlSeconds)
-            ? Math.max(300, Math.floor(au.tokenTtlSeconds))
-            : next.webUi.auth?.tokenTtlSeconds ?? 10800,
-        requirePasskey2FA:
-          typeof au.requirePasskey2FA === 'boolean'
-            ? au.requirePasskey2FA
-            : next.webUi.auth?.requirePasskey2FA !== false,
-        trustedIpHeader:
-          typeof au.trustedIpHeader === 'string' && au.trustedIpHeader.trim()
-            ? au.trustedIpHeader.trim().toLowerCase()
-            : next.webUi.auth?.trustedIpHeader || 'x-real-ip',
-        allowedHosts: Array.isArray(au.allowedHosts)
-          ? Array.from(new Set(au.allowedHosts.map((x) => String(x).trim().toLowerCase()).filter(Boolean)))
-          : next.webUi.auth?.allowedHosts,
-      };
-    }
-  }
+  // webUi.auth.* 已在上方锁定为只读安全字段（仅允许宿主机本地 settings.json 修改）
   if (incoming.bot && typeof incoming.bot === 'object') {
     const b = incoming.bot as Record<string, unknown>;
     next.bot = {

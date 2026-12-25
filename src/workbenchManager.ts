@@ -2,13 +2,19 @@ import crypto from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import net from 'node:net';
+import os from 'node:os';
 import path from 'node:path';
 import type { ConfigManager } from './config.js';
 import type { BotLogger } from './logger.js';
 import {
   assertRegularFileInSandbox,
+  chownForSandboxUser,
   computeChatSandboxHash,
+  detectNonRootSandboxIdentity,
+  ensurePrivateAgyHomeDir,
   ensureSecureDir,
+  ensureTraverseOnlyDir,
+  getSandboxesBaseDir,
   sanitizeSandboxTree,
   validateOutboundAttachment,
   writeFileSecureAtomic,
@@ -20,11 +26,14 @@ import type {
   WorkbenchAuditEntry,
   WorkbenchErrorReport,
   WorkbenchGrant,
+  WorkbenchRunRecord,
+  WorkbenchRunSummary,
   WorkbenchSandboxFileInfo,
   WorkbenchSandboxMeta,
   WorkbenchSnapshot,
+  WorkbenchTraceStep,
 } from './types.js';
-import { normalizeAgyModelAndEffort } from './agyClient.js';
+import { normalizeAgyModelAndEffort, type AgyWorkbenchStreamEvent } from './agyClient.js';
 import { WorkbenchEgressProxy } from './workbenchEgressProxy.js';
 import { WorkbenchNotifier, type WorkbenchPushChannelResult } from './workbenchNotifier.js';
 import { computeWorkspaceUsage, executeInWorkbenchSandbox } from './workbenchSandbox.js';
@@ -62,15 +71,56 @@ export interface WorkbenchRunContext {
   chatId: string;
   grant: WorkbenchGrant;
   workspaceDir: string;
+  privateHomeDir: string;
   mcpSocketPath: string;
+  mcpAuthToken: string;
   abortController: AbortController;
+  onAgyStreamEvent: (evt: AgyWorkbenchStreamEvent) => void;
+  finishRunRecord: (outcome: {
+    status: 'completed' | 'failed' | 'aborted';
+    conversationId?: string | null;
+    durationSeconds?: number;
+    deliverables?: Array<{ displayName: string; relativePath: string }>;
+    error?: string;
+    usage?: WorkbenchRunRecord['usage'];
+  }) => void;
   cleanup: () => Promise<void>;
 }
 
 const MAX_AUDIT_ENTRIES = 250;
+const MAX_RUN_RECORDS = 20;
+const MAX_STEPS_PER_RUN = 500;
+const MAX_CMD_TRACE_CHARS = 12_000;
+const MAX_STEP_TEXT_CHARS = 12_000;
+const MAX_TOTAL_RUN_TRACE_CHARS = 200_000;
+const MAX_QUEUED_MCP_COMMANDS = 16;
 const MAX_DELIVERABLE_BYTES = 25 * 1024 * 1024;
 const MAX_DELIVERABLE_FILES = 6;
 const MAX_TIMEOUT_MS = 2_000_000_000; // < 2^31 - 1
+
+const TRACE_SECRET_RE =
+  /(AIza[0-9A-Za-z_-]{20,}|AQ\.[0-9A-Za-z._-]{20,}|sk-[0-9A-Za-z_-]{20,}|ghp_[0-9A-Za-z]{20,}|Bearer\s+[0-9A-Za-z._-]{20,}|bot\d{8,}:[0-9A-Za-z_-]{20,})/g;
+
+export function redactTraceSecrets(text: string | undefined): string | undefined {
+  if (typeof text !== 'string') return text;
+  if (!text) return '';
+  return text.replace(TRACE_SECRET_RE, '[REDACTED_SECRET]');
+}
+
+function clampStepText(text: string | undefined, maxLen = MAX_STEP_TEXT_CHARS): string | undefined {
+  if (typeof text !== 'string') return text;
+  const redacted = redactTraceSecrets(text) || '';
+  if (redacted.length <= maxLen) return redacted;
+  return redacted.slice(0, maxLen) + '\n...[已截断]';
+}
+
+function timingSafeTokenMatch(received: unknown, expected: string): boolean {
+  if (typeof received !== 'string' || !received || !expected) return false;
+  const a = Buffer.from(received, 'utf-8');
+  const b = Buffer.from(expected, 'utf-8');
+  if (a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
+}
 
 function hashFileSha256(filePath: string): string {
   const hash = crypto.createHash('sha256');
@@ -215,13 +265,16 @@ export class WorkbenchManager extends EventEmitter {
   private readonly logger: BotLogger;
   readonly notifier: WorkbenchNotifier;
   private readonly statePath: string;
+  private readonly runsPath: string;
   private readonly sandboxBaseDir: string;
+  private readonly runtimeSocketDir: string;
 
   private pendingRequests: WorkbenchApprovalRequest[] = [];
   private activeGrants = new Map<string, WorkbenchGrant>();
   private sandboxes = new Map<string, WorkbenchSandboxMeta>();
   private auditLogs: WorkbenchAuditEntry[] = [];
   private recentErrors: WorkbenchErrorReport[] = [];
+  private runRecords: WorkbenchRunRecord[] = [];
 
   private activeRuns = new Map<
     string,
@@ -243,10 +296,352 @@ export class WorkbenchManager extends EventEmitter {
     this.logger = logger;
     this.notifier = new WorkbenchNotifier(config, logger);
     this.statePath = path.join(rootDir, 'data', 'workbench-state.json');
-    this.sandboxBaseDir = path.join(rootDir, 'data', 'workbench-sandboxes');
-    ensureSecureDir(this.sandboxBaseDir, 0o700);
+    this.runsPath = path.join(rootDir, 'data', 'workbench-runs.json');
+    // 将沙箱根目录置于 <rootDir>/sandboxes/workbench（0710 root:gid），与 0700 root:root 的 data/ 解耦
+    const sandboxesBase = getSandboxesBaseDir(rootDir);
+    ensureTraverseOnlyDir(sandboxesBase);
+    this.sandboxBaseDir = path.join(sandboxesBase, 'workbench');
+    ensureTraverseOnlyDir(this.sandboxBaseDir);
+    // Linux UNIX_PATH_MAX 仅 107 字节，且 NAS(NFSv3) 不适合放 UDS 套接字；固定放在本地短路径 /tmp/.wb-run
+    this.runtimeSocketDir = process.platform === 'linux' ? '/tmp/.wb-run' : path.join(os.tmpdir(), 'wb-run');
+    ensureTraverseOnlyDir(this.runtimeSocketDir);
+    this.cleanupStaleSockets();
     this.loadState();
+    this.loadRunRecords();
     this.restoreAllSchedules();
+  }
+
+  private loadRunRecords(): void {
+    if (!fs.existsSync(this.runsPath)) return;
+    try {
+      const raw = fs.readFileSync(this.runsPath, 'utf-8');
+      const parsed = JSON.parse(raw) as WorkbenchRunRecord[];
+      if (Array.isArray(parsed)) {
+        this.runRecords = parsed.slice(0, MAX_RUN_RECORDS).map((r) => ({
+          ...r,
+          status: r.status === 'running' ? 'aborted' : r.status,
+          steps: Array.isArray(r.steps) ? r.steps : [],
+        }));
+      }
+    } catch {
+      // ignore corrupted trace history
+    }
+  }
+
+  private saveRunRecords(): void {
+    try {
+      writeFileSecureAtomic(
+        this.runsPath,
+        JSON.stringify(this.runRecords.slice(0, MAX_RUN_RECORDS), null, 2) + '\n',
+        0o600,
+      );
+    } catch {
+      // ignore write failure
+    }
+  }
+
+  private emitTraceUpdate(run: WorkbenchRunRecord): void {
+    this.emit('trace', run);
+  }
+
+  private resolveAgyTranscriptPath(conversationId: string, privateHomeDir?: string): string | null {
+    if (!conversationId || !/^[a-zA-Z0-9_-]{8,80}$/.test(conversationId)) return null;
+    const candidates: string[] = [];
+    if (privateHomeDir) {
+      candidates.push(
+        path.join(privateHomeDir, '.gemini', 'antigravity-cli', 'brain', conversationId, '.system_generated', 'logs', 'transcript_full.jsonl'),
+        path.join(privateHomeDir, '.gemini', 'antigravity-cli', 'brain', conversationId, '.system_generated', 'logs', 'transcript.jsonl'),
+      );
+    }
+    const home = process.env.HOME || '/root';
+    candidates.push(
+      path.join(home, '.gemini', 'antigravity-cli', 'brain', conversationId, '.system_generated', 'logs', 'transcript_full.jsonl'),
+      path.join(home, '.gemini', 'antigravity-cli', 'brain', conversationId, '.system_generated', 'logs', 'transcript.jsonl'),
+      path.join('/root', '.gemini', 'antigravity-cli', 'brain', conversationId, '.system_generated', 'logs', 'transcript_full.jsonl'),
+    );
+    for (const p of candidates) {
+      if (fs.existsSync(p)) return p;
+    }
+    return null;
+  }
+
+  private enforceRunTraceCaps(run: WorkbenchRunRecord): void {
+    if (run.steps.length > MAX_STEPS_PER_RUN) {
+      run.steps = run.steps.slice(-MAX_STEPS_PER_RUN);
+    }
+    let totalChars = 0;
+    for (const s of run.steps) {
+      if (typeof s.content === 'string') {
+        s.content = clampStepText(s.content, MAX_STEP_TEXT_CHARS);
+        totalChars += s.content?.length || 0;
+      }
+      if (typeof s.toolOutput === 'string') {
+        s.toolOutput = clampStepText(s.toolOutput, MAX_CMD_TRACE_CHARS);
+        totalChars += s.toolOutput?.length || 0;
+      }
+      if (typeof s.stdout === 'string') {
+        s.stdout = clampStepText(s.stdout, MAX_CMD_TRACE_CHARS);
+        totalChars += s.stdout?.length || 0;
+      }
+      if (typeof s.stderr === 'string') {
+        s.stderr = clampStepText(s.stderr, MAX_CMD_TRACE_CHARS);
+        totalChars += s.stderr?.length || 0;
+      }
+    }
+    // 总轨迹预算硬上限：超出时优先裁剪最旧步骤内容
+    if (totalChars > MAX_TOTAL_RUN_TRACE_CHARS) {
+      let excess = totalChars - MAX_TOTAL_RUN_TRACE_CHARS;
+      for (const s of run.steps) {
+        if (excess <= 0) break;
+        for (const k of ['stdout', 'stderr', 'toolOutput', 'content'] as const) {
+          const val = s[k];
+          if (typeof val === 'string' && val.length > 200) {
+            const drop = Math.min(val.length - 120, excess);
+            s[k] = val.slice(0, 120) + '\n...[因总轨迹上限已裁剪]';
+            excess -= drop;
+          }
+          if (excess <= 0) break;
+        }
+      }
+    }
+  }
+
+  private syncRunFromTranscript(
+    run: WorkbenchRunRecord,
+    baselineStepIndex: number,
+    privateHomeDir?: string,
+  ): boolean {
+    if (!run.conversationId) return false;
+    const filePath = this.resolveAgyTranscriptPath(run.conversationId, privateHomeDir);
+    if (!filePath) return false;
+
+    let raw: string;
+    try {
+      raw = fs.readFileSync(filePath, 'utf-8');
+    } catch {
+      return false;
+    }
+
+    let changed = false;
+    const lines = raw.split(/\r?\n/);
+    for (const line of lines) {
+      const trimmed = line.trim();
+      if (!trimmed.startsWith('{')) continue;
+      let entry: {
+        step_index?: number;
+        type?: string;
+        status?: string;
+        created_at?: string;
+        thinking?: string;
+        content?: string;
+        error?: string;
+        tool_calls?: Array<{ name?: string; args?: Record<string, unknown> }>;
+      };
+      try {
+        entry = JSON.parse(trimmed) as typeof entry;
+      } catch {
+        continue;
+      }
+      const idx = typeof entry.step_index === 'number' ? entry.step_index : -1;
+      if (idx < baselineStepIndex) continue;
+
+      const ts = entry.created_at ? Date.parse(entry.created_at) || Date.now() : Date.now();
+      const status: WorkbenchTraceStep['status'] =
+        entry.status === 'CANCELED' || entry.status === 'ERROR'
+          ? 'error'
+          : entry.status === 'DONE'
+            ? 'done'
+            : 'running';
+
+      // 1. 完整原始思维链（thinking）
+      if (typeof entry.thinking === 'string' && entry.thinking.trim()) {
+        const stepId = `tr_think_${idx}`;
+        const existing = run.steps.find((s) => s.id === stepId);
+        if (!existing) {
+          run.steps.push({
+            id: stepId,
+            timestamp: ts,
+            stepIndex: idx,
+            kind: 'thinking',
+            status,
+            title: `思维链 #${idx}`,
+            content: entry.thinking.trim(),
+          });
+          changed = true;
+        } else if (existing.content !== entry.thinking.trim() || existing.status !== status) {
+          existing.content = entry.thinking.trim();
+          existing.status = status;
+          changed = true;
+        }
+      }
+
+      // 2. PLANNER_RESPONSE 中的工具调用声明（补全完整参数）
+      if (Array.isArray(entry.tool_calls) && entry.tool_calls.length > 0) {
+        entry.tool_calls.forEach((tc, ti) => {
+          const toolName = String(tc.name || 'tool');
+          const stepId = `tr_tc_${idx}_${ti}`;
+          const existing = run.steps.find((s) => s.id === stepId);
+          if (!existing) {
+            run.steps.push({
+              id: stepId,
+              timestamp: ts + ti + 1,
+              stepIndex: idx,
+              kind: 'tool_call',
+              status: 'done',
+              title: `调用工具: ${toolName}`,
+              toolName,
+              toolParameters: tc.args || null,
+            });
+            changed = true;
+          }
+        });
+      }
+
+      // 3. GENERIC 工具执行输出（跳过重复的 user_input；附带 error 详情）
+      if (
+        entry.type === 'GENERIC' &&
+        ((typeof entry.content === 'string' && entry.content.trim()) ||
+          (typeof entry.error === 'string' && entry.error.trim()))
+      ) {
+        const stepId = `tr_out_${idx}`;
+        const combinedOut = [
+          typeof entry.error === 'string' && entry.error.trim() ? `[ERROR] ${entry.error.trim()}` : '',
+          typeof entry.content === 'string' && entry.content.trim() ? entry.content.trim() : '',
+        ]
+          .filter(Boolean)
+          .join('\n\n')
+          .slice(0, MAX_CMD_TRACE_CHARS);
+        const existing = run.steps.find((s) => s.id === stepId);
+        if (!existing) {
+          run.steps.push({
+            id: stepId,
+            timestamp: ts,
+            stepIndex: idx,
+            kind: 'tool_call',
+            status,
+            title: `工具返回 #${idx}`,
+            toolOutput: combinedOut,
+          });
+          changed = true;
+        } else if (existing.toolOutput !== combinedOut || existing.status !== status) {
+          existing.toolOutput = combinedOut;
+          existing.status = status;
+          changed = true;
+        }
+      }
+
+      // 4. PLANNER_RESPONSE 文本内容
+      if (entry.type === 'PLANNER_RESPONSE' && typeof entry.content === 'string' && entry.content.trim()) {
+        const stepId = `tr_resp_${idx}`;
+        const cleaned = entry.content.trim();
+        const existing = run.steps.find((s) => s.id === stepId);
+        if (!existing) {
+          run.steps.push({
+            id: stepId,
+            timestamp: ts + 5,
+            stepIndex: idx,
+            kind: 'agent_response',
+            status,
+            title: `Agent 输出 #${idx}`,
+            content: cleaned,
+          });
+          changed = true;
+        } else if (existing.content !== cleaned || existing.status !== status) {
+          existing.content = cleaned;
+          existing.status = status;
+          changed = true;
+        }
+      }
+    }
+
+    if (changed) {
+      run.steps.sort((a, b) => a.timestamp - b.timestamp);
+      this.enforceRunTraceCaps(run);
+    }
+    return changed;
+  }
+
+  private getCurrentTranscriptMaxStepIndex(conversationId: string | null, privateHomeDir?: string): number {
+    if (!conversationId) return 0;
+    const filePath = this.resolveAgyTranscriptPath(conversationId, privateHomeDir);
+    if (!filePath) return 0;
+    try {
+      const lines = fs.readFileSync(filePath, 'utf-8').split(/\r?\n/);
+      let maxIdx = -1;
+      for (const l of lines) {
+        if (!l.trim().startsWith('{')) continue;
+        try {
+          const obj = JSON.parse(l) as { step_index?: number };
+          if (typeof obj.step_index === 'number' && obj.step_index > maxIdx) {
+            maxIdx = obj.step_index;
+          }
+        } catch {
+          // ignore
+        }
+      }
+      return maxIdx + 1;
+    } catch {
+      return 0;
+    }
+  }
+
+  listRunSummaries(): WorkbenchRunSummary[] {
+    return this.runRecords.slice(0, MAX_RUN_RECORDS).map((r) => ({
+      runId: r.runId,
+      chatId: r.chatId,
+      chatName: r.chatName,
+      model: r.model,
+      effort: r.effort,
+      allowNetwork: r.allowNetwork,
+      conversationId: r.conversationId,
+      status: r.status,
+      startedAt: r.startedAt,
+      finishedAt: r.finishedAt,
+      durationSeconds: r.durationSeconds,
+      promptPreview: r.promptPreview,
+      deliverables: r.deliverables,
+      error: r.error,
+      stepCount: r.steps.length,
+      thinkingCount: r.steps.filter((s) => s.kind === 'thinking').length,
+      commandCount: r.steps.filter((s) => s.kind === 'command_exec').length,
+      usage: r.usage,
+    }));
+  }
+
+  getRunRecord(runId: string): WorkbenchRunRecord | null {
+    const found = this.runRecords.find((r) => r.runId === runId) || null;
+    if (found && found.conversationId) {
+      const privHome = ensurePrivateAgyHomeDir(this.rootDir, found.chatId, 'workbench');
+      // R-09: 使用本 run 自己的 baselineStepIndex，避免把历史轮次并入当前 run
+      this.syncRunFromTranscript(found, found.baselineStepIndex ?? 0, privHome);
+    }
+    return found;
+  }
+
+  private cleanupStaleSockets(): void {
+    // R-05: 仅探测并删除无法连接的陈旧 socket，绝不误删其他存活实例的 socket
+    try {
+      for (const name of fs.readdirSync(this.runtimeSocketDir)) {
+        if (!name.endsWith('.sock')) continue;
+        const full = path.join(this.runtimeSocketDir, name);
+        const probe = net.createConnection(full);
+        probe.once('connect', () => {
+          probe.destroy();
+        });
+        probe.once('error', (err: NodeJS.ErrnoException) => {
+          probe.destroy();
+          if (err.code === 'ECONNREFUSED' || err.code === 'ENOENT' || err.code === 'ENOTSOCK') {
+            try {
+              fs.unlinkSync(full);
+            } catch {
+              // ignore
+            }
+          }
+        });
+      }
+    } catch {
+      // ignore
+    }
   }
 
   private emitChanged(): void {
@@ -567,7 +962,9 @@ export class WorkbenchManager extends EventEmitter {
     const dirPath = path.join(this.sandboxBaseDir, chatHash);
     const workspaceDir = path.join(dirPath, 'workspace');
     ensureSecureDir(dirPath, 0o700);
+    chownForSandboxUser(dirPath, false);
     ensureSecureDir(workspaceDir, 0o700);
+    chownForSandboxUser(workspaceDir, false);
     sanitizeSandboxTree(workspaceDir, { removeUnsafe: true });
 
     const wbCfg = this.config.getWorkbenchSettings();
@@ -1009,12 +1406,20 @@ export class WorkbenchManager extends EventEmitter {
     return true;
   }
 
-  consumeGrantTurn(chatId: string, grantId: string, conversationId?: string | null): WorkbenchGrant | null {
+  consumeGrantTurn(
+    chatId: string,
+    grantId: string,
+    conversationId?: string | null,
+    systemPromptHash?: string | null,
+  ): WorkbenchGrant | null {
     const g = this.activeGrants.get(chatId);
     if (!g || g.id !== grantId) return null;
     g.usedTurns += 1;
     if (conversationId) {
       g.conversationId = conversationId;
+    }
+    if (systemPromptHash !== undefined) {
+      g.systemPromptHash = systemPromptHash;
     }
     const exhausted = g.usedTurns >= g.maxTurns || Date.now() >= g.expiresAt;
     if (exhausted) {
@@ -1052,7 +1457,12 @@ export class WorkbenchManager extends EventEmitter {
   // 宿主侧每轮工作台执行上下文（UDS MCP 服务 + 可选 UDS 出站安检代理）
   // ============================================================================
 
-  async createRunContext(chatId: string, chatName: string, grant: WorkbenchGrant): Promise<WorkbenchRunContext> {
+  async createRunContext(
+    chatId: string,
+    chatName: string,
+    grant: WorkbenchGrant,
+    promptPreview = '',
+  ): Promise<WorkbenchRunContext> {
     if (this.activeRuns.has(chatId)) {
       throw new Error('该私聊已有工作台任务正在执行中');
     }
@@ -1060,10 +1470,13 @@ export class WorkbenchManager extends EventEmitter {
     const wbCfg = this.config.getWorkbenchSettings();
     const sb = this.ensureWorkbenchSandbox(chatId, chatName, { touch: true });
     const workspaceDir = path.join(sb.dirPath, 'workspace');
+    const privateHomeDir = ensurePrivateAgyHomeDir(this.rootDir, chatId, 'workbench');
     ensureSecureDir(workspaceDir, 0o700);
+    chownForSandboxUser(workspaceDir, true);
     sanitizeSandboxTree(workspaceDir, { removeUnsafe: true });
 
     const runId = `wbr_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
+    const mcpAuthToken = crypto.randomBytes(32).toString('hex');
     const abortController = new AbortController();
 
     sb.busy = true;
@@ -1080,6 +1493,149 @@ export class WorkbenchManager extends EventEmitter {
       commandCount: 0,
     };
     this.activeRuns.set(chatId, { info: runInfo, abortController });
+
+    const baselineStepIndex = this.getCurrentTranscriptMaxStepIndex(grant.conversationId, privateHomeDir);
+    const runRecord: WorkbenchRunRecord = {
+      runId,
+      chatId,
+      chatName,
+      grantId: grant.id,
+      model: grant.model,
+      effort: grant.effort,
+      allowNetwork: grant.allowNetwork,
+      conversationId: grant.conversationId || null,
+      baselineStepIndex,
+      status: 'running',
+      startedAt: runInfo.startedAt,
+      finishedAt: null,
+      promptPreview: promptPreview.slice(0, 260),
+      deliverables: [],
+      steps: [
+        {
+          id: `sys_start_${runId}`,
+          timestamp: runInfo.startedAt,
+          kind: 'system',
+          status: 'done',
+          title: '启动独立工作台沙箱',
+          content: `模型：${grant.model} (${grant.effort}) | 外网：${grant.allowNetwork ? '受控公网代理' : '完全断网'} | 轮次：${grant.usedTurns + 1}/${grant.maxTurns}`,
+        },
+      ],
+    };
+    this.runRecords.unshift(runRecord);
+    if (this.runRecords.length > MAX_RUN_RECORDS) {
+      this.runRecords.length = MAX_RUN_RECORDS;
+    }
+    this.saveRunRecords();
+    this.emitTraceUpdate(runRecord);
+
+    // 实时轮询 agy transcript_full.jsonl，将完整思维链与工具步骤流式推送至后台工作台界面
+    const transcriptPoller = setInterval(() => {
+      if (this.syncRunFromTranscript(runRecord, baselineStepIndex, privateHomeDir)) {
+        this.emitTraceUpdate(runRecord);
+      }
+    }, 800);
+
+    const onAgyStreamEvent = (evt: AgyWorkbenchStreamEvent): void => {
+      const now = Date.now();
+      if (evt.type === 'init' && evt.conversationId) {
+        runRecord.conversationId = evt.conversationId;
+        this.emitTraceUpdate(runRecord);
+        return;
+      }
+      if (evt.type === 'thinking' && evt.text) {
+        const stepId = `live_think_${evt.stepIndex ?? 0}`;
+        const existing = runRecord.steps.find((s) => s.id === stepId);
+        if (existing) {
+          existing.content = clampStepText(`${existing.content || ''}${evt.text}`, MAX_STEP_TEXT_CHARS);
+          existing.status = evt.state === 'DONE' ? 'done' : 'running';
+        } else {
+          runRecord.steps.push({
+            id: stepId,
+            timestamp: now,
+            stepIndex: evt.stepIndex,
+            kind: 'thinking',
+            status: evt.state === 'DONE' ? 'done' : 'running',
+            title: `思维链 #${evt.stepIndex ?? 0}`,
+            content: clampStepText(evt.text, MAX_STEP_TEXT_CHARS),
+          });
+        }
+        this.enforceRunTraceCaps(runRecord);
+        this.emitTraceUpdate(runRecord);
+        return;
+      }
+      if (evt.type === 'agent_response' && evt.text) {
+        const stepId = `live_resp_${evt.stepIndex ?? 0}`;
+        const existing = runRecord.steps.find((s) => s.id === stepId);
+        if (existing) {
+          existing.content = clampStepText(`${existing.content || ''}${evt.text}`, MAX_STEP_TEXT_CHARS);
+          existing.status = evt.state === 'DONE' ? 'done' : 'running';
+        } else {
+          runRecord.steps.push({
+            id: stepId,
+            timestamp: now,
+            stepIndex: evt.stepIndex,
+            kind: 'agent_response',
+            status: evt.state === 'DONE' ? 'done' : 'running',
+            title: `Agent 输出 #${evt.stepIndex ?? 0}`,
+            content: clampStepText(evt.text, MAX_STEP_TEXT_CHARS),
+          });
+        }
+        this.enforceRunTraceCaps(runRecord);
+        this.emitTraceUpdate(runRecord);
+        return;
+      }
+      if (evt.type === 'tool_call' && evt.toolName) {
+        const stepId = `live_tool_${evt.stepIndex ?? now}`;
+        const existing = runRecord.steps.find((s) => s.id === stepId);
+        const st: WorkbenchTraceStep['status'] = evt.state === 'DONE' ? 'done' : 'running';
+        if (existing) {
+          existing.status = st;
+          if (evt.parameters) existing.toolParameters = evt.parameters;
+          if (evt.output) existing.toolOutput = clampStepText(evt.output, MAX_CMD_TRACE_CHARS);
+          if (evt.durationMs !== undefined) existing.durationMs = evt.durationMs;
+        } else {
+          runRecord.steps.push({
+            id: stepId,
+            timestamp: now,
+            stepIndex: evt.stepIndex,
+            kind: 'tool_call',
+            status: st,
+            title: `工具调用: ${evt.toolName}`,
+            toolName: evt.toolName,
+            toolParameters: evt.parameters || null,
+            toolOutput: evt.output ? clampStepText(evt.output, MAX_CMD_TRACE_CHARS) : undefined,
+            durationMs: evt.durationMs,
+          });
+        }
+        this.enforceRunTraceCaps(runRecord);
+        this.emitTraceUpdate(runRecord);
+      }
+    };
+
+    const finishRunRecord: WorkbenchRunContext['finishRunRecord'] = (outcome) => {
+      if (outcome.conversationId) {
+        runRecord.conversationId = outcome.conversationId;
+      }
+      // 最终同步一次 transcript_full.jsonl 确保 100% 完整思维链与工具输出全部落盘
+      this.syncRunFromTranscript(runRecord, baselineStepIndex, privateHomeDir);
+      // 若 transcript 已落盘对应的 tr_resp_* / tr_think_*，移除重复的流式临时块（R-09）
+      if (runRecord.steps.some((s) => s.id.startsWith('tr_resp_'))) {
+        runRecord.steps = runRecord.steps.filter((s) => !s.id.startsWith('live_resp_'));
+      }
+      if (runRecord.steps.some((s) => s.id.startsWith('tr_think_'))) {
+        runRecord.steps = runRecord.steps.filter((s) => !s.id.startsWith('live_think_'));
+      }
+      this.enforceRunTraceCaps(runRecord);
+      runRecord.status = outcome.status;
+      runRecord.finishedAt = Date.now();
+      runRecord.durationSeconds = outcome.durationSeconds ?? (runRecord.finishedAt - runRecord.startedAt) / 1000;
+      if (outcome.deliverables) runRecord.deliverables = outcome.deliverables;
+      if (outcome.error) runRecord.error = redactTraceSecrets(outcome.error);
+      if (outcome.usage) runRecord.usage = outcome.usage;
+      this.saveRunRecords();
+      this.emitTraceUpdate(runRecord);
+      this.emitChanged();
+    };
     this.recordAudit(
       chatId,
       chatName,
@@ -1088,89 +1644,179 @@ export class WorkbenchManager extends EventEmitter {
       { ok: true },
     );
 
-    // 1. 若管理员批准了受控外网，启动本轮专属 UDS 出站安检代理
+    // 1. 若管理员批准了受控外网，启动本轮专属 UDS 出站安检代理；全程包在 try/catch 中避免启动失败泄漏 activeRuns（R-09）
+    ensureTraverseOnlyDir(this.runtimeSocketDir);
+    const shortSockId = crypto.randomBytes(4).toString('hex');
     let egressProxy: WorkbenchEgressProxy | null = null;
     let egressSocketPath: string | null = null;
-    if (grant.allowNetwork && process.platform === 'linux') {
-      const sockPath = path.join(sb.dirPath, `egress-${runId}.sock`);
-      const upstreamProxy =
-        this.config.getSettings().decision?.proxyUrl?.trim() ||
-        process.env.HTTPS_PROXY ||
-        process.env.HTTP_PROXY ||
-        '';
-      egressProxy = new WorkbenchEgressProxy({
-        socketPath: sockPath,
-        networkMode: wbCfg.networkMode,
-        allowedDomains: wbCfg.allowedDomains,
-        upstreamProxyUrl: upstreamProxy,
-        onAudit: (evt) => {
-          this.recordAudit(
-            chatId,
-            chatName,
-            evt.allowed ? 'network_allowed' : 'network_blocked',
-            `${evt.allowed ? '放行' : '拦截'}外网 ${evt.method} ${evt.host}:${evt.port}${evt.reason ? ` (${evt.reason})` : ''}`,
-            { ok: evt.allowed },
-          );
-        },
-      });
-      egressSocketPath = await egressProxy.start();
-    }
+    const mcpSocketPath = path.join(this.runtimeSocketDir, `m-${shortSockId}.sock`);
+    let mcpServer: net.Server | null = null;
+    const nonRoot = detectNonRootSandboxIdentity();
 
-    // 2. 启动宿主侧 UDS MCP 命令执行服务端（供 agy 隔离层内的无状态桥接进程调用）
-    const mcpSocketPath = path.join(sb.dirPath, `mcp-${runId}.sock`);
-    if (fs.existsSync(mcpSocketPath)) {
-      try {
-        fs.unlinkSync(mcpSocketPath);
-      } catch {
-        // ignore
-      }
-    }
+    // R-05: 同一 run 内串行执行 MCP 命令队列，防止无界并发拉起多个沙箱
+    let cmdQueueTail: Promise<void> = Promise.resolve();
+    let queuedCmdCount = 0;
 
-    const mcpServer = net.createServer((socket) => {
-      let buf = '';
-      socket.setEncoding('utf-8');
-      socket.on('data', (chunk: string) => {
-        buf += chunk;
-        let idx: number;
-        while ((idx = buf.indexOf('\n')) >= 0) {
-          const line = buf.slice(0, idx).trim();
-          buf = buf.slice(idx + 1);
-          if (!line) continue;
-          void this.handleMcpUdsLine(line, socket, {
-            chatId,
-            chatName,
-            grant,
-            workspaceDir,
-            egressSocketPath,
-            runInfo,
-            abortSignal: abortController.signal,
-          });
-        }
-      });
-    });
-
-    await new Promise<void>((resolve, reject) => {
-      mcpServer.once('error', reject);
-      mcpServer.listen(mcpSocketPath, () => {
-        mcpServer.off('error', reject);
-        if (process.platform !== 'win32') {
+    try {
+      if (grant.allowNetwork && process.platform === 'linux') {
+        const sockPath = path.join(this.runtimeSocketDir, `e-${shortSockId}.sock`);
+        const upstreamProxy =
+          this.config.getSettings().decision?.proxyUrl?.trim() ||
+          process.env.HTTPS_PROXY ||
+          process.env.HTTP_PROXY ||
+          '';
+        egressProxy = new WorkbenchEgressProxy({
+          socketPath: sockPath,
+          networkMode: wbCfg.networkMode,
+          allowedDomains: wbCfg.allowedDomains,
+          upstreamProxyUrl: upstreamProxy,
+          onAudit: (evt) => {
+            this.recordAudit(
+              chatId,
+              chatName,
+              evt.allowed ? 'network_allowed' : 'network_blocked',
+              `${evt.allowed ? '放行' : '拦截'}外网 ${evt.method} ${evt.host}:${evt.port}${evt.reason ? ` (${evt.reason})` : ''}`,
+              { ok: evt.allowed },
+            );
+          },
+        });
+        egressSocketPath = await egressProxy.start();
+        if (nonRoot && egressSocketPath && process.platform === 'linux') {
           try {
-            fs.chmodSync(mcpSocketPath, 0o600);
+            fs.chownSync(egressSocketPath, 0, nonRoot.gid);
+            fs.chmodSync(egressSocketPath, 0o660);
           } catch {
             // ignore
           }
         }
-        resolve();
+      }
+
+      if (fs.existsSync(mcpSocketPath)) {
+        try {
+          fs.unlinkSync(mcpSocketPath);
+        } catch {
+          // ignore
+        }
+      }
+
+      mcpServer = net.createServer((socket) => {
+        let buf = '';
+        socket.setEncoding('utf-8');
+        socket.on('data', (chunk: string) => {
+          buf += chunk;
+          let idx: number;
+          while ((idx = buf.indexOf('\n')) >= 0) {
+            const line = buf.slice(0, idx).trim();
+            buf = buf.slice(idx + 1);
+            if (!line) continue;
+            if (queuedCmdCount >= MAX_QUEUED_MCP_COMMANDS) {
+              try {
+                socket.write(
+                  JSON.stringify({
+                    ok: false,
+                    exitCode: -1,
+                    killedReason: `沙箱命令排队数已达上限 (${MAX_QUEUED_MCP_COMMANDS})`,
+                    stdout: '',
+                    stderr: '沙箱命令排队数已达上限，请等待前序命令完成',
+                    durationMs: 0,
+                  }) + '\n',
+                  'utf-8',
+                );
+              } catch {
+                // ignore
+              }
+              continue;
+            }
+            queuedCmdCount += 1;
+            cmdQueueTail = cmdQueueTail
+              .then(() =>
+                this.handleMcpUdsLine(line, socket, {
+                  chatId,
+                  chatName,
+                  grant,
+                  workspaceDir,
+                  egressSocketPath,
+                  mcpAuthToken,
+                  runInfo,
+                  runRecord,
+                  abortSignal: abortController.signal,
+                }),
+              )
+              .catch(() => {
+                // handled inside handleMcpUdsLine
+              })
+              .finally(() => {
+                queuedCmdCount = Math.max(0, queuedCmdCount - 1);
+              });
+          }
+        });
       });
-    });
+
+      await new Promise<void>((resolve, reject) => {
+        mcpServer!.once('error', reject);
+        mcpServer!.listen(mcpSocketPath, () => {
+          mcpServer!.off('error', reject);
+          if (process.platform !== 'win32') {
+            try {
+              if (nonRoot) {
+                fs.chownSync(mcpSocketPath, 0, nonRoot.gid);
+                fs.chmodSync(mcpSocketPath, 0o660);
+              } else {
+                fs.chmodSync(mcpSocketPath, 0o600);
+              }
+            } catch {
+              // ignore
+            }
+          }
+          resolve();
+        });
+      });
+    } catch (setupErr) {
+      // R-09: 初始化任何一步失败时立即回收轮询器、activeRuns、busy 状态、socket 与代理
+      clearInterval(transcriptPoller);
+      this.activeRuns.delete(chatId);
+      const curSb = this.sandboxes.get(chatId);
+      if (curSb) curSb.busy = false;
+      if (mcpServer) {
+        try {
+          await new Promise<void>((resolve) => mcpServer!.close(() => resolve()));
+        } catch {
+          // ignore
+        }
+      }
+      if (fs.existsSync(mcpSocketPath)) {
+        try {
+          fs.unlinkSync(mcpSocketPath);
+        } catch {
+          // ignore
+        }
+      }
+      if (egressProxy) {
+        try {
+          await egressProxy.close();
+        } catch {
+          // ignore
+        }
+      }
+      finishRunRecord({ status: 'failed', error: (setupErr as Error).message });
+      throw setupErr;
+    }
 
     let cleanedUp = false;
     const cleanup = async (): Promise<void> => {
       if (cleanedUp) return;
       cleanedUp = true;
+      clearInterval(transcriptPoller);
+      if (runRecord.status === 'running') {
+        finishRunRecord({
+          status: abortController.signal.aborted ? 'aborted' : 'failed',
+        });
+      }
 
       this.activeRuns.delete(chatId);
-      await new Promise<void>((resolve) => mcpServer.close(() => resolve()));
+      if (mcpServer) {
+        await new Promise<void>((resolve) => mcpServer!.close(() => resolve()));
+      }
       if (fs.existsSync(mcpSocketPath)) {
         try {
           fs.unlinkSync(mcpSocketPath);
@@ -1213,8 +1859,12 @@ export class WorkbenchManager extends EventEmitter {
       chatId,
       grant,
       workspaceDir,
+      privateHomeDir,
       mcpSocketPath,
+      mcpAuthToken,
       abortController,
+      onAgyStreamEvent,
+      finishRunRecord,
       cleanup,
     };
   }
@@ -1228,7 +1878,9 @@ export class WorkbenchManager extends EventEmitter {
       grant: WorkbenchGrant;
       workspaceDir: string;
       egressSocketPath: string | null;
+      mcpAuthToken: string;
       runInfo: WorkbenchActiveRun;
+      runRecord: WorkbenchRunRecord;
       abortSignal: AbortSignal;
     },
   ): Promise<void> {
@@ -1247,6 +1899,31 @@ export class WorkbenchManager extends EventEmitter {
       req = JSON.parse(line) as Record<string, unknown>;
     } catch {
       reply({ ok: false, exitCode: -1, stderr: '非法 JSON 请求', stdout: '', durationMs: 0 });
+      return;
+    }
+
+    // R-05: 强制校验每轮随机 UDS authToken（恒定时间比较），防止未授权本地连接注入命令
+    if (!timingSafeTokenMatch(req.authToken, ctx.mcpAuthToken)) {
+      this.recordAudit(
+        ctx.chatId,
+        ctx.chatName,
+        'command_exec',
+        '拦截未授权的 MCP UDS 连接（缺少或错误的 authToken）',
+        { ok: false },
+      );
+      this.emit('security_violation', {
+        chatId: ctx.chatId,
+        chatName: ctx.chatName,
+        message: '拦截到未授权的本地工作台 UDS 命令请求（authToken 校验失败）',
+      });
+      reply({
+        ok: false,
+        exitCode: -1,
+        killedReason: 'UDS 鉴权失败（authToken 无效）',
+        stdout: '',
+        stderr: 'UDS 鉴权失败（authToken 无效）',
+        durationMs: 0,
+      });
       return;
     }
 
@@ -1270,6 +1947,19 @@ export class WorkbenchManager extends EventEmitter {
     const wbCfg = this.config.getWorkbenchSettings();
     ctx.runInfo.currentCommand = command.slice(0, 200);
     ctx.runInfo.commandCount += 1;
+
+    const cmdStep: WorkbenchTraceStep = {
+      id: `cmd_${Date.now()}_${ctx.runInfo.commandCount}`,
+      timestamp: Date.now(),
+      kind: 'command_exec',
+      status: 'running',
+      title: `沙箱命令 #${ctx.runInfo.commandCount}`,
+      command,
+      cwd: cwdRel || '/workspace',
+    };
+    ctx.runRecord.steps.push(cmdStep);
+    this.enforceRunTraceCaps(ctx.runRecord);
+    this.emitTraceUpdate(ctx.runRecord);
     this.emitChanged();
 
     // 默认按需挂载 NAS 持久化只读办公工具链与字体目录（若存在）
@@ -1294,6 +1984,14 @@ export class WorkbenchManager extends EventEmitter {
     );
 
     ctx.runInfo.currentCommand = null;
+    cmdStep.status = res.ok ? 'done' : 'error';
+    cmdStep.exitCode = res.exitCode;
+    cmdStep.durationMs = res.durationMs;
+    cmdStep.stdout = clampStepText(res.stdout, MAX_CMD_TRACE_CHARS);
+    cmdStep.stderr = clampStepText(res.stderr, MAX_CMD_TRACE_CHARS);
+    this.enforceRunTraceCaps(ctx.runRecord);
+    this.saveRunRecords();
+    this.emitTraceUpdate(ctx.runRecord);
     this.refreshSandboxUsage(ctx.chatId);
     this.recordAudit(
       ctx.chatId,
@@ -1341,6 +2039,7 @@ export class WorkbenchManager extends EventEmitter {
       sandboxes: Array.from(this.sandboxes.values()).map((s) => ({ ...s })),
       auditLogs: this.auditLogs.slice(0, 120),
       recentErrors: this.recentErrors.slice(0, 30),
+      recentRuns: this.listRunSummaries(),
     };
   }
 

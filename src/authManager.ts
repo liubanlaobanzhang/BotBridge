@@ -433,11 +433,16 @@ export class AuthManager {
       const parsed = JSON.parse(Buffer.from(payload, 'base64url').toString('utf-8')) as {
         exp?: number;
         jti?: string;
+        v?: number;
       };
+      // R-08: 强制要求 v===2 且包含非空 jti（拒绝无 jti 的旧格式会话 Token）
+      if (parsed.v !== 2 || typeof parsed.jti !== 'string' || !parsed.jti.trim()) {
+        return { valid: false };
+      }
       if (!parsed.exp || Date.now() >= parsed.exp * 1000) {
         return { valid: false };
       }
-      if (parsed.jti && this.store.revokedJtis[parsed.jti]) {
+      if (this.store.revokedJtis[parsed.jti]) {
         return { valid: false };
       }
       return { valid: true, expiresAt: parsed.exp * 1000, jti: parsed.jti };

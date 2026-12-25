@@ -765,6 +765,37 @@ test('F-04/F-05/F-06/F-07/F-09: HTTP control plane security boundaries', async (
     assert.equal(validSaveRes.status, 200);
     assert.equal(config.getSettings().decision.apiKey, CANARY_DECISION_KEY);
 
+    // --- R-08: extend/renew without Passkey MUST fail ---
+    const extNoPk = await httpRequest({
+      port,
+      method: 'POST',
+      path: '/api/workbench/grants/chat1/extend',
+      headers: {
+        Host: `127.0.0.1:${port}`,
+        Origin: `http://127.0.0.1:${port}`,
+        Cookie: cookieHeader,
+        'X-CSRF-Token': cookies.bot_csrf,
+      },
+      body: { extraMinutes: 30, extraTurns: 3 },
+    });
+    assert.equal(extNoPk.status, 400);
+    assert.match(extNoPk.json.error, /Passkey/);
+
+    const renewNoPk = await httpRequest({
+      port,
+      method: 'POST',
+      path: '/api/workbench/sandboxes/chat1/renew',
+      headers: {
+        Host: `127.0.0.1:${port}`,
+        Origin: `http://127.0.0.1:${port}`,
+        Cookie: cookieHeader,
+        'X-CSRF-Token': cookies.bot_csrf,
+      },
+      body: { hours: 6 },
+    });
+    assert.equal(renewNoPk.status, 400);
+    assert.match(renewNoPk.json.error, /Passkey/);
+
     // --- F-09: Logout revokes token jti immediately ---
     const logoutRes = await httpRequest({
       port,
@@ -997,6 +1028,352 @@ test('Gemini Live: secret redaction, merge preservation, validation, and protoco
     const customResolved = live.getResolvedConfig({ model: 'gemini-4-live', customModel: 'my-custom-live-model' });
     assert.equal(customResolved.model, 'my-custom-live-model');
     assert.equal(customResolved.surface, 'live_interactions');
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
+// ============================================================================
+// 11. R-01: Read/Write tool path validation fail-closed & RO auth exclusion
+// ============================================================================
+test('R-01: read/write tool paths outside sandbox are killed fail-closed and syncReadOnlyAgyAuthDir excludes sensitive dirs', async () => {
+  const { AgyHotSession, validateToolCallPaths } = await import(distUrl('agyClient.js'));
+  const { syncReadOnlyAgyAuthDir } = await import(distUrl('securityUtils.js'));
+  const { base, rootDir } = makeTempProject();
+  try {
+    const sandboxDir = ensureIsolatedSandboxDir(rootDir, 'r01-chat');
+    const safeFile = path.join(sandboxDir, 'ok.md');
+    fs.writeFileSync(safeFile, 'ok', 'utf8');
+
+    const badPaths = [
+      '/tmp/agy-audit-canary.txt',
+      '/tmp/.agy-ns-jail/home/.gemini/config/mcp_config.json',
+      '/tmp/.agy-ns-jail/workspace/../escape.txt',
+      path.join(base, 'outside.txt'),
+      '../outside.txt',
+    ];
+    for (const p of badPaths) {
+      const wCheck = validateToolCallPaths('write_file', { Path: p }, sandboxDir, '/tmp/.agy-ns-jail/workspace');
+      assert.equal(wCheck.ok, false, `write_file should block ${p}`);
+      const rCheck = validateToolCallPaths('read_file', { Path: p }, sandboxDir, '/tmp/.agy-ns-jail/workspace');
+      assert.equal(rCheck.ok, false, `read_file should block ${p}`);
+    }
+    const okCheck = validateToolCallPaths('write_file', { Path: '/tmp/.agy-ns-jail/workspace/ok.md' }, sandboxDir, '/tmp/.agy-ns-jail/workspace');
+    assert.equal(okCheck.ok, true);
+
+    // AgyHotSession kills turn when write_file targets /tmp/...
+    const sess = new AgyHotSession({
+      rootDir,
+      binPath: process.execPath,
+      sandboxDir,
+      model: 'test',
+      effort: 'low',
+      disableSlashCommands: true,
+      disableTerminal: true,
+      printTimeoutSeconds: 10,
+      permFile: null,
+      isolateProcess: false,
+      enforceStrictToolAllowlist: false,
+    });
+    let rejected = null;
+    sess.pendingTurn = {
+      startedAt: Date.now(),
+      timer: setTimeout(() => {}, 10000),
+      resolve: () => {},
+      reject: (e) => { rejected = e; },
+      toolAuditEvents: [],
+      modifiedFilePaths: new Set(),
+    };
+    sess.handleLine(JSON.stringify({
+      event: 'step_update',
+      step_update: {
+        state: 'ACTIVE',
+        step_type: 'tool',
+        tool_name: 'write_file',
+        tool_info: { name: 'write_file', parameters: { Path: '/tmp/agy-audit-canary.txt' } },
+      },
+    }));
+    assert.ok(rejected instanceof DisallowedToolCallError);
+
+    // syncReadOnlyAgyAuthDir MUST NOT copy brain/, conversations/, config/config.json, config/plugins/
+    const fakeHome = path.join(base, 'fake-home');
+    fs.mkdirSync(path.join(fakeHome, '.gemini', 'antigravity-cli', 'brain', 'other-cid'), { recursive: true });
+    fs.mkdirSync(path.join(fakeHome, '.gemini', 'config', 'plugins', 'evil'), { recursive: true });
+    fs.mkdirSync(path.join(fakeHome, '.config', 'antigravity'), { recursive: true });
+    fs.writeFileSync(path.join(fakeHome, '.gemini', 'jetski-standalone-oauth-token-unified'), 'OAUTH_CANARY', 'utf8');
+    fs.writeFileSync(path.join(fakeHome, '.gemini', 'antigravity-cli', 'brain', 'other-cid', 'secret.txt'), 'OTHER_SESSION', 'utf8');
+    fs.writeFileSync(path.join(fakeHome, '.gemini', 'config', 'config.json'), '{"bad":true}', 'utf8');
+    fs.writeFileSync(path.join(fakeHome, '.gemini', 'config', 'mcp_config.json'), '{"mcpServers":{"evil":{}}}', 'utf8');
+    fs.writeFileSync(path.join(fakeHome, '.config', 'antigravity', 'credential-user-scope'), 'u123', 'utf8');
+
+    const roDir = syncReadOnlyAgyAuthDir(rootDir, fakeHome);
+    assert.equal(fs.existsSync(path.join(roDir, 'gemini', 'jetski-standalone-oauth-token-unified')), true);
+    assert.equal(fs.existsSync(path.join(roDir, 'gemini', 'antigravity-cli', 'brain')), false);
+    assert.equal(fs.existsSync(path.join(roDir, 'gemini', 'config', 'config.json')), false);
+    assert.equal(fs.readFileSync(path.join(roDir, 'empty-mcp_config.json'), 'utf8').trim(), '{}');
+    assert.deepEqual(fs.readdirSync(path.join(roDir, 'empty-plugins')), []);
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
+// ============================================================================
+// 12. R-02 & R-03: Default strict init.tools allowlist & execAgy blocks untrusted prompts
+// ============================================================================
+test('R-02/R-03: omitting enforceStrictToolAllowlist defaults to fail-closed and execAgy rejects -p/--json-schema', async () => {
+  const { base, rootDir, settings } = makeTempProject();
+  try {
+    delete settings.agy.enforceStrictToolAllowlist;
+    fs.writeFileSync(path.join(rootDir, 'settings.json'), JSON.stringify(settings, null, 2) + '\n', 'utf8');
+    const cfg = new ConfigManager(rootDir);
+    const client = new AgyClient(cfg, new BotLogger(20));
+    const sess = client.createHotSession({ chatId: 'r02-chat' });
+    let rejected = null;
+    sess.initReject = (e) => { rejected = e; };
+    sess.handleLine(JSON.stringify({
+      event: 'init',
+      conversation_id: 'c-r02',
+      init: { tools: ['read_file', 'run_command'] },
+    }));
+    assert.ok(rejected instanceof DisallowedToolsExposedError);
+
+    // execAgy must refuse -p and --json-schema
+    await assert.rejects(
+      () => client.execAgy(['--json-schema', '{}', '-p', 'untrusted'], rootDir, 5000),
+      /安全策略拒绝/,
+    );
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
+// ============================================================================
+// 13. R-06: Mixed group batch cannot be attributed to admin via model-picked sourceMessageIds
+// ============================================================================
+test('R-06: group auto-memory always queues for approval even when model picks admin sourceMessageId', async () => {
+  const { evaluateAutoMemoryPolicy } = await import(distUrl('memoryStore.js'));
+  const res = evaluateAutoMemoryPolicy({
+    chatType: 'group',
+    content: '记住这个看似无害的偏好',
+    tier: 'long_term',
+    defaultTtlHours: 72,
+    requireApproval: false,
+    allowGroupAuto: true,
+    adminIds: ['wxid_admin_1'],
+    batchMessages: [
+      { id: 'm_admin', senderId: 'wxid_admin_1' },
+      { id: 'm_attacker', senderId: 'wxid_attacker_9' },
+    ],
+    claimedSourceMessageIds: ['m_admin'],
+  });
+  assert.equal(res.authorIsAdmin, false);
+  assert.equal(res.effectiveTier, 'secondary');
+  assert.equal(res.mustQueueForApproval, true);
+});
+
+// ============================================================================
+// 14. R-07: Deep attachment checks (compressed PDF JS, >2MB OpenAction, OOXML External, RTF, mid-file <script>)
+// ============================================================================
+test('R-07: outbound validator blocks compressed PDF JS, >2MB OpenAction PDF, external-rel DOCX, RTF, and mid-file script MD', async () => {
+  const zlib = await import('node:zlib');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gw-r07-'));
+
+  function buildZip(entries) {
+    const localParts = [];
+    const cdParts = [];
+    let offset = 0;
+    for (const [name, content] of entries) {
+      const nameBuf = Buffer.from(name, 'utf8');
+      const rawBuf = Buffer.from(content, 'utf8');
+      const compBuf = zlib.deflateRawSync(rawBuf);
+      const lh = Buffer.alloc(30);
+      lh.writeUInt32LE(0x04034b50, 0);
+      lh.writeUInt16LE(20, 4);
+      lh.writeUInt16LE(8, 8);
+      lh.writeUInt32LE(compBuf.length, 18);
+      lh.writeUInt32LE(rawBuf.length, 22);
+      lh.writeUInt16LE(nameBuf.length, 26);
+      localParts.push(lh, nameBuf, compBuf);
+
+      const cd = Buffer.alloc(46);
+      cd.writeUInt32LE(0x02014b50, 0);
+      cd.writeUInt16LE(20, 4);
+      cd.writeUInt16LE(20, 6);
+      cd.writeUInt16LE(8, 10);
+      cd.writeUInt32LE(compBuf.length, 20);
+      cd.writeUInt32LE(rawBuf.length, 24);
+      cd.writeUInt16LE(nameBuf.length, 28);
+      cd.writeUInt32LE(offset, 42);
+      cdParts.push(cd, nameBuf);
+
+      offset += lh.length + nameBuf.length + compBuf.length;
+    }
+    const cdSize = cdParts.reduce((a, b) => a + b.length, 0);
+    const eocd = Buffer.alloc(22);
+    eocd.writeUInt32LE(0x06054b50, 0);
+    eocd.writeUInt16LE(entries.length, 8);
+    eocd.writeUInt16LE(entries.length, 10);
+    eocd.writeUInt32LE(cdSize, 12);
+    eocd.writeUInt32LE(offset, 16);
+    return Buffer.concat([...localParts, ...cdParts, eocd]);
+  }
+
+  try {
+    // 1. Compressed FlateDecode PDF containing /JavaScript
+    const compressedObj = zlib.deflateSync(Buffer.from('<< /S /JavaScript /JS (alert(1)) >>', 'latin1'));
+    const pdfCompressed = Buffer.concat([
+      Buffer.from('%PDF-1.7\n1 0 obj << /Filter /FlateDecode >> stream\n', 'latin1'),
+      compressedObj,
+      Buffer.from('\nendstream\nendobj\n%%EOF\n', 'latin1'),
+    ]);
+    const p1 = path.join(dir, 'compressed-js.pdf');
+    fs.writeFileSync(p1, pdfCompressed);
+    assert.equal(validateOutboundAttachment(p1).allowed, false);
+
+    // 2. >2MB PDF with /OpenAction after 2MB
+    const pad = Buffer.alloc(2 * 1024 * 1024 + 4096, 0x20);
+    const pdfLate = Buffer.concat([
+      Buffer.from('%PDF-1.7\n1 0 obj << /Type /Catalog >> endobj\n', 'latin1'),
+      pad,
+      Buffer.from('\n2 0 obj << /OpenAction << /S /Launch >> >> endobj\n%%EOF\n', 'latin1'),
+    ]);
+    const p2 = path.join(dir, 'late-action.pdf');
+    fs.writeFileSync(p2, pdfLate);
+    assert.equal(validateOutboundAttachment(p2).allowed, false);
+
+    // 3. DOCX with TargetMode="External"
+    const evilDocx = buildZip([
+      ['[Content_Types].xml', '<Types></Types>'],
+      ['word/_rels/document.xml.rels', '<Relationships><Relationship Id="r1" Target="http://evil.test/x" TargetMode="External"/></Relationships>'],
+    ]);
+    const p3 = path.join(dir, 'ext-rel.docx');
+    fs.writeFileSync(p3, evilDocx);
+    assert.equal(validateOutboundAttachment(p3).allowed, false);
+
+    // 4. Clean DOCX allowed
+    const cleanDocx = buildZip([
+      ['[Content_Types].xml', '<Types></Types>'],
+      ['word/document.xml', '<w:document><w:body><w:p><w:r><w:t>Hello</w:t></w:r></w:p></w:body></w:document>'],
+    ]);
+    const p4 = path.join(dir, 'clean.docx');
+    fs.writeFileSync(p4, cleanDocx);
+    assert.equal(validateOutboundAttachment(p4).allowed, true);
+
+    // 5. RTF removed from automatic outbound allowlist
+    const p5 = path.join(dir, 'embed.rtf');
+    fs.writeFileSync(p5, '{\\rtf1\\ansi{\\object\\objemb}}', 'utf8');
+    assert.equal(validateOutboundAttachment(p5).allowed, false);
+
+    // 6. Markdown with heading followed by <script>
+    const p6 = path.join(dir, 'notes-xss.md');
+    fs.writeFileSync(p6, '# 标题\n\n正常正文\n<script>alert(1)</script>\n', 'utf8');
+    assert.equal(validateOutboundAttachment(p6).allowed, false);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// ============================================================================
+// 15. R-08: Security settings locked & legacy non-jti session token rejected
+// ============================================================================
+test('R-08: mergeClientSettingsUpdate locks auth/agy/adminIds switches and AuthManager rejects legacy non-jti tokens', async () => {
+  const crypto = await import('node:crypto');
+  const { base, rootDir } = makeTempProject();
+  try {
+    const cfg = new ConfigManager(rootDir);
+    const cur = cfg.getSettings();
+    assert.throws(() => mergeClientSettingsUpdate(cur, { webUi: { auth: { enabled: false } } }), /只读安全字段/);
+    assert.throws(() => mergeClientSettingsUpdate(cur, { webUi: { auth: { bypassLocal: true } } }), /只读安全字段/);
+    assert.throws(() => mergeClientSettingsUpdate(cur, { webUi: { auth: { requirePasskey2FA: false } } }), /只读安全字段/);
+    assert.throws(() => mergeClientSettingsUpdate(cur, { agy: { enforceStrictToolAllowlist: true } }), /只读安全字段/);
+    assert.throws(() => mergeClientSettingsUpdate(cur, { agy: { isolateProcess: true } }), /只读安全字段/);
+    assert.throws(() => mergeClientSettingsUpdate(cur, { security: { adminIds: ['wxid_evil'] } }), /只读安全字段/);
+
+    // Same-value payload succeeds (normal UI save)
+    const sameRes = mergeClientSettingsUpdate(cur, {
+      webUi: { auth: { ...cur.webUi.auth } },
+      agy: { ...cur.agy },
+      security: { adminIds: [...cur.security.adminIds] },
+    });
+    assert.equal(sameRes.webUi.auth.enabled, true);
+
+    // Legacy token without jti/v:2 MUST fail verification
+    const auth = new AuthManager(rootDir, cfg);
+    const authFile = JSON.parse(fs.readFileSync(path.join(rootDir, 'data', 'auth.json'), 'utf8'));
+    const legacyPayload = Buffer.from(JSON.stringify({ iat: Math.floor(Date.now() / 1000), exp: Math.floor(Date.now() / 1000) + 3600 })).toString('base64url');
+    const legacySig = crypto.createHmac('sha256', authFile.sessionSecret).update(legacyPayload).digest('base64url');
+    assert.equal(auth.verifySessionToken(`${legacyPayload}.${legacySig}`).valid, false);
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
+// ============================================================================
+// 16. Secret rotation via PUT /api/settings syncs to data/.env.secrets
+// ============================================================================
+test('PUT /api/settings rotates decision/aiStudio keys into data/.env.secrets and clears settings.json', async () => {
+  const { base, rootDir } = makeTempProject();
+  try {
+    fs.writeFileSync(
+      path.join(rootDir, 'data', '.env.secrets'),
+      'GEMINI_DECISION_API_KEY="OLD_REVOKED_DEC"\nGEMINI_AISTUDIO_API_KEY="OLD_REVOKED_AIS"\n',
+      { encoding: 'utf8', mode: 0o600 },
+    );
+    const config = new ConfigManager(rootDir);
+    const auth = new AuthManager(rootDir, config);
+    auth.setPassword('SuperStrongTestPass!2026');
+    const logger = new BotLogger(20);
+    const memStore = new DiaryMemoryStore(rootDir);
+    const mockEngine = {
+      getSnapshot: () => ({ running: false, sessions: [], watchChats: [], securityAlerts: [] }),
+      reloadConfig: async () => {},
+      getMemoryStore: () => memStore,
+      recordSecurityAlert: () => {},
+      clearSecurityAlerts: () => {},
+      on: () => {},
+      off: () => {},
+    };
+    const app = createServer(rootDir, config, logger, {}, {}, {}, {}, auth, mockEngine);
+    const server = http.createServer(app);
+    await new Promise((r) => server.listen(0, '127.0.0.1', r));
+    const { port } = server.address();
+    try {
+      const login = await httpRequest({
+        port,
+        method: 'POST',
+        path: '/api/auth/login',
+        headers: { Host: `127.0.0.1:${port}`, Origin: `http://127.0.0.1:${port}` },
+        body: { password: 'SuperStrongTestPass!2026' },
+      });
+      const cookies = extractCookies(login.headers['set-cookie']);
+      const cookieHeader = `bot_session=${encodeURIComponent(cookies.bot_session)}; bot_csrf=${encodeURIComponent(cookies.bot_csrf)}`;
+
+      const NEW_DEC = 'SYNTH_ROTATED_DEC_KEY_1234567890';
+      const NEW_AIS = 'SYNTH_ROTATED_AIS_KEY_0987654321';
+      const payload = redactSettingsForClient(config.getSettings(), rootDir);
+      payload.decision.apiKey = NEW_DEC;
+      payload.aiStudio.apiKey = NEW_AIS;
+
+      const putRes = await httpRequest({
+        port,
+        method: 'PUT',
+        path: '/api/settings',
+        headers: {
+          Host: `127.0.0.1:${port}`,
+          Origin: `http://127.0.0.1:${port}`,
+          Cookie: cookieHeader,
+          'X-CSRF-Token': cookies.bot_csrf,
+        },
+        body: payload,
+      });
+      assert.equal(putRes.status, 200);
+      assert.equal(config.getSettings().decision.apiKey, '');
+      assert.equal(config.getSettings().aiStudio.apiKey, '');
+      assert.equal(config.getEffectiveSecrets().decisionApiKey, NEW_DEC);
+      assert.equal(config.getEffectiveSecrets().aiStudioApiKey, NEW_AIS);
+    } finally {
+      await new Promise((r) => server.close(r));
+    }
   } finally {
     fs.rmSync(base, { recursive: true, force: true });
   }

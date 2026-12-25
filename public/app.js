@@ -252,12 +252,18 @@ function syncAgyEffortSelect(preferredEffort) {
   const groups = getGroupedAgyModels();
   const group = groups.find(g => g.baseId === baseId);
   if (group && group.efforts.length === 0) {
-    effSel.innerHTML = '';
+    effSel.textContent = '';
     if (effWrap) effWrap.style.display = 'none';
   } else {
     const list = group && group.efforts.length > 0 ? group.efforts : ['low', 'medium', 'high', 'xhigh'];
     const chosen = list.includes(preferredEffort) ? preferredEffort : (list.includes('low') ? 'low' : list[0]);
-    effSel.innerHTML = list.map(e => `<option value="${e}">${AGY_EFFORT_LABELS[e] || e}</option>`).join('');
+    effSel.textContent = '';
+    for (const e of list) {
+      const opt = document.createElement('option');
+      opt.value = e;
+      opt.textContent = AGY_EFFORT_LABELS[e] || e;
+      effSel.appendChild(opt);
+    }
     effSel.value = chosen;
     if (effWrap) effWrap.style.display = '';
   }
@@ -295,9 +301,13 @@ function renderAgyModelOptions(selectedId, preferredEffort) {
       efforts: parsed.effort ? [parsed.effort] : [],
     });
   }
-  sel.innerHTML = renderGroups.map(g =>
-    `<option value="${escapeHtml(g.baseId)}">${escapeHtml(g.label)} (${escapeHtml(g.baseId)})</option>`
-  ).join('');
+  sel.textContent = '';
+  for (const g of renderGroups) {
+    const opt = document.createElement('option');
+    opt.value = g.baseId;
+    opt.textContent = `${g.label} (${g.baseId})`;
+    sel.appendChild(opt);
+  }
   if (customInput && cur && !matched && groups.length > 0 && isOrchestratorModel({ id: cur, label: cur })) {
     customInput.value = cur;
   } else {
@@ -1951,11 +1961,11 @@ window.saveVisualSettings = async function(successMsg) {
       sandboxDir: currentSettings?.agy?.sandboxDir ?? base.agy?.sandboxDir,
       model: chosenModel,
       effort: chosenEffort,
-      sandbox: document.getElementById('agy-sandbox').checked,
-      disableTerminal: document.getElementById('agy-disable-term').checked,
+      sandbox: currentSettings?.agy?.sandbox ?? document.getElementById('agy-sandbox').checked,
+      disableTerminal: currentSettings?.agy?.disableTerminal ?? document.getElementById('agy-disable-term').checked,
       disableSlashCommands: document.getElementById('agy-disable-slash').checked,
       hotMount: document.getElementById('agy-hot-mount').checked,
-      useSharedServer: document.getElementById('agy-shared-server').checked,
+      useSharedServer: currentSettings?.agy?.useSharedServer ?? document.getElementById('agy-shared-server').checked,
       printTimeoutSeconds: numOr('agy-print-timeout', 90),
       decisionTimeoutSeconds: numOr('agy-dec-timeout', 30),
       allowedMcpTools: parseLines('agy-mcp-allow'),
@@ -2133,12 +2143,7 @@ window.saveVisualSettings = async function(successMsg) {
       host: document.getElementById('webui-host').value.trim() || '127.0.0.1',
       port: numOr('webui-port', 3721),
       auth: {
-        ...(base.webUi?.auth || {}),
-        enabled: document.getElementById('auth-enabled').checked,
-        bypassLocal: document.getElementById('auth-bypass-local').checked,
-        trustProxy: base.webUi?.auth?.trustProxy !== false,
-        tokenTtlSeconds: numOr('auth-ttl', 10800),
-        requirePasskey2FA: document.getElementById('auth-passkey-2fa').checked,
+        ...(currentSettings?.webUi?.auth || base.webUi?.auth || {}),
       },
     };
 
@@ -3913,8 +3918,6 @@ function createWorkbenchTaskBar(item, isActive = false) {
   dot.setAttribute('aria-hidden', 'true');
   main.appendChild(dot);
 
-  const badge = document.createElement('span');
-  badge.className = `wb-pill ${status === 'failed' || status === 'aborted' ? 'warn' : status === 'running' ? 'accent' : ''}`.trim();
   const stLabel =
     status === 'running'
       ? '运行中'
@@ -3923,34 +3926,29 @@ function createWorkbenchTaskBar(item, isActive = false) {
         : status === 'aborted'
           ? '已强停'
           : '异常';
-  badge.textContent = stLabel;
-  main.appendChild(badge);
+
+  const cached = item.runId ? workbenchRunsCache.get(item.runId) : null;
+  const thinkingCount = typeof item.thinkingCount === 'number'
+    ? item.thinkingCount
+    : Array.isArray(cached?.steps)
+      ? cached.steps.filter((s) => s.kind === 'thinking').length
+      : 0;
+  const commandCount = typeof item.commandCount === 'number'
+    ? item.commandCount
+    : Array.isArray(cached?.steps)
+      ? cached.steps.filter((s) => s.kind === 'command_exec').length
+      : 0;
+  const timeStr = item.startedAt ? fmtTime(item.startedAt) : '--:--:--';
+  const chatName = item.chatName || item.chatId || '-';
+  const modelLabel = item.model || '-';
 
   const title = document.createElement('span');
   title.className = 'wb-task-bar-title';
-  const summaryText = isActive
-    ? (item.currentCommand ? `当前：${item.currentCommand}` : `私聊「${item.chatName}」任务执行中`)
-    : (item.promptPreview ? `${item.chatName} · ${item.promptPreview}` : `私聊「${item.chatName}」`);
-  title.textContent = summaryText;
+  title.textContent = `[${stLabel}]${timeStr} ·${chatName}·${modelLabel} (${thinkingCount}思维链/${commandCount}命令)`;
   main.appendChild(title);
 
   const meta = document.createElement('div');
   meta.className = 'wb-task-bar-meta';
-  const parts = [];
-  if (item.model) parts.push(`${item.model}${item.effort ? ` (${item.effort})` : ''}`);
-  if (typeof item.thinkingCount === 'number' && !isActive) {
-    parts.push(`${item.thinkingCount} 思维链`);
-  }
-  parts.push(`${item.commandCount ?? 0} 命令`);
-  if (typeof item.durationSeconds === 'number') {
-    parts.push(`${Number(item.durationSeconds).toFixed(1)}s`);
-  } else if (item.startedAt) {
-    parts.push(fmtTime(item.startedAt));
-  }
-  const metaText = document.createElement('span');
-  metaText.textContent = parts.join(' · ');
-  meta.appendChild(metaText);
-
   const hint = document.createElement('span');
   hint.className = 'wb-task-bar-hint';
   hint.textContent = '查看思维链与命令 ↗';
@@ -4865,13 +4863,21 @@ function renderWorkbench() {
         btnExt.className = 'compact';
         btnExt.textContent = '续期 +30m/+3轮';
         btnExt.addEventListener('click', async () => {
-          const res = await fetch(`/api/workbench/grants/${encodeURIComponent(g.chatId)}/extend`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ extraMinutes: 30, extraTurns: 3 }),
-          });
-          const data = await res.json();
-          toast(data.ok ? '已为该窗口续期 +30 分钟 / +3 轮' : '续期失败: ' + data.error);
+          btnExt.disabled = true;
+          try {
+            const passkeyProof = await runWorkbenchPasskeyStepUp(`extend_grant:${g.chatId}`);
+            const res = await fetch(`/api/workbench/grants/${encodeURIComponent(g.chatId)}/extend`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ extraMinutes: 30, extraTurns: 3, ...passkeyProof }),
+            });
+            const data = await res.json();
+            toast(data.ok ? '已通过 Passkey 验证并为窗口续期 +30 分钟 / +3 轮' : '续期失败: ' + data.error);
+          } catch (err) {
+            toast('续期失败: ' + (err?.message || String(err)));
+          } finally {
+            btnExt.disabled = false;
+          }
         });
 
         const btnRev = document.createElement('button');
@@ -5018,13 +5024,21 @@ function renderWorkbench() {
         btnRenew.className = sb.pendingExpiryNotice ? 'primary compact' : 'compact';
         btnRenew.textContent = '续期 +6h';
         btnRenew.addEventListener('click', async () => {
-          const res = await fetch(`/api/workbench/sandboxes/${encodeURIComponent(sb.chatId)}/renew`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({}),
-          });
-          const data = await res.json();
-          toast(data.ok ? `已为「${sb.chatName}」沙箱续期` : '续期失败: ' + data.error);
+          btnRenew.disabled = true;
+          try {
+            const passkeyProof = await runWorkbenchPasskeyStepUp(`renew_sandbox:${sb.chatId}`);
+            const res = await fetch(`/api/workbench/sandboxes/${encodeURIComponent(sb.chatId)}/renew`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ ...passkeyProof }),
+            });
+            const data = await res.json();
+            toast(data.ok ? `已通过 Passkey 验证并为「${sb.chatName}」沙箱续期` : '续期失败: ' + data.error);
+          } catch (err) {
+            toast('续期失败: ' + (err?.message || String(err)));
+          } finally {
+            btnRenew.disabled = false;
+          }
         });
 
         const btnClear = document.createElement('button');
@@ -5311,20 +5325,36 @@ document.getElementById('btn-wb-trace-close')?.addEventListener('click', () => {
 });
 
 // Fallback light-dismiss for browsers without <dialog closedby="any">
-const wbTraceDialogEl = document.getElementById('wb-trace-dialog');
-if (wbTraceDialogEl && !('closedBy' in HTMLDialogElement.prototype)) {
+const attachDialogLightDismissFallback = (dlg) => {
+  if (!dlg || ('closedBy' in HTMLDialogElement.prototype)) return;
   const isOutsideDialog = (e) => {
-    const r = wbTraceDialogEl.getBoundingClientRect();
+    const r = dlg.getBoundingClientRect();
     return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
   };
-  let pressedOutsideTrace = false;
-  wbTraceDialogEl.addEventListener('pointerdown', (e) => {
-    pressedOutsideTrace = isOutsideDialog(e);
+  let pressedOutside = false;
+  dlg.addEventListener('pointerdown', (e) => {
+    pressedOutside = isOutsideDialog(e);
   });
-  wbTraceDialogEl.addEventListener('pointerup', (e) => {
-    if (pressedOutsideTrace && isOutsideDialog(e)) wbTraceDialogEl.close();
+  dlg.addEventListener('pointerup', (e) => {
+    if (pressedOutside && isOutsideDialog(e)) dlg.close();
   });
-}
+};
+
+attachDialogLightDismissFallback(document.getElementById('wb-trace-dialog'));
+
+const wbSettingsDialogEl = document.getElementById('wb-settings-dialog');
+attachDialogLightDismissFallback(wbSettingsDialogEl);
+
+document.getElementById('btn-wb-open-settings')?.addEventListener('click', () => {
+  fillWorkbenchSettingsForm();
+  if (wbSettingsDialogEl && !wbSettingsDialogEl.open) {
+    wbSettingsDialogEl.showModal();
+  }
+});
+
+document.getElementById('btn-wb-settings-close')?.addEventListener('click', () => {
+  wbSettingsDialogEl?.close();
+});
 
 document.getElementById('btn-wb-refresh')?.addEventListener('click', async () => {
   const res = await fetch('/api/workbench/state');

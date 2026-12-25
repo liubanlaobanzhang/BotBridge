@@ -2,6 +2,7 @@ import express, { type NextFunction, type Request, type Response } from 'express
 import path from 'node:path';
 import type { AgyClient } from './agyClient.js';
 import type { AiStudioClient } from './aiStudioClient.js';
+import { WORKBENCH_SYSTEM_PROMPT_MAX_CHARS } from './agyClient.js';
 import type { AuthManager } from './authManager.js';
 import type { BotEngine } from './botEngine.js';
 import type { ConfigManager } from './config.js';
@@ -9,8 +10,10 @@ import type { GeminiDecisionClient } from './decisionClient.js';
 import type { GeminiLiveClient } from './geminiLiveClient.js';
 import type { BotLogger } from './logger.js';
 import {
+  extractIncomingSecretUpdates,
   mergeClientSettingsUpdate,
   redactSettingsForClient,
+  upsertExternalSecrets,
 } from './securityUtils.js';
 import type { EffortLevel } from './types.js';
 import type { WxClient } from './wxClient.js';
@@ -210,9 +213,11 @@ export function createServer(
 
     const onState = (snapshot: unknown) => sendEvent('state', snapshot);
     const onLog = (entry: unknown) => sendEvent('log', entry);
+    const onWbTrace = (run: unknown) => sendEvent('workbench_trace', run);
 
     engine.on('state', onState);
     logger.on('log', onLog);
+    engine.getWorkbenchManager().on('trace', onWbTrace);
 
     const heartbeat = setInterval(() => {
       res.write(': ping\n\n');
@@ -222,6 +227,7 @@ export function createServer(
       clearInterval(heartbeat);
       engine.off('state', onState);
       logger.off('log', onLog);
+      engine.getWorkbenchManager().off('trace', onWbTrace);
     });
   });
 
@@ -278,6 +284,18 @@ export function createServer(
   app.put('/api/settings', async (req: Request, res: Response) => {
     try {
       const merged = mergeClientSettingsUpdate(config.getSettings(), req.body);
+      const secretUpdates = extractIncomingSecretUpdates(req.body);
+      if (Object.keys(secretUpdates).length > 0) {
+        upsertExternalSecrets(rootDir, secretUpdates);
+        // 同步清空 settings.json 中对应明文字段，确保密钥统一托管在 data/.env.secrets (0600)
+        if (secretUpdates.decisionApiKey && merged.decision) merged.decision.apiKey = '';
+        if (secretUpdates.aiStudioApiKey && merged.aiStudio) merged.aiStudio.apiKey = '';
+        if (secretUpdates.geminiLiveApiKey && merged.geminiLive) merged.geminiLive.apiKey = '';
+        if (secretUpdates.googleSafeBrowsingApiKey && merged.linkSafety) merged.linkSafety.googleSafeBrowsingApiKey = '';
+        if (secretUpdates.cloudflareApiToken && merged.linkSafety) merged.linkSafety.cloudflareApiToken = '';
+        if (secretUpdates.workbenchTelegramBotToken && merged.workbench?.notify) merged.workbench.notify.telegramBotToken = '';
+        if (secretUpdates.workbenchServerChanKey && merged.workbench?.notify) merged.workbench.notify.serverChanKey = '';
+      }
       config.saveSettings(merged);
       await engine.reloadConfig();
       res.json({ ok: true, settings: safeSettings(), snapshot: engine.getSnapshot() });
@@ -300,7 +318,7 @@ export function createServer(
     try {
       const key = String(req.body?.key || 'agy').trim() || 'agy';
       const content = String(req.body?.content ?? '');
-      if (!content.trim()) {
+      if (key !== 'workbench' && !content.trim()) {
         res.status(400).json({ ok: false, error: '人设提示词不能为空' });
         return;
       }
@@ -578,6 +596,8 @@ export function createServer(
     res.json({
       ok: true,
       enabled: settings.memory?.enabled === true,
+      requireApprovalForAutoExtract: settings.memory?.requireApprovalForAutoExtract !== false,
+      allowGroupAutoMemory: settings.memory?.allowGroupAutoMemory === true,
       scopes,
     });
   });
@@ -599,10 +619,55 @@ export function createServer(
         coreInjectCount: next.memory?.coreInjectCount ?? 10,
         recallTopK: next.memory?.recallTopK ?? 4,
         autoExtractProvider: next.memory?.autoExtractProvider ?? 'aistudio_first',
+        requireApprovalForAutoExtract: next.memory?.requireApprovalForAutoExtract !== false,
+        allowGroupAutoMemory: next.memory?.allowGroupAutoMemory === true,
       };
       config.saveSettings(next);
       await engine.reloadConfig();
       res.json({ ok: true, enabled, settings: safeSettings(), snapshot: engine.getSnapshot() });
+    } catch (err) {
+      res.status(400).json({ ok: false, error: (err as Error).message });
+    }
+  });
+
+  app.post('/api/memory/approval-toggle', async (req: Request, res: Response) => {
+    try {
+      const next = structuredClone(config.getSettings());
+      const curRequire = next.memory?.requireApprovalForAutoExtract !== false;
+      const curAllowGroup = next.memory?.allowGroupAutoMemory === true;
+      const requireApprovalForAutoExtract =
+        typeof req.body?.requireApprovalForAutoExtract === 'boolean'
+          ? req.body.requireApprovalForAutoExtract
+          : !curRequire;
+      const allowGroupAutoMemory =
+        typeof req.body?.allowGroupAutoMemory === 'boolean'
+          ? req.body.allowGroupAutoMemory
+          : curAllowGroup;
+      next.memory = {
+        ...(next.memory || {}),
+        enabled: next.memory?.enabled === true,
+        scanIntervalSeconds: next.memory?.scanIntervalSeconds ?? 120,
+        dailyOrganizeEnabled: next.memory?.dailyOrganizeEnabled !== false,
+        memorizeThreshold: next.memory?.memorizeThreshold ?? 0.67,
+        secondaryMemorizeThreshold: next.memory?.secondaryMemorizeThreshold ?? 0.43,
+        secondaryTtlHours: next.memory?.secondaryTtlHours ?? 72,
+        maxEntriesPerChat: next.memory?.maxEntriesPerChat ?? 100,
+        maxGlobalEntries: next.memory?.maxGlobalEntries ?? 100,
+        coreInjectCount: next.memory?.coreInjectCount ?? 10,
+        recallTopK: next.memory?.recallTopK ?? 4,
+        autoExtractProvider: next.memory?.autoExtractProvider ?? 'aistudio_first',
+        requireApprovalForAutoExtract,
+        allowGroupAutoMemory,
+      };
+      config.saveSettings(next);
+      await engine.reloadConfig();
+      res.json({
+        ok: true,
+        requireApprovalForAutoExtract,
+        allowGroupAutoMemory,
+        settings: safeSettings(),
+        snapshot: engine.getSnapshot(),
+      });
     } catch (err) {
       res.status(400).json({ ok: false, error: (err as Error).message });
     }
@@ -820,6 +885,23 @@ export function createServer(
     });
   });
 
+  app.get('/api/workbench/runs', (_req: Request, res: Response) => {
+    res.json({
+      ok: true,
+      runs: engine.getWorkbenchManager().listRunSummaries(),
+    });
+  });
+
+  app.get('/api/workbench/runs/:runId', (req: Request, res: Response) => {
+    const runId = String(req.params.runId || '');
+    const run = engine.getWorkbenchManager().getRunRecord(runId);
+    if (!run) {
+      res.status(404).json({ ok: false, error: '未找到该工作台运行记录' });
+      return;
+    }
+    res.json({ ok: true, run });
+  });
+
   app.post('/api/workbench/passkey/options', async (req: Request, res: Response) => {
     try {
       const purpose = String(req.body?.purpose || '').trim();
@@ -943,10 +1025,15 @@ export function createServer(
     }
   });
 
-  app.post('/api/workbench/grants/:chatId/extend', (req: Request, res: Response) => {
+  app.post('/api/workbench/grants/:chatId/extend', async (req: Request, res: Response) => {
     try {
-      const chatId = decodeURIComponent(String(req.params.chatId || ''));
+      const chatId = String(req.params.chatId || '');
       const body = req.body || {};
+      await auth.verifyStepUpPasskey(
+        String(body.passkeyChallengeId || ''),
+        body.passkeyResponse,
+        `extend_grant:${chatId}`,
+      );
       const extraMinutes = Number(body.extraMinutes) || 0;
       const extraTurns = Number(body.extraTurns) || 0;
       const grant = engine.getWorkbenchManager().extendGrant(chatId, extraMinutes, extraTurns);
@@ -1016,10 +1103,16 @@ export function createServer(
     }
   });
 
-  app.post('/api/workbench/sandboxes/:chatId/renew', (req: Request, res: Response) => {
+  app.post('/api/workbench/sandboxes/:chatId/renew', async (req: Request, res: Response) => {
     try {
-      const chatId = decodeURIComponent(String(req.params.chatId || ''));
-      const hours = req.body?.hours !== undefined ? Number(req.body.hours) : undefined;
+      const chatId = String(req.params.chatId || '');
+      const body = req.body || {};
+      await auth.verifyStepUpPasskey(
+        String(body.passkeyChallengeId || ''),
+        body.passkeyResponse,
+        `renew_sandbox:${chatId}`,
+      );
+      const hours = body.hours !== undefined ? Number(body.hours) : undefined;
       const sandbox = engine.getWorkbenchManager().renewSandbox(chatId, hours);
       res.json({
         ok: true,
@@ -1039,6 +1132,55 @@ export function createServer(
         ok: true,
         cleared,
         workbench: engine.getWorkbenchManager().getSnapshot(),
+      });
+    } catch (err) {
+      res.status(400).json({ ok: false, error: (err as Error).message });
+    }
+  });
+
+  app.get('/api/workbench/system-prompt', (_req: Request, res: Response) => {
+    const wbCfg = config.getWorkbenchSettings();
+    const filePath = config.getSettings().persona.workbenchSystemPromptFile || 'prompts/workbench-system.md';
+    res.json({
+      ok: true,
+      enabled: wbCfg.systemPromptEnabled !== false,
+      filePath,
+      content: config.getWorkbenchSystemPrompt(),
+      maxChars: WORKBENCH_SYSTEM_PROMPT_MAX_CHARS,
+    });
+  });
+
+  app.put('/api/workbench/system-prompt', async (req: Request, res: Response) => {
+    try {
+      const body = req.body || {};
+      if (body.content !== undefined) {
+        const nextContent = String(body.content ?? '');
+        if (nextContent.length > WORKBENCH_SYSTEM_PROMPT_MAX_CHARS) {
+          res.status(400).json({
+            ok: false,
+            error: `工作台系统提示词超过上限 (${WORKBENCH_SYSTEM_PROMPT_MAX_CHARS} 字符)`,
+          });
+          return;
+        }
+        config.savePersonaPrompt(nextContent, 'workbench');
+      }
+      if (typeof body.enabled === 'boolean') {
+        const merged = mergeClientSettingsUpdate(config.getSettings(), {
+          workbench: { systemPromptEnabled: body.enabled },
+        });
+        config.saveSettings(merged);
+      }
+      await engine.reloadConfig();
+      const wbCfg = config.getWorkbenchSettings();
+      const filePath = config.getSettings().persona.workbenchSystemPromptFile || 'prompts/workbench-system.md';
+      res.json({
+        ok: true,
+        enabled: wbCfg.systemPromptEnabled !== false,
+        filePath,
+        content: config.getWorkbenchSystemPrompt(),
+        maxChars: WORKBENCH_SYSTEM_PROMPT_MAX_CHARS,
+        personas: config.getAllPersonas(),
+        settings: safeSettings(),
       });
     } catch (err) {
       res.status(400).json({ ok: false, error: (err as Error).message });

@@ -22,7 +22,7 @@ import { DshClient } from './dshClient.js';
 import { BotLogger } from './logger.js';
 import { IdentityStore } from './identityStore.js';
 import { sanitizeOutboundGroundingLinks } from './linkSafety.js';
-import { DiaryMemoryStore, isConfiguredAdmin } from './memoryStore.js';
+import { DiaryMemoryStore, evaluateAutoMemoryPolicy, isConfiguredAdmin } from './memoryStore.js';
 import {
   assertRegularFileInSandbox,
   detectInstructionLikeMemory,
@@ -307,6 +307,7 @@ class ChatWorkerRunner {
 
   private taskQueue: Promise<void> = Promise.resolve();
   private generationBusy = false;
+  private directEvalInFlight = false;
   private incomingSeq = 0;
   private queuedChimeIn: {
     batch: PendingBatchItem[];
@@ -1099,10 +1100,15 @@ class ChatWorkerRunner {
         this.emitState();
         if (!this.running || batch.length === 0) return;
 
-        // 若处于生效的工作台授权窗口，直接由工作台续接本批补充消息
-        const activeGrant = await this.getActiveWorkbenchGrant();
-        if (activeGrant) {
-          await this.runWorkbenchBatchInDirectChat(batch, activeGrant, { isAutoRerun: false });
+        // 若处于生效的工作台授权窗口或识别到需要工作台，统一在此闭环处理
+        const wbCheck = await this.checkWorkbenchBeforeDirectReply(batch);
+        const wbGrant = wbCheck.activeGrant || (wbCheck.autoApproved ? wbCheck.grant : null);
+        if (wbGrant) {
+          await this.runWorkbenchBatchInDirectChat(batch, wbGrant, { isAutoRerun: false });
+          return;
+        }
+        if (wbCheck.needWorkbench) {
+          this.emitLog('decision', '[工作台门控] 已识别到工作台需求并通知用户等待审批，本轮聊天线程跳过普通回复');
           return;
         }
 
@@ -1131,14 +1137,14 @@ class ChatWorkerRunner {
     const latestMsgId = batch[batch.length - 1]?.message.id;
     const quoteId = busyNow && conc.quoteWhenBusy ? (preferredQuoteId || latestMsgId) : preferredQuoteId;
 
-    // 私聊生成中收到新消息时，打包附加到当前主会话队列继续处理
-    if (mode === 'direct' && busyNow) {
+    // 私聊生成中（或正在判定中）收到新消息时，严格追加到当前主会话队列，默认绝不进入备用快反线程
+    if ((mode === 'direct' || this.chatCfg.type === 'direct') && busyNow) {
       this.enqueueDirectWhileBusy(batch);
       return;
     }
 
-    // 智能混合：主 AGY 正在生成时，群聊 @ 消息立即派发至全局预热「快反副槽位」并发回复并强制引用
-    if (mode === 'mention' && busyNow && conc.enabled && this.activeBackend === 'agy') {
+    // 智能混合：仅群聊 @ 消息在主 AGY 繁忙时派发至全局预热「快反副槽位」并发回复
+    if (this.chatCfg.type !== 'direct' && mode === 'mention' && busyNow && conc.enabled && this.activeBackend === 'agy') {
       void this.runFastReplyParallel(batch, {
         mode,
         quoteMessageId: quoteId,
@@ -1160,6 +1166,11 @@ class ChatWorkerRunner {
     batch: PendingBatchItem[],
     options: { mode: 'direct' | 'mention'; quoteMessageId?: string; needWebSearch?: boolean },
   ): Promise<void> {
+    // 兜底硬保护：私聊绝不进入快反备用线程，统一追加回当前主会话
+    if (this.chatCfg.type === 'direct' || options.mode === 'direct') {
+      this.enqueueDirectWhileBusy(batch);
+      return;
+    }
     const replyStartedAt = Date.now();
     const { modelOverride, effortOverride } = this.getEffectiveModelAndEffort();
     await this.ensureBatchImages(batch);
@@ -1483,7 +1494,7 @@ class ChatWorkerRunner {
     };
 
     if (this.chatCfg.type === 'direct') {
-      if (this.generationBusy) {
+      if (this.generationBusy || this.directEvalInFlight) {
         this.enqueueDirectWhileBusy([batchItem]);
       } else {
         this.scheduleDebouncedReply(batchItem, 'direct');
@@ -1791,7 +1802,7 @@ class ChatWorkerRunner {
     this.pendingBatch.push(item);
     if (this.debounceTimer) clearTimeout(this.debounceTimer);
 
-    const baseDelay = this.chatCfg.debounceMs ?? (mode === 'direct' ? 2000 : 5000);
+    const baseDelay = this.chatCfg.debounceMs ?? (mode === 'direct' ? 5000 : 2000);
     // Q2 追加规则：私聊未在生成回复时收到附件，等待可自定义时长（默认 3s）以便合并紧随其后的文字要求；正在生成时忽略（上方已走 enqueueDirectWhileBusy）
     const isAttachment = Boolean(
       item.mediaKind === 'file' ||
@@ -1814,26 +1825,34 @@ class ChatWorkerRunner {
       // 在独立 Decision 线程中立即完成判定，不被主 AGY 生成阻塞
       void (async () => {
         if (mode === 'direct') {
-          if (this.generationBusy) {
+          if (this.generationBusy || this.directEvalInFlight) {
             this.enqueueDirectWhileBusy(batch);
             return;
           }
+          this.directEvalInFlight = true;
+          try {
+            // 同步向记忆理顺线程确认是否需要工作台（或已有生效授权）：
+            // - 已有授权/免审直通：直接进工作台执行
+            // - 识别到需要工作台且待审批：已向用户发等待提示，聊天线程本轮不回复
+            const wbCheck = await this.checkWorkbenchBeforeDirectReply(batch);
+            const wbGrant = wbCheck.activeGrant || (wbCheck.autoApproved ? wbCheck.grant : null);
+            if (wbGrant) {
+              void this.enqueueTask(async () => {
+                await this.runWorkbenchBatchInDirectChat(batch, wbGrant, { isAutoRerun: false });
+              });
+              return;
+            }
+            if (wbCheck.needWorkbench) {
+              this.emitLog('decision', '[工作台门控] 已识别到工作台需求并通知用户等待审批，本轮聊天线程不回复');
+              return;
+            }
 
-          // 若当前私聊已有生效中的工作台授权窗口，直接进入工作台执行
-          const activeGrant = await this.getActiveWorkbenchGrant();
-          if (activeGrant) {
-            void this.enqueueTask(async () => {
-              await this.runWorkbenchBatchInDirectChat(batch, activeGrant, { isAutoRerun: false });
-            });
+            const { needWebSearch } = await this.evaluateTurnDecisions(batch, false, 'normal');
+            this.dispatchHighPriorityReply(batch, 'direct', needWebSearch);
             return;
+          } finally {
+            this.directEvalInFlight = false;
           }
-
-          // 即时唤醒 memoryWorker 做工作台需求识别（异步不阻塞普通聊天，Q2/Q3）
-          this.notifyWorkbenchDetection(batch);
-
-          const { needWebSearch } = await this.evaluateTurnDecisions(batch, false, 'normal');
-          this.dispatchHighPriorityReply(batch, 'direct', needWebSearch);
-          return;
         }
 
         const maxChimeIns = this.chatCfg.maxChimeInsPerWindow ?? 3;
@@ -2291,20 +2310,25 @@ class ChatWorkerRunner {
       const adminIds = this.config.getSettings().security?.adminIds;
       const requireApproval = memCfg.requireApprovalForAutoExtract !== false;
       const allowGroupAuto = memCfg.allowGroupAutoMemory === true;
-      const validMsgIds = new Set(newItems.map((i) => i.message.id));
+      const batchMsgs = newItems.map((i) => ({ id: i.message.id, senderId: i.message.senderId }));
 
       for (const item of rawFacts.slice(0, 2)) {
         const content = (item.text || item.content || '').trim();
         if (!content) continue;
 
-        const sourceMsgIds = Array.isArray(item.sourceMessageIds)
-          ? item.sourceMessageIds.map((m) => String(m).trim()).filter((id) => validMsgIds.has(id))
-          : newItems.map((i) => i.message.id).slice(-3);
-        const primaryItem =
-          newItems.find((i) => sourceMsgIds.includes(i.message.id)) ||
-          newItems[newItems.length - 1];
-        const authorId = primaryItem?.message.senderId;
-        const authorIsAdmin = isConfiguredAdmin(authorId, adminIds);
+        // R-06: 宿主级归因与待审门控（群聊永远进待审，禁止靠模型挑选管理员 sourceMessageIds 提权）
+        const policy = evaluateAutoMemoryPolicy({
+          chatType: this.chatCfg.type,
+          content,
+          tier,
+          defaultTtlHours,
+          requireApproval,
+          allowGroupAuto,
+          adminIds,
+          batchMessages: batchMsgs,
+          claimedSourceMessageIds: item.sourceMessageIds,
+        });
+        const { sourceMessageIds: sourceMsgIds, authorId, authorIsAdmin, effectiveTier, effectiveTtlHours, mustQueueForApproval } = policy;
 
         const subjectId = this.identityStore.resolveIdByName(
           item.subject,
@@ -2316,18 +2340,6 @@ class ChatWorkerRunner {
         const scopeLabel = this.chatCfg.name;
         const kind: MemoryFactKind =
           item.kind === 'preference' || item.kind === 'event' ? item.kind : 'fact';
-        const effectiveTier: MemoryTier =
-          this.chatCfg.type === 'group' && !authorIsAdmin ? 'secondary' : tier;
-        const effectiveTtlHours =
-          effectiveTier === 'secondary'
-            ? Math.min(72, Math.max(1, defaultTtlHours))
-            : undefined;
-        const instrCheck = detectInstructionLikeMemory(content);
-
-        const mustQueueForApproval =
-          requireApproval ||
-          instrCheck.flagged ||
-          (this.chatCfg.type === 'group' && (!allowGroupAuto || !authorIsAdmin));
 
         if (mustQueueForApproval) {
           const queued = this.memoryStore.enqueuePendingCandidate({
@@ -3295,12 +3307,29 @@ class ChatWorkerRunner {
 
   // --- 工作台私聊检测、批准自动补跑与窗口期执行 ---
 
-  private notifyWorkbenchDetection(batch: PendingBatchItem[]): void {
-    if (this.chatCfg.type !== 'direct' || this.chatCfg.workbenchEnabled === false) return;
-    if (!this.config.getWorkbenchSettings().enabled) return;
-
+  private async checkWorkbenchBeforeDirectReply(batch: PendingBatchItem[]): Promise<{
+    needWorkbench: boolean;
+    autoApproved?: boolean;
+    grant?: {
+      id: string;
+      model: string;
+      effort: string;
+      allowNetwork: boolean;
+      maxTurns: number;
+      usedTurns: number;
+    } | null;
+    activeGrant?: {
+      id: string;
+      model: string;
+      effort: string;
+      allowNetwork: boolean;
+      maxTurns: number;
+      usedTurns: number;
+    } | null;
+  }> {
+    if (this.chatCfg.type !== 'direct') return { needWorkbench: false };
     const latest = batch[batch.length - 1];
-    if (!latest) return;
+    if (!latest) return { needWorkbench: false };
 
     const attachmentNames: string[] = [];
     let hasOfficeAttachment = false;
@@ -3318,14 +3347,37 @@ class ChatWorkerRunner {
     }
 
     const latestText = batch.map((b) => b.formattedText).filter(Boolean).join('\n').trim();
-    port.postMessage({
-      type: 'direct_message_for_workbench',
-      senderId: latest.message.senderId,
-      senderName: latest.senderName,
-      latestText,
-      attachmentNames: Array.from(new Set(attachmentNames)),
-      hasOfficeAttachment,
-    });
+    try {
+      const res = await this.callHost<{
+        needWorkbench: boolean;
+        autoApproved?: boolean;
+        grant?: {
+          id: string;
+          model: string;
+          effort: string;
+          allowNetwork: boolean;
+          maxTurns: number;
+          usedTurns: number;
+        } | null;
+        activeGrant?: {
+          id: string;
+          model: string;
+          effort: string;
+          allowNetwork: boolean;
+          maxTurns: number;
+          usedTurns: number;
+        } | null;
+      }>('check_workbench_for_direct', {
+        senderId: latest.message.senderId,
+        senderName: latest.senderName,
+        latestText,
+        attachmentNames: Array.from(new Set(attachmentNames)),
+        hasOfficeAttachment,
+      });
+      return res || { needWorkbench: false };
+    } catch {
+      return { needWorkbench: false };
+    }
   }
 
   private async getActiveWorkbenchGrant(): Promise<{
@@ -3411,8 +3463,8 @@ class ChatWorkerRunner {
 
     // Q13：批准开干时向私聊发一句自然开场提示
     const startNotice = opts.isAutoRerun
-      ? `管理员已批准工作台临时授权，正在独立沙箱中用 ${grant.model} (${grant.effort}) 帮你处理，请稍等~`
-      : `收到，正在工作台沙箱中继续帮你处理（${grant.model} / ${grant.effort}），请稍等~`;
+      ? `咕噜噜~ 管理员放行啦！本猫猫已经在独立沙箱里唤出 ${grant.model} (${grant.effort}) 哒哒哒开干咯，稍微等我一下下喵~`
+      : `收到收到！本猫猫已经在工作台沙箱里用 ${grant.model} / ${grant.effort} 继续帮你挠键盘啦，乖乖等一下捏~`;
     try {
       await this.callHost('send_wx_text', {
         threadId: this.chatCfg.chatId,
@@ -3444,7 +3496,8 @@ class ChatWorkerRunner {
     });
 
     if (!res.ok) {
-      const failText = `抱歉，工作台本次处理遇到异常（未扣减授权次数）：${res.error || '未知错误'}`;
+      // R-09: 不将内部宿主路径、stderr 或 MCP 桥接细节直接回传微信用户
+      const failText = '呜哇……工作台刚才打了个喷嚏闹脾气啦，快让管理员去后台修猫窝啦~';
       try {
         await this.callHost('send_wx_text', {
           threadId: this.chatCfg.chatId,
@@ -3465,7 +3518,7 @@ class ChatWorkerRunner {
       return;
     }
 
-    const replyText = res.response.trim() || '文件已经帮你处理好啦，请查收附件~';
+    const replyText = res.response.trim() || '文件已经帮你处理好啦，请查收附件喵~';
     const deliverableList =
       res.deliverables.length > 0
         ? `\n\n[已自动回传附件：${res.deliverables.map((d) => d.displayName).join('、')}]`
