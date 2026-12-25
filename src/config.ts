@@ -7,7 +7,54 @@ import {
   writeFileSecureAtomic,
   type ExternalSecrets,
 } from './securityUtils.js';
-import type { BackendKind, Settings } from './types.js';
+import type { BackendKind, Settings, WorkbenchSettings } from './types.js';
+
+export function resolveEffectiveWorkbenchSettings(settings: Settings): WorkbenchSettings {
+  const wb = settings.workbench;
+  return {
+    enabled: wb?.enabled !== false,
+    detectThreshold: Number.isFinite(wb?.detectThreshold) ? Number(wb!.detectThreshold) : 0.65,
+    networkRecommendThreshold: Number.isFinite(wb?.networkRecommendThreshold)
+      ? Number(wb!.networkRecommendThreshold)
+      : 0.6,
+    directAttachmentDebounceMs: Number.isFinite(wb?.directAttachmentDebounceMs)
+      ? Math.max(0, Math.floor(Number(wb!.directAttachmentDebounceMs)))
+      : 3000,
+    allowAdminAutoApprove: wb?.allowAdminAutoApprove === true,
+    defaultModel: wb?.defaultModel?.trim() || settings.agy.model || 'gemini-helium-low',
+    defaultEffort: wb?.defaultEffort || 'medium',
+    defaultDurationMinutes: Number.isFinite(wb?.defaultDurationMinutes)
+      ? Math.max(1, Math.floor(Number(wb!.defaultDurationMinutes)))
+      : 30,
+    defaultMaxTurns: Number.isFinite(wb?.defaultMaxTurns) ? Math.max(1, Math.floor(Number(wb!.defaultMaxTurns))) : 5,
+    pendingExpireMinutes: Number.isFinite(wb?.pendingExpireMinutes)
+      ? Math.max(1, Math.floor(Number(wb!.pendingExpireMinutes)))
+      : 30,
+    sandboxRetentionHours: Number.isFinite(wb?.sandboxRetentionHours)
+      ? Math.max(0.5, Number(wb!.sandboxRetentionHours))
+      : 6,
+    expiryGraceMinutes: Number.isFinite(wb?.expiryGraceMinutes)
+      ? Math.max(5, Math.floor(Number(wb!.expiryGraceMinutes)))
+      : 30,
+    turnTimeoutSeconds: Number.isFinite(wb?.turnTimeoutSeconds)
+      ? Math.max(30, Math.floor(Number(wb!.turnTimeoutSeconds)))
+      : 300,
+    commandTimeoutSeconds: Number.isFinite(wb?.commandTimeoutSeconds)
+      ? Math.max(5, Math.floor(Number(wb!.commandTimeoutSeconds)))
+      : 60,
+    maxMemoryMb: Number.isFinite(wb?.maxMemoryMb) ? Math.max(128, Math.floor(Number(wb!.maxMemoryMb))) : 1024,
+    maxProcesses: Number.isFinite(wb?.maxProcesses) ? Math.max(8, Math.floor(Number(wb!.maxProcesses))) : 64,
+    maxSingleFileMb: Number.isFinite(wb?.maxSingleFileMb) ? Math.max(1, Math.floor(Number(wb!.maxSingleFileMb))) : 50,
+    maxSandboxMb: Number.isFinite(wb?.maxSandboxMb) ? Math.max(32, Math.floor(Number(wb!.maxSandboxMb))) : 300,
+    networkMode: wb?.networkMode === 'allowlist' ? 'allowlist' : 'public_only',
+    allowedDomains: Array.isArray(wb?.allowedDomains)
+      ? wb!.allowedDomains.map((d) => String(d).trim().toLowerCase()).filter(Boolean)
+      : [],
+    toolchainVenvPath: wb?.toolchainVenvPath?.trim() || undefined,
+    toolchainFontsPath: wb?.toolchainFontsPath?.trim() || undefined,
+    notify: wb?.notify || {},
+  };
+}
 
 export interface PersonaEntry {
   key: string; // 'agy' | 'dsh' | modelId
@@ -50,7 +97,15 @@ export class ConfigManager {
         ext.googleSafeBrowsingApiKey || this.settings.linkSafety?.googleSafeBrowsingApiKey?.trim() || undefined,
       cloudflareApiToken:
         ext.cloudflareApiToken || this.settings.linkSafety?.cloudflareApiToken?.trim() || undefined,
+      workbenchTelegramBotToken:
+        ext.workbenchTelegramBotToken || this.settings.workbench?.notify?.telegramBotToken?.trim() || undefined,
+      workbenchServerChanKey:
+        ext.workbenchServerChanKey || this.settings.workbench?.notify?.serverChanKey?.trim() || undefined,
     };
+  }
+
+  getWorkbenchSettings(): WorkbenchSettings {
+    return resolveEffectiveWorkbenchSettings(this.settings);
   }
 
   getSettings(): Settings {

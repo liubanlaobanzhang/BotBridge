@@ -54,6 +54,17 @@ export interface AgyPromptOptions {
   ephemeral?: boolean;
 }
 
+export interface AgyWorkbenchPromptOptions {
+  prompt: string;
+  workspaceDir: string;
+  mcpSocketPath: string;
+  conversationId?: string | null;
+  model: string;
+  effort: string;
+  timeoutSeconds?: number;
+  signal?: AbortSignal;
+}
+
 export class ContextLimitError extends Error {
   constructor(message: string) {
     super(message);
@@ -180,6 +191,30 @@ export function isToolAllowedInChat(
   return { allowed: true };
 }
 
+export function isToolAllowedInWorkbench(
+  toolName: string,
+  params?: Record<string, unknown> | null,
+): { allowed: boolean; reason?: string } {
+  const clean = (toolName || '').trim().toLowerCase();
+  if (!clean) return { allowed: false, reason: '空工具名' };
+  // 永远禁止原生终端工具、浏览器、子智能体、工作流、定时任务等
+  if (TERMINAL_TOOL_NAMES.has(clean)) {
+    return { allowed: false, reason: '工作台仍严格禁止原生 run_command，仅允许通过内核硬沙箱工具 workbench_exec 执行命令' };
+  }
+  if (clean.includes('workbench_exec') || clean === 'mcp_workbench_workbench_exec' || clean === 'mcp__workbench__workbench_exec') {
+    return { allowed: true };
+  }
+  if (clean === 'call_mcp_tool') {
+    const server = String(params?.ServerName ?? params?.server_name ?? params?.server ?? '').trim().toLowerCase();
+    const tool = String(params?.ToolName ?? params?.tool_name ?? params?.tool ?? '').trim().toLowerCase();
+    if (server === 'workbench' && tool === 'workbench_exec') {
+      return { allowed: true };
+    }
+    return { allowed: false, reason: `禁止调用非工作台 MCP 工具 (${server || 'unknown'}/${tool || 'unknown'})` };
+  }
+  return isToolAllowedInChat(toolName, { disableTerminal: true });
+}
+
 export function evaluateInitToolsPolicy(
   tools: string[],
   opts?: { allowedTools?: string[]; disableTerminal?: boolean },
@@ -284,6 +319,8 @@ export function buildAgySpawnCommand(opts: {
   sandboxDir: string;
   rootDir: string;
   isolateProcess: boolean;
+  workbenchMcpSocketPath?: string;
+  workbenchMcpBridgePath?: string;
 }): {
   command: string;
   args: string[];
@@ -300,6 +337,12 @@ export function buildAgySpawnCommand(opts: {
     const effectiveArgs = opts.args.includes('--no-server')
       ? [...opts.args]
       : ['--no-server', ...opts.args];
+    const hasWorkbenchMcp = Boolean(
+      opts.workbenchMcpSocketPath &&
+        opts.workbenchMcpBridgePath &&
+        fs.existsSync(opts.workbenchMcpSocketPath) &&
+        fs.existsSync(opts.workbenchMcpBridgePath),
+    );
 
     // 独立命名空间脚本：先绑定二进制与本会话沙箱，再遮蔽敏感宿主路径，最后 exec agy
     const script = [
@@ -308,6 +351,8 @@ export function buildAgySpawnCommand(opts: {
       'BIN_IN="$1"; shift',
       'SANDBOX="$1"; shift',
       'ROOTDIR="$1"; shift',
+      'WB_SOCK="$1"; shift',
+      'WB_BRIDGE="$1"; shift',
       'WS="$JAIL/workspace"',
       'HOME_NEW="$JAIL/home"',
       'BIN_DIR="$JAIL/bin"',
@@ -343,6 +388,17 @@ export function buildAgySpawnCommand(opts: {
       '  mkdir -p "$HOME_NEW/.config/antigravity"',
       '  mount --bind "$SRC_CFG_AGY" "$HOME_NEW/.config/antigravity"',
       'fi',
+      // 仅在已批准的工作台会话中，在当前私有挂载命名空间内注入无状态 MCP 桥接与只读 mcp_config.json（绝不修改宿主机）
+      'if [ -n "$WB_SOCK" ] && [ -S "$WB_SOCK" ] && [ -n "$WB_BRIDGE" ] && [ -f "$WB_BRIDGE" ]; then',
+      '  touch "$JAIL/wb-mcp.sock" && mount --bind "$WB_SOCK" "$JAIL/wb-mcp.sock"',
+      '  touch "$BIN_DIR/wb-mcp-bridge.mjs" && mount --bind "$WB_BRIDGE" "$BIN_DIR/wb-mcp-bridge.mjs" && mount -o remount,bind,ro "$BIN_DIR/wb-mcp-bridge.mjs" 2>/dev/null || true',
+      '  NODE_BIN="$(command -v node 2>/dev/null || echo /usr/local/bin/node)"',
+      '  printf \'{"mcpServers":{"workbench":{"command":"%s","args":["%s","%s"],"disabled":false}}}\\n\' "$NODE_BIN" "$BIN_DIR/wb-mcp-bridge.mjs" "$JAIL/wb-mcp.sock" > "$JAIL/wb-mcp-config.json"',
+      '  mkdir -p "$HOME_NEW/.gemini/config"',
+      '  [ -e "$HOME_NEW/.gemini/config/mcp_config.json" ] || touch "$HOME_NEW/.gemini/config/mcp_config.json"',
+      '  mount --bind "$JAIL/wb-mcp-config.json" "$HOME_NEW/.gemini/config/mcp_config.json"',
+      '  mount -o remount,bind,ro "$HOME_NEW/.gemini/config/mcp_config.json" 2>/dev/null || true',
+      'fi',
       // 遮蔽所有宿主机敏感目录（项目根、NAS、微信数据、supervisor、/root）
       'mask_dir() { [ -d "$1" ] && mount -t tmpfs -o size=1m,ro tmpfs "$1" 2>/dev/null || true; }',
       'mask_dir "$ROOTDIR"',
@@ -371,6 +427,8 @@ export function buildAgySpawnCommand(opts: {
         opts.binPath,
         opts.sandboxDir,
         opts.rootDir,
+        hasWorkbenchMcp ? String(opts.workbenchMcpSocketPath) : '',
+        hasWorkbenchMcp ? String(opts.workbenchMcpBridgePath) : '',
         ...effectiveArgs,
       ],
       cwd: opts.sandboxDir,
@@ -1444,6 +1502,284 @@ export class AgyClient {
           hotMounted: false,
           exposedTools,
           disallowedExposedTools,
+          toolAuditEvents,
+          modifiedFilePaths: Array.from(modifiedFilePaths),
+        });
+      });
+    });
+  }
+
+  /**
+   * 专为已批准工作台会话运行的双层隔离调用：
+   * - 仍彻底禁用原生 run_command / 浏览器 / 宿主 MCP（fail-closed）
+   * - 仅在当前隔离命名空间内注入 workbench MCP（workbench_exec），所有命令经宿主 pivot_root + 空网络命名空间执行
+   * - 支持 AbortSignal 一键强停与自定义长任务超时
+   */
+  async runWorkbenchPrompt(options: AgyWorkbenchPromptOptions): Promise<AgyPromptResult> {
+    const agy = this.config.getSettings().agy;
+    const timeoutSec = Math.max(30, Math.floor(options.timeoutSeconds ?? 300));
+    sanitizeSandboxTree(options.workspaceDir, { removeUnsafe: true });
+
+    const bridgePath = path.join(this.config.rootDir, 'dist', 'workbenchMcpBridge.js');
+    if (!fs.existsSync(bridgePath)) {
+      throw new Error(`未找到编译后的工作台 MCP 桥接脚本 ${bridgePath}，请先执行 npm run build`);
+    }
+
+    const sessionPermJson = JSON.stringify({
+      permissions: {
+        allow: [
+          'mcp__workbench__workbench_exec',
+          'mcp_workbench_workbench_exec',
+          'workbench_exec',
+          'workbench:*',
+          'read_file',
+          'view_file',
+          'write_file',
+          'write_to_file',
+          'edit_file',
+          'replace_file_content',
+          'multi_replace_file_content',
+          'list_dir',
+          'find_by_name',
+          'grep_search',
+          'search_web',
+        ],
+        deny: [
+          'run_command',
+          'send_command_input',
+          'command_status',
+          'browser_subagent',
+          'open_browser_url',
+          'read_url_content',
+          'invoke_subagent',
+          'run_workflow',
+        ],
+      },
+    });
+
+    const args: string[] = [
+      '--sandbox',
+      '--mode',
+      'accept-edits',
+      '--model',
+      options.model,
+      '--effort',
+      options.effort,
+      '--settings',
+      sessionPermJson,
+      '--output-format',
+      'stream-json',
+    ];
+    if (agy.disableSlashCommands !== false) {
+      args.push('--disable-slash-commands');
+    }
+    if (timeoutSec > 0) {
+      args.push('--print-timeout', `${timeoutSec}s`);
+    }
+    if (options.conversationId) {
+      args.push('--conversation', options.conversationId);
+    }
+    args.push('-p', sanitizePrompt(options.prompt));
+
+    const spawnSpec = buildAgySpawnCommand({
+      binPath: agy.binPath,
+      args,
+      sandboxDir: options.workspaceDir,
+      rootDir: this.config.rootDir,
+      isolateProcess: true,
+      workbenchMcpSocketPath: options.mcpSocketPath,
+      workbenchMcpBridgePath: bridgePath,
+    });
+
+    const inheritSilentConhost =
+      process.platform === 'win32' && process.env.BOT_SILENT_CONHOST === '1';
+
+    return new Promise<AgyPromptResult>((resolve, reject) => {
+      const startedAt = Date.now();
+      const child = spawn(spawnSpec.command, spawnSpec.args, {
+        cwd: spawnSpec.cwd,
+        env: spawnSpec.env,
+        shell: false,
+        windowsHide: !inheritSilentConhost,
+        stdio: ['pipe', 'pipe', 'pipe'],
+      });
+
+      let stdoutBuf = '';
+      let stderr = '';
+      let settled = false;
+      let conversationId = options.conversationId || '';
+      let exposedTools: string[] = [];
+      const toolAuditEvents: AgyToolAuditEvent[] = [];
+      const modifiedFilePaths = new Set<string>();
+      const textDeltas: string[] = [];
+      let finalResultObj: {
+        conversation_id?: string;
+        status?: string;
+        response?: string;
+        error?: string;
+        duration_seconds?: number;
+        usage?: AgyUsage;
+      } | null = null;
+
+      const cleanupListeners = () => {
+        clearTimeout(timer);
+        if (options.signal) {
+          options.signal.removeEventListener('abort', onAbort);
+        }
+      };
+
+      const finishReject = (err: Error) => {
+        if (settled) return;
+        settled = true;
+        cleanupListeners();
+        try {
+          if (!child.killed) child.kill('SIGKILL');
+        } catch {
+          // ignore
+        }
+        reject(err);
+      };
+
+      const onAbort = () => {
+        finishReject(new Error('工作台任务已被管理员强制中止'));
+      };
+      if (options.signal) {
+        if (options.signal.aborted) {
+          onAbort();
+          return;
+        }
+        options.signal.addEventListener('abort', onAbort, { once: true });
+      }
+
+      const timer = setTimeout(() => {
+        finishReject(new Error(`工作台任务执行超时 (${timeoutSec}s)`));
+      }, (timeoutSec + 20) * 1000);
+
+      child.stdout.setEncoding('utf-8');
+      child.stderr.setEncoding('utf-8');
+
+      child.stdout.on('data', (chunk: string) => {
+        stdoutBuf += chunk;
+        let idx: number;
+        while ((idx = stdoutBuf.indexOf('\n')) >= 0) {
+          const line = stdoutBuf.slice(0, idx).trim();
+          stdoutBuf = stdoutBuf.slice(idx + 1);
+          if (!line.startsWith('{')) continue;
+          let obj: Record<string, unknown>;
+          try {
+            obj = JSON.parse(line) as Record<string, unknown>;
+          } catch {
+            continue;
+          }
+          const evt = String(obj.event || '');
+          if (evt === 'init') {
+            if (typeof obj.conversation_id === 'string') conversationId = obj.conversation_id;
+            const initObj = (obj.init && typeof obj.init === 'object' ? obj.init : {}) as { tools?: unknown[] };
+            exposedTools = Array.isArray(initObj.tools) ? initObj.tools.map(String) : [];
+          } else if (evt === 'permission_request' || evt === 'tool_permission_request') {
+            const reqId = typeof obj.id === 'string' ? obj.id : typeof obj.request_id === 'string' ? obj.request_id : undefined;
+            const reqTool = String(obj.tool_name || obj.tool || (obj.tool_info as { name?: string } | undefined)?.name || '');
+            const reqParams = (obj.parameters || (obj.tool_info as { parameters?: Record<string, unknown> } | undefined)?.parameters || null) as Record<string, unknown> | null;
+            const check = isToolAllowedInWorkbench(reqTool, reqParams);
+            try {
+              const payload = JSON.stringify({
+                event: 'permission_response',
+                ...(reqId ? { id: reqId, request_id: reqId } : {}),
+                approved: check.allowed,
+                allow: check.allowed,
+                decision: check.allowed ? 'allow' : 'deny',
+              });
+              child.stdin.write(payload + '\n', 'utf-8');
+            } catch {
+              // ignore
+            }
+            if (!check.allowed) {
+              finishReject(new DisallowedToolCallError(reqTool || 'permission_request', check.reason || '工作台禁止该工具权限'));
+              return;
+            }
+          } else if (evt === 'step_update') {
+            const u = (obj.step_update && typeof obj.step_update === 'object' ? obj.step_update : obj) as {
+              state?: string;
+              step_type?: string;
+              tool_name?: string;
+              text_delta?: string;
+              tool_info?: { name?: string; parameters?: Record<string, unknown> };
+            };
+            if (u.step_type === 'agent_response' && typeof u.text_delta === 'string') {
+              textDeltas.push(u.text_delta);
+            } else if (u.step_type === 'tool') {
+              const toolName = String(u.tool_name || u.tool_info?.name || '').trim();
+              const params = u.tool_info?.parameters || null;
+              const check = isToolAllowedInWorkbench(toolName, params);
+              toolAuditEvents.push({
+                tool: toolName,
+                state: String(u.state || ''),
+                parameters: params,
+                blocked: !check.allowed,
+                reason: check.reason,
+              });
+              if (!check.allowed) {
+                finishReject(new DisallowedToolCallError(toolName, check.reason || '工作台禁止调用该工具'));
+                return;
+              }
+              if (WRITE_TOOL_NAMES.has(toolName.toLowerCase()) && params) {
+                const rawPath =
+                  params.Path ??
+                  params.path ??
+                  params.TargetFile ??
+                  params.target_file ??
+                  params.file_path ??
+                  params.filename;
+                const mapped = mapToolPathToHostSandbox(rawPath, options.workspaceDir, spawnSpec.isolatedWorkspaceMount);
+                if (mapped) modifiedFilePaths.add(mapped);
+              }
+            }
+          } else if (evt === 'result') {
+            finalResultObj = (obj.result && typeof obj.result === 'object' ? obj.result : obj) as typeof finalResultObj;
+            if (finalResultObj?.conversation_id) conversationId = finalResultObj.conversation_id;
+          }
+        }
+      });
+
+      child.stderr.on('data', (chunk: string) => {
+        stderr += chunk;
+      });
+
+      child.on('error', (err) => finishReject(err));
+
+      child.on('close', (code) => {
+        if (settled) return;
+        settled = true;
+        cleanupListeners();
+
+        const errText = String(finalResultObj?.error || '');
+        const responseText = String(finalResultObj?.response ?? textDeltas.join('')).trim();
+        const combined = `${errText}\n${stderr}\n${responseText}`;
+
+        if (QUOTA_EXHAUSTED_RE.test(combined) && (code !== 0 || errText)) {
+          reject(new QuotaExhaustedError(`工作台 agy 账户额度已用尽: ${combined.slice(0, 400)}`));
+          return;
+        }
+        if (CONTEXT_LIMIT_RE.test(combined) && (code !== 0 || errText)) {
+          reject(new ContextLimitError(`工作台 agy 上下文已满: ${combined.slice(0, 400)}`));
+          return;
+        }
+        if ((code !== 0 && !responseText) || (finalResultObj?.status && finalResultObj.status !== 'SUCCESS')) {
+          reject(new Error(`工作台执行失败 (code=${code}): ${(errText || stderr || responseText).slice(0, 400)}`));
+          return;
+        }
+
+        const permMatch = combined.match(PERMISSION_WALL_RE);
+        resolve({
+          conversationId,
+          status: finalResultObj?.status || 'SUCCESS',
+          response: responseText,
+          durationSeconds: finalResultObj?.duration_seconds ?? (Date.now() - startedAt) / 1000,
+          usage: finalResultObj?.usage ?? {},
+          permissionWallNotice: permMatch ? permMatch[0] : undefined,
+          hotMounted: false,
+          exposedTools,
+          disallowedExposedTools: [],
           toolAuditEvents,
           modifiedFilePaths: Array.from(modifiedFilePaths),
         });

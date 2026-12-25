@@ -589,6 +589,10 @@ function switchTab(name, focusSelected = false) {
   if (name === 'memory' && typeof window.loadMemoryScopes === 'function') {
     window.loadMemoryScopes();
   }
+  if (name === 'workbench') {
+    if (typeof renderWorkbench === 'function') renderWorkbench();
+    if (typeof fillWorkbenchSettingsForm === 'function') fillWorkbenchSettingsForm();
+  }
   if (name === 'thresholds') {
     if (typeof window.renderChatThresholdEditor === 'function') window.renderChatThresholdEditor();
     if (typeof window.populateMemberGroupSelect === 'function') window.populateMemberGroupSelect();
@@ -1543,6 +1547,8 @@ function renderAlertsAndApprovals() {
       if (k === 'active_attachment_blocked') return '高危回传拦截';
       if (k === 'sandbox_violation') return '沙箱越界清洗';
       if (k === 'auth_lockout') return '登录安全锁定';
+      if (k === 'workbench_alert') return '工作台授权提醒';
+      if (k === 'workbench_sandbox_expiring') return '工作台沙箱即将到期';
       return '触碰权限墙';
     };
     alertsList.textContent = '';
@@ -2215,10 +2221,12 @@ async function loadInitial() {
   renderPersonaSelector('agy');
   renderHeader();
   renderAlertsAndApprovals();
+  renderWorkbench();
+  fillWorkbenchSettingsForm();
   renderUsage();
   renderSessions();
   renderLogs({ forceBottom: true });
-  void loadAgyModels(false).then(() => { renderSessions(); renderAlertsAndApprovals(); });
+  void loadAgyModels(false).then(() => { renderSessions(); renderAlertsAndApprovals(); renderWorkbench(); fillWorkbenchSettingsForm(); });
   return true;
 }
 
@@ -2232,6 +2240,7 @@ function connectSSE() {
     snapshot = JSON.parse(ev.data);
     renderHeader();
     renderAlertsAndApprovals();
+    renderWorkbench();
     renderUsage();
     renderSessions();
   });
@@ -3767,6 +3776,871 @@ window.saveRawDiary = async function() {
     toast('保存失败: ' + data.error);
   }
 };
+
+// ============================================================================
+// 机器人工作台（Workbench）控制台交互与实时渲染（零内联 onclick，严格 XSS 防护）
+// ============================================================================
+
+const seenWorkbenchRequestIds = new Set();
+let workbenchFilesCache = {};
+let workbenchInitialRendered = false;
+
+function formatRemainingDuration(expiresAt) {
+  const diff = Math.max(0, Number(expiresAt || 0) - Date.now());
+  const totalSec = Math.floor(diff / 1000);
+  const h = Math.floor(totalSec / 3600);
+  const m = Math.floor((totalSec % 3600) / 60);
+  const s = totalSec % 60;
+  if (h > 0) return `${h}小时${m}分`;
+  if (m > 0) return `${m}分${s}秒`;
+  return `${s}秒`;
+}
+
+function formatBytesHuman(bytes) {
+  const n = Number(bytes || 0);
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+  return `${(n / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+function populateWorkbenchModelSelect(selectEl, selectedModel) {
+  if (!selectEl) return;
+  const fallback = selectedModel || currentSettings?.workbench?.defaultModel || snapshot?.agyModel || 'gemini-helium-low';
+  const items = Array.isArray(agyModels) && agyModels.length > 0
+    ? agyModels
+    : [{ id: fallback, label: fallback }];
+  selectEl.textContent = '';
+  let found = false;
+  for (const m of items) {
+    const opt = document.createElement('option');
+    opt.value = m.id;
+    opt.textContent = m.label && m.label !== m.id ? `${m.id} (${m.label})` : m.id;
+    if (m.id === fallback) {
+      opt.selected = true;
+      found = true;
+    }
+    selectEl.appendChild(opt);
+  }
+  if (!found && fallback) {
+    const opt = document.createElement('option');
+    opt.value = fallback;
+    opt.textContent = fallback;
+    opt.selected = true;
+    selectEl.insertBefore(opt, selectEl.firstChild);
+  }
+}
+
+function playWorkbenchAlertSound() {
+  try {
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    if (!AudioCtx) return;
+    const ctx = new AudioCtx();
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = 'sine';
+    osc.frequency.setValueAtTime(784, ctx.currentTime);
+    osc.frequency.exponentialRampToValueAtTime(1046.5, ctx.currentTime + 0.14);
+    gain.gain.setValueAtTime(0.08, ctx.currentTime);
+    gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.25);
+    osc.connect(gain);
+    gain.connect(ctx.destination);
+    osc.start();
+    osc.stop(ctx.currentTime + 0.26);
+  } catch {}
+}
+
+function maybeNotifyNewWorkbenchRequests(pending) {
+  const notifyCfg = currentSettings?.workbench?.notify || {};
+  const newlyArrived = [];
+  for (const req of pending) {
+    if (!seenWorkbenchRequestIds.has(req.id)) {
+      seenWorkbenchRequestIds.add(req.id);
+      if (workbenchInitialRendered) {
+        newlyArrived.push(req);
+      }
+    }
+  }
+  workbenchInitialRendered = true;
+  if (!newlyArrived.length) return;
+
+  if (notifyCfg.soundAlertEnabled) {
+    playWorkbenchAlertSound();
+  }
+  if (notifyCfg.browserNotificationEnabled && 'Notification' in window && Notification.permission === 'granted') {
+    const latest = newlyArrived[0];
+    try {
+      new Notification(`工作台授权提醒：${latest.chatName}`, {
+        body: `${latest.senderName}: ${latest.triggerSummary || '请求工作台处理文件/写稿'}`,
+      });
+    } catch {}
+  }
+}
+
+function renderWorkbench() {
+  if (!snapshot) return;
+  const wb = snapshot.workbench || {
+    enabled: true,
+    pendingRequests: [],
+    activeGrants: [],
+    activeRuns: [],
+    sandboxes: [],
+    auditLogs: [],
+  };
+  const pending = wb.pendingRequests || [];
+  const grants = wb.activeGrants || [];
+  const runs = wb.activeRuns || [];
+  const sandboxes = wb.sandboxes || [];
+  const audits = wb.auditLogs || [];
+  const expiringSandboxes = sandboxes.filter((s) => s.pendingExpiryNotice);
+
+  maybeNotifyNewWorkbenchRequests(pending);
+
+  // 1. 导航徽章与顶部高优先级工作台授权提醒横幅
+  const badge = document.getElementById('tab-workbench-count');
+  if (badge) {
+    const count = pending.length + expiringSandboxes.length;
+    badge.textContent = String(count);
+    badge.style.background = count > 0 ? 'var(--accent)' : '';
+    badge.style.color = count > 0 ? '#fff' : '';
+  }
+
+  const banner = document.getElementById('workbench-alert-banner');
+  const bannerTitle = document.getElementById('wb-banner-title');
+  const bannerDesc = document.getElementById('wb-banner-desc');
+  if (banner && bannerTitle && bannerDesc) {
+    if (pending.length > 0 || expiringSandboxes.length > 0) {
+      banner.style.display = 'flex';
+      if (pending.length > 0) {
+        const first = pending[0];
+        bannerTitle.textContent = `工作台授权提醒（${pending.length} 条待审批）`;
+        bannerDesc.textContent = `私聊「${first.chatName}」(${first.senderName})：${first.triggerSummary || '请求工作台处理文件'} · Decision 外网建议：${first.networkRecommended ? '开' : '关'} (${Math.round((first.networkProb || 0) * 100)}%)`;
+      } else {
+        const sb = expiringSandboxes[0];
+        bannerTitle.textContent = `沙箱即将到期续期提醒（${expiringSandboxes.length} 个）`;
+        bannerDesc.textContent = `私聊「${sb.chatName}」的工作区在任务期间已满 6 小时，请前往工作台决定是否续期`;
+      }
+    } else {
+      banner.style.display = 'none';
+    }
+  }
+
+  // 2. 待审批授权队列
+  const pendingEl = document.getElementById('wb-pending-list');
+  if (pendingEl) {
+    pendingEl.textContent = '';
+    if (!pending.length) {
+      const empty = document.createElement('div');
+      empty.className = 'subtext';
+      empty.style.padding = '8px 0';
+      empty.textContent = '当前没有待审批的工作台申请';
+      pendingEl.appendChild(empty);
+    } else {
+      const wbCfg = currentSettings?.workbench || {};
+      for (const req of pending) {
+        const card = document.createElement('div');
+        card.className = 'wb-req-card';
+
+        const header = document.createElement('div');
+        header.style.display = 'flex';
+        header.style.justifyContent = 'space-between';
+        header.style.alignItems = 'center';
+        header.style.flexWrap = 'wrap';
+        header.style.gap = '8px';
+
+        const titleWrap = document.createElement('div');
+        const strong = document.createElement('strong');
+        strong.textContent = `私聊「${req.chatName}」 · ${req.senderName}`;
+        titleWrap.appendChild(strong);
+
+        const pills = document.createElement('div');
+        pills.style.display = 'flex';
+        pills.style.gap = '6px';
+        pills.style.flexWrap = 'wrap';
+        const p1 = document.createElement('span');
+        p1.className = 'wb-pill accent';
+        p1.textContent = `识别置信度 ${Math.round((req.decisionProb || 0) * 100)}%`;
+        pills.appendChild(p1);
+        if (req.hasOfficeAttachment) {
+          const pAtt = document.createElement('span');
+          pAtt.className = 'wb-pill accent';
+          pAtt.textContent = `含文档附件 (${(req.attachmentNames || []).join(', ') || '附件'})`;
+          pills.appendChild(pAtt);
+        }
+        const pNet = document.createElement('span');
+        pNet.className = req.networkRecommended ? 'wb-pill warn' : 'wb-pill';
+        pNet.textContent = `Decision 建议外网：${req.networkRecommended ? '开' : '关'} (${Math.round((req.networkProb || 0) * 100)}%)`;
+        pills.appendChild(pNet);
+        const pExp = document.createElement('span');
+        pExp.className = 'wb-pill';
+        pExp.textContent = `申请过期剩余 ${formatRemainingDuration(req.expiresAt)}`;
+        pills.appendChild(pExp);
+
+        header.append(titleWrap, pills);
+        card.appendChild(header);
+
+        const summary = document.createElement('div');
+        summary.style.marginTop = '8px';
+        summary.style.fontSize = 'var(--text-sm)';
+        summary.textContent = `请求摘要：${req.triggerSummary || '-'}`;
+        card.appendChild(summary);
+
+        if (Array.isArray(req.recentMessages) && req.recentMessages.length > 0) {
+          const details = document.createElement('details');
+          details.style.marginTop = '6px';
+          const sum = document.createElement('summary');
+          sum.className = 'subtext';
+          sum.style.cursor = 'pointer';
+          sum.textContent = `查看最近上下文 (${req.recentMessages.length} 条)`;
+          details.appendChild(sum);
+          const pre = document.createElement('pre');
+          pre.style.whiteSpace = 'pre-wrap';
+          pre.style.fontSize = '12px';
+          pre.style.margin = '6px 0 0';
+          pre.style.padding = '8px';
+          pre.style.background = 'var(--panel)';
+          pre.style.borderRadius = '6px';
+          pre.textContent = req.recentMessages.join('\n');
+          details.appendChild(pre);
+          card.appendChild(details);
+        }
+
+        const controls = document.createElement('div');
+        controls.className = 'wb-req-controls';
+
+        // 模型选择
+        const mWrap = document.createElement('div');
+        const mLbl = document.createElement('div');
+        mLbl.className = 'subtext';
+        mLbl.textContent = '指定模型';
+        const mSel = document.createElement('select');
+        populateWorkbenchModelSelect(mSel, wbCfg.defaultModel || snapshot.agyModel);
+        mWrap.append(mLbl, mSel);
+
+        // 思考强度
+        const eWrap = document.createElement('div');
+        const eLbl = document.createElement('div');
+        eLbl.className = 'subtext';
+        eLbl.textContent = '思考强度';
+        const eSel = document.createElement('select');
+        for (const lv of ['low', 'medium', 'high', 'xhigh', 'max']) {
+          const opt = document.createElement('option');
+          opt.value = lv;
+          opt.textContent = lv;
+          if (lv === (wbCfg.defaultEffort || 'medium')) opt.selected = true;
+          eSel.appendChild(opt);
+        }
+        eWrap.append(eLbl, eSel);
+
+        // 临时提升时间（分钟）+ 快捷档位
+        const dWrap = document.createElement('div');
+        const dLbl = document.createElement('div');
+        dLbl.className = 'subtext';
+        dLbl.textContent = '临时提升时间（分钟）';
+        const dInput = document.createElement('input');
+        dInput.type = 'number';
+        dInput.min = '1';
+        dInput.max = '1440';
+        dInput.value = String(wbCfg.defaultDurationMinutes || 30);
+        const presets = document.createElement('div');
+        presets.className = 'wb-preset-row';
+        for (const mins of [15, 30, 60, 120]) {
+          const pb = document.createElement('button');
+          pb.type = 'button';
+          pb.className = 'compact';
+          pb.textContent = `${mins}m`;
+          pb.addEventListener('click', () => { dInput.value = String(mins); });
+          presets.appendChild(pb);
+        }
+        dWrap.append(dLbl, dInput, presets);
+
+        // 硬性轮数上限
+        const tWrap = document.createElement('div');
+        const tLbl = document.createElement('div');
+        tLbl.className = 'subtext';
+        tLbl.textContent = '硬性轮数上限';
+        const tInput = document.createElement('input');
+        tInput.type = 'number';
+        tInput.min = '1';
+        tInput.max = '50';
+        tInput.value = String(wbCfg.defaultMaxTurns || 5);
+        tWrap.append(tLbl, tInput);
+
+        // 受控外网开关（由 Decision 自动预选）
+        const nWrap = document.createElement('div');
+        nWrap.className = 'check-row';
+        const nChk = document.createElement('input');
+        nChk.type = 'checkbox';
+        nChk.checked = Boolean(req.networkRecommended);
+        const nLbl = document.createElement('label');
+        nLbl.textContent = '允许受控外网';
+        nLbl.addEventListener('click', () => { nChk.checked = !nChk.checked; });
+        nWrap.append(nChk, nLbl);
+
+        // 批准 / 拒绝按钮
+        const actWrap = document.createElement('div');
+        actWrap.style.display = 'flex';
+        actWrap.style.gap = '8px';
+        const btnOk = document.createElement('button');
+        btnOk.type = 'button';
+        btnOk.className = 'primary';
+        btnOk.textContent = '批准并执行';
+        btnOk.addEventListener('click', async () => {
+          btnOk.disabled = true;
+          try {
+            const res = await fetch(`/api/workbench/requests/${encodeURIComponent(req.id)}/approve`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                model: mSel.value,
+                effort: eSel.value,
+                durationMinutes: Number(dInput.value) || 30,
+                maxTurns: Number(tInput.value) || 5,
+                allowNetwork: nChk.checked,
+              }),
+            });
+            const data = await res.json();
+            if (!data.ok) throw new Error(data.error || '审批失败');
+            if (data.snapshot) snapshot = data.snapshot;
+            renderWorkbench();
+            toast(`已批准「${req.chatName}」工作台临时授权，正在自动补跑任务`);
+          } catch (err) {
+            toast('批准失败: ' + err.message);
+            btnOk.disabled = false;
+          }
+        });
+
+        const btnNo = document.createElement('button');
+        btnNo.type = 'button';
+        btnNo.className = 'danger';
+        btnNo.textContent = '拒绝';
+        btnNo.addEventListener('click', async () => {
+          btnNo.disabled = true;
+          try {
+            const res = await fetch(`/api/workbench/requests/${encodeURIComponent(req.id)}/reject`, {
+              method: 'POST',
+            });
+            const data = await res.json();
+            if (!data.ok) throw new Error(data.error || '拒绝失败');
+            if (data.snapshot) snapshot = data.snapshot;
+            renderWorkbench();
+            toast(`已拒绝「${req.chatName}」的工作台申请`);
+          } catch (err) {
+            toast('操作失败: ' + err.message);
+            btnNo.disabled = false;
+          }
+        });
+
+        actWrap.append(btnOk, btnNo);
+        controls.append(mWrap, eWrap, dWrap, tWrap, nWrap, actWrap);
+        card.appendChild(controls);
+        pendingEl.appendChild(card);
+      }
+    }
+  }
+
+  // 3. 生效中授权窗口 & 正在运行的任务
+  const grantsEl = document.getElementById('wb-grants-list');
+  if (grantsEl) {
+    grantsEl.textContent = '';
+    if (!grants.length && !runs.length) {
+      const empty = document.createElement('div');
+      empty.className = 'subtext';
+      empty.style.padding = '8px 0';
+      empty.textContent = '当前没有生效中的临时提权窗口';
+      grantsEl.appendChild(empty);
+    } else {
+      const runMap = new Map(runs.map((r) => [r.chatId, r]));
+      for (const g of grants) {
+        const activeRun = runMap.get(g.chatId);
+        const row = document.createElement('div');
+        row.className = 'passkey-item';
+        row.style.flexWrap = 'wrap';
+        row.style.gap = '10px';
+
+        const left = document.createElement('div');
+        const title = document.createElement('strong');
+        title.textContent = `私聊「${g.chatName}」`;
+        left.appendChild(title);
+
+        const meta = document.createElement('div');
+        meta.className = 'subtext';
+        meta.style.marginTop = '4px';
+        meta.textContent = `模型：${g.model} (${g.effort}) · 受控外网：${g.allowNetwork ? '开' : '关'} · 轮数：${g.usedTurns}/${g.maxTurns} · 剩余时间：${formatRemainingDuration(g.expiresAt)}`;
+        left.appendChild(meta);
+
+        if (activeRun) {
+          const runLine = document.createElement('div');
+          runLine.style.marginTop = '4px';
+          runLine.style.fontSize = 'var(--text-xs)';
+          runLine.style.color = 'var(--accent)';
+          runLine.textContent = `运行中（已执行 ${activeRun.commandCount} 条沙箱命令）${activeRun.currentCommand ? ` · 当前：${activeRun.currentCommand}` : ''}`;
+          left.appendChild(runLine);
+        }
+
+        const right = document.createElement('div');
+        right.style.display = 'flex';
+        right.style.gap = '8px';
+        right.style.flexWrap = 'wrap';
+
+        if (activeRun) {
+          const btnAbort = document.createElement('button');
+          btnAbort.type = 'button';
+          btnAbort.className = 'danger compact';
+          btnAbort.textContent = '一键强停';
+          btnAbort.addEventListener('click', async () => {
+            const res = await fetch(`/api/workbench/runs/${encodeURIComponent(g.chatId)}/abort`, { method: 'POST' });
+            const data = await res.json();
+            toast(data.ok ? '已发送强停信号 (SIGKILL)' : '强停失败: ' + data.error);
+          });
+          right.appendChild(btnAbort);
+        }
+
+        const btnExt = document.createElement('button');
+        btnExt.type = 'button';
+        btnExt.className = 'compact';
+        btnExt.textContent = '续期 +30m/+3轮';
+        btnExt.addEventListener('click', async () => {
+          const res = await fetch(`/api/workbench/grants/${encodeURIComponent(g.chatId)}/extend`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ extraMinutes: 30, extraTurns: 3 }),
+          });
+          const data = await res.json();
+          toast(data.ok ? '已为该窗口续期 +30 分钟 / +3 轮' : '续期失败: ' + data.error);
+        });
+
+        const btnRev = document.createElement('button');
+        btnRev.type = 'button';
+        btnRev.className = 'danger compact';
+        btnRev.textContent = '提前收回';
+        btnRev.addEventListener('click', async () => {
+          const res = await fetch(`/api/workbench/grants/${encodeURIComponent(g.chatId)}/revoke`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ abortRunning: Boolean(activeRun) }),
+          });
+          const data = await res.json();
+          toast(data.ok ? '已提前收回工作台授权' : '收回失败: ' + data.error);
+        });
+
+        right.append(btnExt, btnRev);
+        row.append(left, right);
+        grantsEl.appendChild(row);
+      }
+    }
+  }
+
+  // 刷新手动授权私聊下拉和模型下拉
+  const manChatSel = document.getElementById('wb-manual-chat');
+  const manModelSel = document.getElementById('wb-manual-model');
+  if (manChatSel && snapshot.watchChats) {
+    const prevVal = manChatSel.value;
+    manChatSel.textContent = '';
+    const directChats = snapshot.watchChats.filter((c) => c.type === 'direct');
+    if (!directChats.length) {
+      const opt = document.createElement('option');
+      opt.value = '';
+      opt.textContent = '暂无已配置私聊';
+      manChatSel.appendChild(opt);
+    } else {
+      for (const c of directChats) {
+        const opt = document.createElement('option');
+        opt.value = c.chatId;
+        opt.textContent = `${c.name || c.chatId}${c.enabled ? '' : ' (已暂停)'}`;
+        if (c.chatId === prevVal) opt.selected = true;
+        manChatSel.appendChild(opt);
+      }
+    }
+  }
+  if (manModelSel && manModelSel.options.length === 0) {
+    populateWorkbenchModelSelect(manModelSel, currentSettings?.workbench?.defaultModel || snapshot.agyModel);
+  }
+
+  // 4. 6 小时独立隔离沙箱列表与文件浏览
+  const sbEl = document.getElementById('wb-sandboxes-list');
+  if (sbEl) {
+    sbEl.textContent = '';
+    if (!sandboxes.length) {
+      const empty = document.createElement('div');
+      empty.className = 'subtext';
+      empty.style.padding = '8px 0';
+      empty.textContent = '当前暂无活跃的工作台沙箱（产生任务后自动创建并滑动保留 6 小时）';
+      sbEl.appendChild(empty);
+    } else {
+      for (const sb of sandboxes) {
+        const box = document.createElement('div');
+        box.className = 'wb-req-card';
+        box.style.borderColor = sb.pendingExpiryNotice ? 'var(--red-border)' : 'var(--border)';
+
+        const top = document.createElement('div');
+        top.style.display = 'flex';
+        top.style.justifyContent = 'space-between';
+        top.style.alignItems = 'center';
+        top.style.flexWrap = 'wrap';
+        top.style.gap = '8px';
+
+        const left = document.createElement('div');
+        const title = document.createElement('strong');
+        title.textContent = `沙箱「${sb.chatName}」`;
+        left.appendChild(title);
+
+        if (sb.pendingExpiryNotice) {
+          const warnTag = document.createElement('span');
+          warnTag.className = 'wb-pill warn';
+          warnTag.style.marginLeft = '8px';
+          warnTag.textContent = sb.graceExpiresAt
+            ? `已到期宽限中（剩余 ${formatRemainingDuration(sb.graceExpiresAt)}）`
+            : '任务结束后将进入续期提示';
+          left.appendChild(warnTag);
+        }
+
+        const sub = document.createElement('div');
+        sub.className = 'subtext';
+        sub.style.marginTop = '4px';
+        sub.textContent = `文件数：${sb.fileCount} · 总大小：${formatBytesHuman(sb.totalBytes)} · 状态：${sb.busy ? '使用中' : '空闲'} · 计划清理剩余：${formatRemainingDuration(sb.pendingExpiryNotice && sb.graceExpiresAt ? sb.graceExpiresAt : sb.expiresAt)}`;
+        left.appendChild(sub);
+
+        const acts = document.createElement('div');
+        acts.style.display = 'flex';
+        acts.style.gap = '8px';
+        acts.style.flexWrap = 'wrap';
+
+        const btnFiles = document.createElement('button');
+        btnFiles.type = 'button';
+        btnFiles.className = 'compact';
+        btnFiles.textContent = '浏览/刷新文件';
+        btnFiles.addEventListener('click', async () => {
+          const res = await fetch(`/api/workbench/sandboxes/${encodeURIComponent(sb.chatId)}/files`);
+          const data = await res.json();
+          if (data.ok) {
+            workbenchFilesCache[sb.chatId] = data.files || [];
+            renderWorkbench();
+          } else {
+            toast('拉取沙箱文件失败: ' + data.error);
+          }
+        });
+
+        const btnRenew = document.createElement('button');
+        btnRenew.type = 'button';
+        btnRenew.className = sb.pendingExpiryNotice ? 'primary compact' : 'compact';
+        btnRenew.textContent = '续期 +6h';
+        btnRenew.addEventListener('click', async () => {
+          const res = await fetch(`/api/workbench/sandboxes/${encodeURIComponent(sb.chatId)}/renew`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({}),
+          });
+          const data = await res.json();
+          toast(data.ok ? `已为「${sb.chatName}」沙箱续期` : '续期失败: ' + data.error);
+        });
+
+        const btnClear = document.createElement('button');
+        btnClear.type = 'button';
+        btnClear.className = 'danger compact';
+        btnClear.textContent = '立即清空';
+        btnClear.disabled = Boolean(sb.busy);
+        btnClear.addEventListener('click', async () => {
+          const res = await fetch(`/api/workbench/sandboxes/${encodeURIComponent(sb.chatId)}`, {
+            method: 'DELETE',
+          });
+          const data = await res.json();
+          if (data.ok) {
+            delete workbenchFilesCache[sb.chatId];
+            toast(`已清空「${sb.chatName}」的工作台沙箱`);
+          } else {
+            toast('清空失败: ' + data.error);
+          }
+        });
+
+        acts.append(btnFiles, btnRenew, btnClear);
+        top.append(left, acts);
+        box.appendChild(top);
+
+        const cachedFiles = workbenchFilesCache[sb.chatId];
+        if (Array.isArray(cachedFiles)) {
+          const fl = document.createElement('div');
+          fl.className = 'wb-file-list';
+          if (!cachedFiles.length) {
+            const emptyF = document.createElement('div');
+            emptyF.className = 'wb-file-row subtext';
+            emptyF.textContent = '工作区当前为空';
+            fl.appendChild(emptyF);
+          } else {
+            for (const f of cachedFiles) {
+              const fr = document.createElement('div');
+              fr.className = 'wb-file-row';
+              const fLeft = document.createElement('span');
+              fLeft.textContent = `${f.relativePath} (${formatBytesHuman(f.size)})`;
+              const fLink = document.createElement('a');
+              fLink.href = `/api/workbench/sandboxes/${encodeURIComponent(sb.chatId)}/files/download?path=${encodeURIComponent(f.relativePath)}`;
+              fLink.textContent = '下载';
+              fLink.style.color = 'var(--accent)';
+              fLink.style.textDecoration = 'none';
+              fr.append(fLeft, fLink);
+              fl.appendChild(fr);
+            }
+          }
+          box.appendChild(fl);
+        }
+
+        sbEl.appendChild(box);
+      }
+    }
+  }
+
+  // 5. 实时工作台审计流
+  const auditEl = document.getElementById('wb-audit-list');
+  if (auditEl) {
+    auditEl.textContent = '';
+    if (!audits.length) {
+      const empty = document.createElement('div');
+      empty.style.padding = '12px';
+      empty.className = 'subtext';
+      empty.textContent = '暂无工作台审计记录';
+      auditEl.appendChild(empty);
+    } else {
+      for (const a of audits.slice(0, 80)) {
+        const row = document.createElement('div');
+        row.className = 'log-item';
+        const ts = document.createElement('span');
+        ts.className = 'log-time';
+        ts.textContent = fmtTime(a.timestamp);
+        const tag = document.createElement('span');
+        tag.className = `log-tag ${a.ok === false || a.kind === 'network_blocked' ? 'error' : a.kind === 'sandbox_expiring' ? 'warn' : 'info'}`;
+        tag.textContent = a.kind;
+        const msg = document.createElement('span');
+        msg.className = 'log-msg';
+        msg.textContent = `[${a.chatName}] ${a.summary}${a.detail ? ` — ${a.detail}` : ''}`;
+        row.append(ts, tag, msg);
+        auditEl.appendChild(row);
+      }
+    }
+  }
+}
+
+function fillWorkbenchSettingsForm() {
+  if (!currentSettings) return;
+  const wb = currentSettings.workbench || {};
+  const notify = wb.notify || {};
+  const setVal = (id, v) => { const el = document.getElementById(id); if (el) el.value = v ?? ''; };
+  const setChk = (id, v) => { const el = document.getElementById(id); if (el) el.checked = Boolean(v); };
+
+  setChk('wb-cfg-enabled', wb.enabled !== false);
+  setChk('wb-cfg-admin-auto', wb.allowAdminAutoApprove === true);
+  setVal('wb-cfg-detect-th', wb.detectThreshold ?? 0.65);
+  setVal('wb-cfg-net-th', wb.networkRecommendThreshold ?? 0.6);
+  setVal('wb-cfg-attach-debounce', wb.directAttachmentDebounceMs ?? 3000);
+  populateWorkbenchModelSelect(document.getElementById('wb-cfg-default-model'), wb.defaultModel || currentSettings.agy?.model);
+  setVal('wb-cfg-default-effort', wb.defaultEffort || 'medium');
+  setVal('wb-cfg-default-min', wb.defaultDurationMinutes ?? 30);
+  setVal('wb-cfg-default-turns', wb.defaultMaxTurns ?? 5);
+  setVal('wb-cfg-pending-exp', wb.pendingExpireMinutes ?? 30);
+  setVal('wb-cfg-retention-h', wb.sandboxRetentionHours ?? 6);
+  setVal('wb-cfg-grace-min', wb.expiryGraceMinutes ?? 30);
+  setVal('wb-cfg-turn-timeout', wb.turnTimeoutSeconds ?? 300);
+  setVal('wb-cfg-cmd-timeout', wb.commandTimeoutSeconds ?? 60);
+  setVal('wb-cfg-max-mem', wb.maxMemoryMb ?? 1024);
+  setVal('wb-cfg-max-procs', wb.maxProcesses ?? 64);
+  setVal('wb-cfg-max-file', wb.maxSingleFileMb ?? 50);
+  setVal('wb-cfg-max-sb', wb.maxSandboxMb ?? 300);
+  setVal('wb-cfg-net-mode', wb.networkMode || 'public_only');
+  setVal('wb-cfg-domains', Array.isArray(wb.allowedDomains) ? wb.allowedDomains.join('\n') : '');
+
+  setChk('wb-notify-browser', notify.browserNotificationEnabled === true);
+  setChk('wb-notify-sound', notify.soundAlertEnabled === true);
+  setVal('wb-notify-url', notify.consolePublicUrl || '');
+  setChk('wb-notify-tg-enabled', notify.telegramEnabled === true);
+  const tgTok = document.getElementById('wb-notify-tg-token');
+  if (tgTok) {
+    tgTok.value = '';
+    tgTok.placeholder = notify.telegramBotTokenConfigured ? '已配置（留空保持不变）' : '123456:ABC-...';
+  }
+  setVal('wb-notify-tg-chat', notify.telegramChatId || '');
+  setVal('wb-notify-tg-proxy', notify.telegramProxyUrl || '');
+  setChk('wb-notify-sc-enabled', notify.serverChanEnabled === true);
+  const scKey = document.getElementById('wb-notify-sc-key');
+  if (scKey) {
+    scKey.value = '';
+    scKey.placeholder = notify.serverChanKeyConfigured ? '已配置（留空保持不变）' : 'SCT...';
+  }
+
+  // 按私聊开关工作台
+  const chatWrap = document.getElementById('wb-cfg-chat-toggles');
+  if (chatWrap) {
+    chatWrap.textContent = '';
+    const directs = (currentSettings.watchChats || []).filter((c) => c.type === 'direct');
+    if (!directs.length) {
+      const span = document.createElement('span');
+      span.className = 'subtext';
+      span.textContent = '暂无已配置的私聊会话';
+      chatWrap.appendChild(span);
+    } else {
+      for (const c of directs) {
+        const lbl = document.createElement('label');
+        lbl.className = 'check-row';
+        lbl.style.minHeight = '32px';
+        const chk = document.createElement('input');
+        chk.type = 'checkbox';
+        chk.dataset.wbChatId = c.chatId;
+        chk.checked = c.workbenchEnabled !== false;
+        const txt = document.createElement('span');
+        txt.textContent = c.name || c.chatId;
+        lbl.append(chk, txt);
+        chatWrap.appendChild(lbl);
+      }
+    }
+  }
+}
+
+async function saveWorkbenchSettings() {
+  if (!currentSettings) return;
+  const next = JSON.parse(JSON.stringify(currentSettings));
+  const numVal = (id, fb) => {
+    const el = document.getElementById(id);
+    const n = el ? Number(el.value) : NaN;
+    return Number.isFinite(n) ? n : fb;
+  };
+  const strVal = (id) => {
+    const el = document.getElementById(id);
+    return el ? String(el.value || '').trim() : '';
+  };
+  const chkVal = (id) => Boolean(document.getElementById(id)?.checked);
+
+  if (chkVal('wb-notify-browser') && 'Notification' in window && Notification.permission === 'default') {
+    try { await Notification.requestPermission(); } catch {}
+  }
+
+  const domains = strVal('wb-cfg-domains')
+    .split(/[\r\n,;]+/)
+    .map((s) => s.trim().toLowerCase())
+    .filter(Boolean);
+
+  next.workbench = {
+    ...(next.workbench || {}),
+    enabled: chkVal('wb-cfg-enabled'),
+    allowAdminAutoApprove: chkVal('wb-cfg-admin-auto'),
+    detectThreshold: numVal('wb-cfg-detect-th', 0.65),
+    networkRecommendThreshold: numVal('wb-cfg-net-th', 0.6),
+    directAttachmentDebounceMs: numVal('wb-cfg-attach-debounce', 3000),
+    defaultModel: strVal('wb-cfg-default-model') || next.agy?.model || 'gemini-helium-low',
+    defaultEffort: strVal('wb-cfg-default-effort') || 'medium',
+    defaultDurationMinutes: numVal('wb-cfg-default-min', 30),
+    defaultMaxTurns: numVal('wb-cfg-default-turns', 5),
+    pendingExpireMinutes: numVal('wb-cfg-pending-exp', 30),
+    sandboxRetentionHours: numVal('wb-cfg-retention-h', 6),
+    expiryGraceMinutes: numVal('wb-cfg-grace-min', 30),
+    turnTimeoutSeconds: numVal('wb-cfg-turn-timeout', 300),
+    commandTimeoutSeconds: numVal('wb-cfg-cmd-timeout', 60),
+    maxMemoryMb: numVal('wb-cfg-max-mem', 1024),
+    maxProcesses: numVal('wb-cfg-max-procs', 64),
+    maxSingleFileMb: numVal('wb-cfg-max-file', 50),
+    maxSandboxMb: numVal('wb-cfg-max-sb', 300),
+    networkMode: strVal('wb-cfg-net-mode') === 'allowlist' ? 'allowlist' : 'public_only',
+    allowedDomains: domains,
+    notify: {
+      ...(next.workbench?.notify || {}),
+      browserNotificationEnabled: chkVal('wb-notify-browser'),
+      soundAlertEnabled: chkVal('wb-notify-sound'),
+      consolePublicUrl: strVal('wb-notify-url'),
+      telegramEnabled: chkVal('wb-notify-tg-enabled'),
+      telegramBotToken: strVal('wb-notify-tg-token'),
+      telegramChatId: strVal('wb-notify-tg-chat'),
+      telegramProxyUrl: strVal('wb-notify-tg-proxy'),
+      serverChanEnabled: chkVal('wb-notify-sc-enabled'),
+      serverChanKey: strVal('wb-notify-sc-key'),
+    },
+  };
+
+  // 同步私聊单独工作台开关
+  const chatChecks = document.querySelectorAll('#wb-cfg-chat-toggles input[data-wb-chat-id]');
+  const toggleMap = new Map();
+  chatChecks.forEach((chk) => {
+    toggleMap.set(chk.dataset.wbChatId, chk.checked);
+  });
+  if (Array.isArray(next.watchChats)) {
+    for (const c of next.watchChats) {
+      if (c.type === 'direct' && toggleMap.has(c.chatId)) {
+        c.workbenchEnabled = toggleMap.get(c.chatId);
+      }
+    }
+  }
+
+  const res = await fetch('/api/settings', {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(next),
+  });
+  const data = await res.json();
+  if (!data.ok) {
+    toast('保存工作台设置失败: ' + data.error);
+    return;
+  }
+  currentSettings = data.settings;
+  if (data.snapshot) snapshot = data.snapshot;
+  document.getElementById('settings-editor').value = JSON.stringify(currentSettings, null, 2);
+  fillWorkbenchSettingsForm();
+  renderWorkbench();
+  toast('工作台设置已保存并热重载');
+}
+
+document.getElementById('btn-wb-refresh')?.addEventListener('click', async () => {
+  const res = await fetch('/api/workbench/state');
+  const data = await res.json();
+  if (data.ok && snapshot) {
+    snapshot.workbench = data.workbench;
+    renderWorkbench();
+    toast('工作台状态已刷新');
+  }
+});
+
+document.getElementById('btn-wb-save-settings')?.addEventListener('click', () => {
+  void saveWorkbenchSettings();
+});
+
+document.getElementById('btn-wb-test-notify')?.addEventListener('click', async () => {
+  const res = await fetch('/api/workbench/notify/test', { method: 'POST' });
+  const data = await res.json();
+  if (!data.ok) {
+    toast('测试推送失败: ' + data.error);
+    return;
+  }
+  const results = data.results || [];
+  if (!results.length) {
+    toast('尚未勾选启用 Telegram 或方糖推送');
+    return;
+  }
+  const msg = results.map((r) => `${r.channel}:${r.ok ? '成功' : (r.error || '失败')}`).join(' | ');
+  toast('外推测试结果: ' + msg);
+});
+
+document.getElementById('btn-wb-manual-grant')?.addEventListener('click', async () => {
+  const chatId = document.getElementById('wb-manual-chat')?.value || '';
+  if (!chatId) {
+    toast('请先选择一个私聊会话');
+    return;
+  }
+  const res = await fetch('/api/workbench/grants/manual', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      chatId,
+      model: document.getElementById('wb-manual-model')?.value,
+      effort: document.getElementById('wb-manual-effort')?.value,
+      durationMinutes: Number(document.getElementById('wb-manual-minutes')?.value) || 30,
+      maxTurns: Number(document.getElementById('wb-manual-turns')?.value) || 5,
+      allowNetwork: Boolean(document.getElementById('wb-manual-net')?.checked),
+      triggerNow: Boolean(document.getElementById('wb-manual-trigger')?.checked),
+    }),
+  });
+  const data = await res.json();
+  if (data.ok) {
+    if (data.snapshot) snapshot = data.snapshot;
+    renderWorkbench();
+    toast('已手动开启工作台临时授权');
+  } else {
+    toast('手动授权失败: ' + data.error);
+  }
+});
 
 bootstrap();
 

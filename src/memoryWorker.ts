@@ -70,6 +70,7 @@ class MemoryWorkerRunner {
   private startupOrganizeTimer: NodeJS.Timeout | null = null;
   private scanning = false;
   private organizing = false;
+  private workbenchCheckingChats = new Set<string>();
 
   private rpcSeq = 0;
   private pendingRpcs = new Map<
@@ -808,9 +809,144 @@ class MemoryWorkerRunner {
     }
   }
 
+  private async handleWorkbenchCheck(msg: Record<string, unknown>): Promise<void> {
+    if (!this.running) return;
+    const chatId = String(msg.chatId || '').trim();
+    const chatName = String(msg.chatName || chatId).trim();
+    const senderId = String(msg.senderId || '').trim();
+    const senderName = String(msg.senderName || chatName).trim();
+    const latestText = String(msg.latestText || '').trim();
+    const attachmentNames = Array.isArray(msg.attachmentNames)
+      ? msg.attachmentNames.map((x) => String(x).trim()).filter(Boolean)
+      : [];
+    const hasOfficeAttachment = Boolean(msg.hasOfficeAttachment);
+
+    if (!chatId || this.workbenchCheckingChats.has(chatId)) return;
+    this.workbenchCheckingChats.add(chatId);
+
+    try {
+      try {
+        this.config.reload();
+      } catch {
+        // ignore transient reload error
+      }
+      const wbCfg = this.config.getWorkbenchSettings();
+      if (!wbCfg.enabled) return;
+
+      const myNick = this.me?.nickname || '哈基米猫猫';
+      const history = this.loadHistory(chatId);
+      const recent = history.slice(-10);
+      const recentLines = recent.map((r) => {
+        if (r.direction !== 'outgoing') {
+          this.identityStore.record(r.senderId, r.senderName);
+        }
+        const who =
+          r.direction === 'outgoing'
+            ? `我(${myNick})`
+            : this.identityStore.formatDisplayName(r.senderId, r.senderName);
+        const fileNote = r.mediaFilename ? ` [附件:${r.mediaFilename}]` : '';
+        return `[${formatTimeHms(r.timestamp)}] ${who}: ${r.text}${fileNote}`;
+      });
+
+      if (latestText && !recentLines.some((l) => l.includes(latestText.slice(0, 32)))) {
+        recentLines.push(
+          `[最新] ${senderName}: ${latestText}${attachmentNames.length > 0 ? ` [附件:${attachmentNames.join(', ')}]` : ''}`,
+        );
+      }
+
+      const contextText = [
+        `会话类型：微信私聊「${chatName}」`,
+        hasOfficeAttachment
+          ? `强信号提示：用户刚刚发送或附带了办公/文档类附件（${attachmentNames.join('、') || '文档附件'}）。`
+          : '',
+        '最近私聊上下文：',
+        ...recentLines,
+      ]
+        .filter(Boolean)
+        .join('\n');
+
+      let workbenchProb = hasOfficeAttachment ? 0.8 : 0;
+      let needWorkbench = false;
+      let workbenchNetworkProb = 0;
+      let workbenchNeedNetwork = false;
+
+      if (this.decision.isReady()) {
+        try {
+          const evalRes = await this.decision.evaluate({
+            contextText,
+            askChimeIn: false,
+            askWebSearch: false,
+            askWorkbench: true,
+            askWorkbenchNetwork: true,
+            overrideWorkbenchThreshold: wbCfg.detectThreshold,
+            overrideWorkbenchNetworkThreshold: wbCfg.networkRecommendThreshold,
+            timeoutMs: 12000,
+          });
+          this.emitUsage('decision', {
+            inputTokens: evalRes.inputTokens,
+            durationMs: evalRes.durationMs,
+          });
+          workbenchProb = evalRes.workbenchProb ?? 0;
+          workbenchNetworkProb = evalRes.workbenchNetworkProb ?? 0;
+          workbenchNeedNetwork = Boolean(evalRes.workbenchNeedNetwork);
+
+          // 混合判定：达到常规阈值，或携带办公文档附件且意图置信度不低于辅助门槛
+          const officeAssistThreshold = Math.max(0.25, wbCfg.detectThreshold - 0.25);
+          needWorkbench =
+            Boolean(evalRes.needWorkbench) ||
+            (hasOfficeAttachment && workbenchProb >= officeAssistThreshold);
+
+          this.emitLog(
+            'decision',
+            `[工作台识别:${evalRes.model}] ${chatName} need=${needWorkbench ? 'YES' : 'NO'} (p=${(workbenchProb * 100).toFixed(1)}%, 阈值=${(wbCfg.detectThreshold * 100).toFixed(0)}%, 办公附件=${hasOfficeAttachment ? '是' : '否'}, 建议外网=${workbenchNeedNetwork ? '开' : '关'} ${(workbenchNetworkProb * 100).toFixed(0)}%)`,
+            { chatId, chatName },
+          );
+        } catch (err) {
+          this.emitLog(
+            'warn',
+            `[工作台识别] ${chatName} decision 调用异常: ${(err as Error).message}`,
+            { chatId, chatName },
+          );
+          // 降级兜底：若携带明确办公文档附件仍发出提醒
+          needWorkbench = hasOfficeAttachment;
+        }
+      } else {
+        needWorkbench = hasOfficeAttachment;
+      }
+
+      if (!needWorkbench) return;
+
+      const summaryRaw =
+        latestText ||
+        (attachmentNames.length > 0 ? `发送附件：${attachmentNames.join('、')}` : '请求工作台处理文档或写稿');
+      const triggerSummary = summaryRaw.length > 180 ? `${summaryRaw.slice(0, 180)}…` : summaryRaw;
+
+      port.postMessage({
+        type: 'workbench_detected',
+        chatId,
+        chatName,
+        senderId,
+        senderName,
+        triggerSummary,
+        recentMessages: recentLines.slice(-8),
+        attachmentNames,
+        hasOfficeAttachment,
+        decisionProb: workbenchProb,
+        networkRecommended: workbenchNeedNetwork,
+        networkProb: workbenchNetworkProb,
+      });
+    } finally {
+      this.workbenchCheckingChats.delete(chatId);
+    }
+  }
+
   handleMessage(msg: Record<string, unknown>): void {
     const type = String(msg.type || '');
     switch (type) {
+      case 'check_workbench': {
+        void this.handleWorkbenchCheck(msg);
+        break;
+      }
       case 'set_running': {
         const nextRunning = Boolean(msg.running);
         const changed = nextRunning !== this.running;

@@ -585,6 +585,8 @@ export interface ExternalSecrets {
   geminiLiveApiKey?: string;
   googleSafeBrowsingApiKey?: string;
   cloudflareApiToken?: string;
+  workbenchTelegramBotToken?: string;
+  workbenchServerChanKey?: string;
 }
 
 /**
@@ -633,6 +635,8 @@ export function loadExternalSecrets(rootDir: string): ExternalSecrets {
     geminiLiveApiKey: pick('GEMINI_LIVE_API_KEY', 'GEMINI_AISTUDIO_API_KEY', 'GEMINI_API_KEY'),
     googleSafeBrowsingApiKey: pick('GOOGLE_SAFE_BROWSING_API_KEY'),
     cloudflareApiToken: pick('CLOUDFLARE_API_TOKEN'),
+    workbenchTelegramBotToken: pick('WORKBENCH_TELEGRAM_BOT_TOKEN', 'TELEGRAM_BOT_TOKEN'),
+    workbenchServerChanKey: pick('WORKBENCH_SERVERCHAN_KEY', 'SERVERCHAN_SENDKEY'),
   };
 }
 
@@ -686,6 +690,25 @@ export function redactSettingsForClient(settings: Settings, rootDir?: string): R
     ls.cloudflareApiTokenConfigured = hasCf;
   }
 
+  if (cloned.workbench && typeof cloned.workbench === 'object') {
+    const wb = cloned.workbench as Record<string, unknown>;
+    if (wb.notify && typeof wb.notify === 'object') {
+      const n = wb.notify as Record<string, unknown>;
+      const hasTg = Boolean(
+        (typeof n.telegramBotToken === 'string' && n.telegramBotToken.trim()) ||
+          extSecrets.workbenchTelegramBotToken,
+      );
+      const hasSc = Boolean(
+        (typeof n.serverChanKey === 'string' && n.serverChanKey.trim()) ||
+          extSecrets.workbenchServerChanKey,
+      );
+      n.telegramBotToken = '';
+      n.telegramBotTokenConfigured = hasTg;
+      n.serverChanKey = '';
+      n.serverChanKeyConfigured = hasSc;
+    }
+  }
+
   return cloned;
 }
 
@@ -736,6 +759,8 @@ export function mergeClientSettingsUpdate(current: Settings, incomingRaw: unknow
   checkLockedString('dshFallback', 'dshTuiPatchPath', incoming.dshFallback, current.dshFallback?.dshTuiPatchPath);
   checkLockedString('persona', 'systemPromptFile', incoming.persona, current.persona?.systemPromptFile);
   checkLockedString('persona', 'dshSystemPromptFile', incoming.persona, current.persona?.dshSystemPromptFile);
+  checkLockedString('workbench', 'toolchainVenvPath', incoming.workbench, current.workbench?.toolchainVenvPath);
+  checkLockedString('workbench', 'toolchainFontsPath', incoming.workbench, current.workbench?.toolchainFontsPath);
 
   if (incoming.persona && typeof incoming.persona === 'object') {
     const pObj = incoming.persona as Record<string, unknown>;
@@ -1092,6 +1117,108 @@ export function mergeClientSettingsUpdate(current: Settings, incomingRaw: unknow
       adminIds: Array.isArray(sec.adminIds)
         ? Array.from(new Set(sec.adminIds.map((x) => String(x).trim()).filter(Boolean)))
         : next.security?.adminIds || [],
+    };
+  }
+  if (incoming.workbench && typeof incoming.workbench === 'object') {
+    const wb = incoming.workbench as Record<string, unknown>;
+    const curWb = next.workbench || {
+      enabled: true,
+      detectThreshold: 0.65,
+      networkRecommendThreshold: 0.6,
+      directAttachmentDebounceMs: 3000,
+      allowAdminAutoApprove: false,
+      defaultModel: next.agy.model || 'gemini-helium-low',
+      defaultEffort: 'medium' as const,
+      defaultDurationMinutes: 30,
+      defaultMaxTurns: 5,
+      pendingExpireMinutes: 30,
+      sandboxRetentionHours: 6,
+      expiryGraceMinutes: 30,
+      turnTimeoutSeconds: 300,
+      commandTimeoutSeconds: 60,
+      maxMemoryMb: 1024,
+      maxProcesses: 64,
+      maxSingleFileMb: 50,
+      maxSandboxMb: 300,
+      networkMode: 'public_only' as const,
+      allowedDomains: [],
+      notify: {},
+    };
+    const clampNum = (v: unknown, min: number, max: number, fallback: number, isFloat = false): number => {
+      if (typeof v !== 'number' || !Number.isFinite(v)) return fallback;
+      const clamped = Math.min(max, Math.max(min, v));
+      return isFloat ? clamped : Math.floor(clamped);
+    };
+    const inNotify = wb.notify && typeof wb.notify === 'object' ? (wb.notify as Record<string, unknown>) : null;
+    const curNotify = curWb.notify || {};
+    next.workbench = {
+      ...curWb,
+      enabled: typeof wb.enabled === 'boolean' ? wb.enabled : curWb.enabled,
+      detectThreshold: clampNum(wb.detectThreshold, 0.05, 0.99, curWb.detectThreshold, true),
+      networkRecommendThreshold: clampNum(wb.networkRecommendThreshold, 0.05, 0.99, curWb.networkRecommendThreshold, true),
+      directAttachmentDebounceMs: clampNum(wb.directAttachmentDebounceMs, 0, 30000, curWb.directAttachmentDebounceMs),
+      allowAdminAutoApprove:
+        typeof wb.allowAdminAutoApprove === 'boolean' ? wb.allowAdminAutoApprove : curWb.allowAdminAutoApprove,
+      defaultModel:
+        typeof wb.defaultModel === 'string' && wb.defaultModel.trim() ? wb.defaultModel.trim() : curWb.defaultModel,
+      defaultEffort:
+        typeof wb.defaultEffort === 'string' && ['none', 'low', 'medium', 'high', 'xhigh', 'max'].includes(wb.defaultEffort)
+          ? (wb.defaultEffort as Settings['agy']['effort'])
+          : curWb.defaultEffort,
+      defaultDurationMinutes: clampNum(wb.defaultDurationMinutes, 1, 1440, curWb.defaultDurationMinutes),
+      defaultMaxTurns: clampNum(wb.defaultMaxTurns, 1, 50, curWb.defaultMaxTurns),
+      pendingExpireMinutes: clampNum(wb.pendingExpireMinutes, 1, 240, curWb.pendingExpireMinutes),
+      sandboxRetentionHours: clampNum(wb.sandboxRetentionHours, 1, 72, curWb.sandboxRetentionHours, true),
+      expiryGraceMinutes: clampNum(wb.expiryGraceMinutes, 5, 240, curWb.expiryGraceMinutes),
+      turnTimeoutSeconds: clampNum(wb.turnTimeoutSeconds, 30, 1200, curWb.turnTimeoutSeconds),
+      commandTimeoutSeconds: clampNum(wb.commandTimeoutSeconds, 5, 300, curWb.commandTimeoutSeconds),
+      maxMemoryMb: clampNum(wb.maxMemoryMb, 128, 4096, curWb.maxMemoryMb),
+      maxProcesses: clampNum(wb.maxProcesses, 8, 256, curWb.maxProcesses),
+      maxSingleFileMb: clampNum(wb.maxSingleFileMb, 1, 200, curWb.maxSingleFileMb),
+      maxSandboxMb: clampNum(wb.maxSandboxMb, 32, 2048, curWb.maxSandboxMb),
+      networkMode:
+        wb.networkMode === 'allowlist' || wb.networkMode === 'public_only' ? wb.networkMode : curWb.networkMode,
+      allowedDomains: Array.isArray(wb.allowedDomains)
+        ? Array.from(new Set(wb.allowedDomains.map((d) => String(d).trim().toLowerCase()).filter(Boolean)))
+        : curWb.allowedDomains,
+      // 路径锁定
+      toolchainVenvPath: curWb.toolchainVenvPath,
+      toolchainFontsPath: curWb.toolchainFontsPath,
+      notify: inNotify
+        ? {
+            ...curNotify,
+            telegramEnabled:
+              typeof inNotify.telegramEnabled === 'boolean' ? inNotify.telegramEnabled : curNotify.telegramEnabled,
+            telegramBotToken: isPlaceholderOrEmptySecret(inNotify.telegramBotToken)
+              ? curNotify.telegramBotToken
+              : String(inNotify.telegramBotToken).trim(),
+            telegramChatId:
+              typeof inNotify.telegramChatId === 'string' ? inNotify.telegramChatId.trim() : curNotify.telegramChatId,
+            telegramProxyUrl:
+              typeof inNotify.telegramProxyUrl === 'string'
+                ? inNotify.telegramProxyUrl.trim()
+                : curNotify.telegramProxyUrl,
+            serverChanEnabled:
+              typeof inNotify.serverChanEnabled === 'boolean'
+                ? inNotify.serverChanEnabled
+                : curNotify.serverChanEnabled,
+            serverChanKey: isPlaceholderOrEmptySecret(inNotify.serverChanKey)
+              ? curNotify.serverChanKey
+              : String(inNotify.serverChanKey).trim(),
+            consolePublicUrl:
+              typeof inNotify.consolePublicUrl === 'string'
+                ? inNotify.consolePublicUrl.trim()
+                : curNotify.consolePublicUrl,
+            browserNotificationEnabled:
+              typeof inNotify.browserNotificationEnabled === 'boolean'
+                ? inNotify.browserNotificationEnabled
+                : curNotify.browserNotificationEnabled,
+            soundAlertEnabled:
+              typeof inNotify.soundAlertEnabled === 'boolean'
+                ? inNotify.soundAlertEnabled
+                : curNotify.soundAlertEnabled,
+          }
+        : curNotify,
     };
   }
   if (incoming.webUi && typeof incoming.webUi === 'object') {

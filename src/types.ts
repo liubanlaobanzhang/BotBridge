@@ -64,6 +64,8 @@ export interface WatchChatConfig {
   idleResetMinInputTokens?: number;
   modelOverride?: string;
   effortOverride?: EffortLevel | '';
+  /** 私聊是否允许触发工作台授权提醒（仅对 type='direct' 生效，默认 true） */
+  workbenchEnabled?: boolean;
   memberThresholds?: Record<string, MemberThresholdOverride>;
 }
 
@@ -275,6 +277,178 @@ export interface SecuritySettings {
   adminIds?: string[];
 }
 
+export type WorkbenchNetworkMode = 'public_only' | 'allowlist';
+
+export interface WorkbenchNotifySettings {
+  telegramEnabled?: boolean;
+  telegramBotToken?: string;
+  telegramChatId?: string;
+  telegramProxyUrl?: string;
+  serverChanEnabled?: boolean;
+  serverChanKey?: string;
+  consolePublicUrl?: string;
+  browserNotificationEnabled?: boolean;
+  soundAlertEnabled?: boolean;
+}
+
+export interface WorkbenchSettings {
+  enabled: boolean;
+  /** gemini-decision-2 判定需要工作台的概率阈值 (0~1) */
+  detectThreshold: number;
+  /** gemini-decision-2 判定建议开启受控外网的概率阈值 (0~1) */
+  networkRecommendThreshold: number;
+  /** 私聊收到附件且未在生成回复时的等待合并毫秒数（默认 3000ms） */
+  directAttachmentDebounceMs: number;
+  /** 管理员私聊是否免审直通默认工作台（默认 false，走控制台审批） */
+  allowAdminAutoApprove: boolean;
+  /** 审批面板预填默认模型 */
+  defaultModel: string;
+  /** 审批面板预填默认思考强度 */
+  defaultEffort: EffortLevel;
+  /** 审批面板预填默认临时提升时长（分钟） */
+  defaultDurationMinutes: number;
+  /** 审批面板预填默认硬性最大轮数 */
+  defaultMaxTurns: number;
+  /** 待审申请超时自动失效时长（分钟，默认 30） */
+  pendingExpireMinutes: number;
+  /** 工作台沙箱滑动保留时长（小时，默认 6） */
+  sandboxRetentionHours: number;
+  /** 忙碌到期后的续期宽限时长（分钟，默认 30） */
+  expiryGraceMinutes: number;
+  /** 工作台单轮执行超时（秒，默认 300） */
+  turnTimeoutSeconds: number;
+  /** 工作台单条沙箱命令超时（秒，默认 60） */
+  commandTimeoutSeconds: number;
+  /** 沙箱硬内存限制（MB，默认 1024） */
+  maxMemoryMb: number;
+  /** 沙箱最大进程数（默认 64） */
+  maxProcesses: number;
+  /** 沙箱单文件大小上限（MB，默认 50） */
+  maxSingleFileMb: number;
+  /** 单私聊工作区总容量上限（MB，默认 300） */
+  maxSandboxMb: number;
+  /** 受控外网放行模式 */
+  networkMode: WorkbenchNetworkMode;
+  /** 严格白名单模式下的允许公网域名列表 */
+  allowedDomains: string[];
+  /** NAS 持久化只读工具链 venv 目录（只读锁定路径） */
+  toolchainVenvPath?: string;
+  /** NAS 持久化只读中文字体目录（只读锁定路径） */
+  toolchainFontsPath?: string;
+  /** 外部提醒推送设置（Telegram Bot / 方糖 Server酱） */
+  notify?: WorkbenchNotifySettings;
+}
+
+export type WorkbenchRequestStatus = 'pending' | 'approved' | 'rejected' | 'expired';
+
+export interface WorkbenchApprovalRequest {
+  id: string;
+  chatId: string;
+  chatName: string;
+  senderId: string;
+  senderName: string;
+  triggerSummary: string;
+  recentMessages: string[];
+  attachmentNames: string[];
+  hasOfficeAttachment: boolean;
+  decisionProb: number;
+  networkRecommended: boolean;
+  networkProb: number;
+  status: WorkbenchRequestStatus;
+  createdAt: number;
+  updatedAt: number;
+  expiresAt: number;
+  reviewedBy?: string;
+  reviewedAt?: number;
+  grantId?: string;
+}
+
+export interface WorkbenchGrant {
+  id: string;
+  chatId: string;
+  chatName: string;
+  model: string;
+  effort: EffortLevel;
+  allowNetwork: boolean;
+  durationMinutes: number;
+  maxTurns: number;
+  usedTurns: number;
+  grantedAt: number;
+  expiresAt: number;
+  approvedBy: string;
+  conversationId: string | null;
+  revokedAt?: number | null;
+}
+
+export interface WorkbenchSandboxFileInfo {
+  relativePath: string;
+  name: string;
+  size: number;
+  mtimeMs: number;
+}
+
+export interface WorkbenchSandboxMeta {
+  chatId: string;
+  chatName: string;
+  dirPath: string;
+  createdAt: number;
+  lastActivityAt: number;
+  expiresAt: number;
+  busy: boolean;
+  pendingExpiryNotice: boolean;
+  graceExpiresAt: number | null;
+  fileCount: number;
+  totalBytes: number;
+}
+
+export interface WorkbenchActiveRun {
+  runId: string;
+  chatId: string;
+  chatName: string;
+  grantId: string;
+  model: string;
+  effort: EffortLevel;
+  allowNetwork: boolean;
+  startedAt: number;
+  currentCommand?: string | null;
+  commandCount: number;
+}
+
+export interface WorkbenchAuditEntry {
+  id: string;
+  timestamp: number;
+  chatId: string;
+  chatName: string;
+  kind:
+    | 'request_created'
+    | 'request_approved'
+    | 'request_rejected'
+    | 'grant_revoked'
+    | 'grant_expired'
+    | 'run_started'
+    | 'run_finished'
+    | 'run_aborted'
+    | 'command_exec'
+    | 'network_allowed'
+    | 'network_blocked'
+    | 'sandbox_expiring'
+    | 'sandbox_cleaned'
+    | 'sandbox_renewed'
+    | 'notify_sent';
+  summary: string;
+  detail?: string;
+  ok?: boolean;
+}
+
+export interface WorkbenchSnapshot {
+  enabled: boolean;
+  pendingRequests: WorkbenchApprovalRequest[];
+  activeGrants: WorkbenchGrant[];
+  activeRuns: WorkbenchActiveRun[];
+  sandboxes: WorkbenchSandboxMeta[];
+  auditLogs: WorkbenchAuditEntry[];
+}
+
 export interface WebUiAuthSettings {
   enabled: boolean;
   bypassLocal: boolean;
@@ -316,6 +490,7 @@ export interface Settings {
   concurrency?: ConcurrencySettings;
   memory?: MemorySettings;
   security?: SecuritySettings;
+  workbench?: WorkbenchSettings;
   webUi: WebUiSettings;
   bot: BotSettings;
 }
@@ -386,6 +561,7 @@ export interface WxWatchEvent {
     messageId?: string;
     threadId?: string;
     origin?: string;
+    change?: string;
   };
   event?: {
     cursor?: string;
@@ -396,6 +572,7 @@ export interface WxWatchEvent {
       messageId?: string;
       threadId?: string;
       origin?: string;
+      change?: string;
     };
   };
 }
@@ -480,7 +657,9 @@ export type SecurityAlertKind =
   | 'disallowed_tool_blocked'
   | 'active_attachment_blocked'
   | 'sandbox_violation'
-  | 'auth_lockout';
+  | 'auth_lockout'
+  | 'workbench_alert'
+  | 'workbench_sandbox_expiring';
 
 export interface SecurityAlert {
   id: string;
@@ -565,4 +744,5 @@ export interface BotSnapshot {
   accountUsage: AccountUsageSnapshot;
   botUsage: BotUsageStats;
   securityAlerts: SecurityAlert[];
+  workbench?: WorkbenchSnapshot;
 }

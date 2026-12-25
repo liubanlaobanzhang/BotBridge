@@ -75,6 +75,29 @@ interface PendingBatchItem {
 const INCOMING_MEDIA_NAME_RE =
   /^media\/(sticker|image|voice|file)_\d{13}_[a-z0-9]{6}\.[a-z0-9]+$/i;
 
+const OFFICE_ATTACHMENT_EXTS = new Set([
+  '.docx',
+  '.doc',
+  '.pptx',
+  '.ppt',
+  '.xlsx',
+  '.xls',
+  '.pdf',
+  '.rtf',
+  '.csv',
+  '.md',
+  '.txt',
+  '.odt',
+  '.odp',
+  '.ods',
+]);
+
+function isOfficeAttachmentName(filename?: string): boolean {
+  if (!filename) return false;
+  const ext = path.extname(filename.trim().toLowerCase());
+  return OFFICE_ATTACHMENT_EXTS.has(ext);
+}
+
 const MAX_SANDBOX_RETURN_FILES = 5;
 const MAX_SANDBOX_RETURN_BYTES = 100 * 1024 * 1024;
 
@@ -1076,6 +1099,13 @@ class ChatWorkerRunner {
         this.emitState();
         if (!this.running || batch.length === 0) return;
 
+        // 若处于生效的工作台授权窗口，直接由工作台续接本批补充消息
+        const activeGrant = await this.getActiveWorkbenchGrant();
+        if (activeGrant) {
+          await this.runWorkbenchBatchInDirectChat(batch, activeGrant, { isAutoRerun: false });
+          return;
+        }
+
         const { needWebSearch } = await this.evaluateTurnDecisions(batch, false, 'normal');
         const quoteId = this.getConcurrencySettings().quoteWhenBusy
           ? batch[batch.length - 1]?.message.id
@@ -1526,6 +1556,7 @@ class ChatWorkerRunner {
   } | null> {
     const mediaCfg = this.config.getSettings().media;
     if (mediaCfg && mediaCfg.enabled === false) return null;
+    if (msg.type === 49 && msg.appMessageType === 74) return null;
 
     let kind: 'sticker' | 'image' | 'voice' | 'file' | null = null;
     if (msg.type === 47 && mediaCfg?.enableStickers !== false) kind = 'sticker';
@@ -1596,6 +1627,7 @@ class ChatWorkerRunner {
     if (!q) return null;
     const mediaCfg = this.config.getSettings().media;
     if (mediaCfg && mediaCfg.enabled === false) return null;
+    if (msg.type === 49 && msg.appMessageType === 74) return null;
 
     let targetMsgId = q.id || '';
     let resolvedType: number | undefined = typeof q.type === 'number' ? q.type : undefined;
@@ -1759,7 +1791,19 @@ class ChatWorkerRunner {
     this.pendingBatch.push(item);
     if (this.debounceTimer) clearTimeout(this.debounceTimer);
 
-    const delay = this.chatCfg.debounceMs ?? (mode === 'direct' ? 2000 : 5000);
+    const baseDelay = this.chatCfg.debounceMs ?? (mode === 'direct' ? 2000 : 5000);
+    // Q2 追加规则：私聊未在生成回复时收到附件，等待可自定义时长（默认 3s）以便合并紧随其后的文字要求；正在生成时忽略（上方已走 enqueueDirectWhileBusy）
+    const isAttachment = Boolean(
+      item.mediaKind === 'file' ||
+        item.mediaKind === 'image' ||
+        item.mediaKind === 'voice' ||
+        item.mediaFilename,
+    );
+    const attachDelay = this.config.getWorkbenchSettings().directAttachmentDebounceMs;
+    const delay =
+      mode === 'direct' && isAttachment && !this.generationBusy
+        ? Math.max(baseDelay, attachDelay)
+        : baseDelay;
 
     this.debounceTimer = setTimeout(() => {
       this.debounceTimer = null;
@@ -1774,6 +1818,19 @@ class ChatWorkerRunner {
             this.enqueueDirectWhileBusy(batch);
             return;
           }
+
+          // 若当前私聊已有生效中的工作台授权窗口，直接进入工作台执行
+          const activeGrant = await this.getActiveWorkbenchGrant();
+          if (activeGrant) {
+            void this.enqueueTask(async () => {
+              await this.runWorkbenchBatchInDirectChat(batch, activeGrant, { isAutoRerun: false });
+            });
+            return;
+          }
+
+          // 即时唤醒 memoryWorker 做工作台需求识别（异步不阻塞普通聊天，Q2/Q3）
+          this.notifyWorkbenchDetection(batch);
+
           const { needWebSearch } = await this.evaluateTurnDecisions(batch, false, 'normal');
           this.dispatchHighPriorityReply(batch, 'direct', needWebSearch);
           return;
@@ -2456,6 +2513,13 @@ class ChatWorkerRunner {
 
     const isInlineImageBackend = targetBackend === 'aistudio';
     const formatHistoryMediaNote = (r: HistoryRecord): string => {
+      if (r.mediaKind === 'file') {
+        if (!r.mediaAbsolutePath || !fs.existsSync(r.mediaAbsolutePath)) return '';
+        if (r.mediaRelativePath) {
+          return `（附件${r.mediaFilename ? ` ${r.mediaFilename}` : ''}位于当前沙箱目录的 ${r.mediaRelativePath}）`;
+        }
+        return '';
+      }
       if (r.mediaKind !== 'image' && r.mediaKind !== 'sticker') return '';
       const imgNum = registerImg(r.mediaAbsolutePath, r.mediaMimeType);
       if (imgNum === null) return '';
@@ -3229,6 +3293,218 @@ class ChatWorkerRunner {
     }
   }
 
+  // --- 工作台私聊检测、批准自动补跑与窗口期执行 ---
+
+  private notifyWorkbenchDetection(batch: PendingBatchItem[]): void {
+    if (this.chatCfg.type !== 'direct' || this.chatCfg.workbenchEnabled === false) return;
+    if (!this.config.getWorkbenchSettings().enabled) return;
+
+    const latest = batch[batch.length - 1];
+    if (!latest) return;
+
+    const attachmentNames: string[] = [];
+    let hasOfficeAttachment = false;
+    for (const item of batch) {
+      if (item.mediaFilename) {
+        attachmentNames.push(item.mediaFilename);
+        if (isOfficeAttachmentName(item.mediaFilename)) hasOfficeAttachment = true;
+      } else if (item.mediaKind === 'file') {
+        hasOfficeAttachment = true;
+      }
+      if (item.quotedMediaFilename) {
+        attachmentNames.push(item.quotedMediaFilename);
+        if (isOfficeAttachmentName(item.quotedMediaFilename)) hasOfficeAttachment = true;
+      }
+    }
+
+    const latestText = batch.map((b) => b.formattedText).filter(Boolean).join('\n').trim();
+    port.postMessage({
+      type: 'direct_message_for_workbench',
+      senderId: latest.message.senderId,
+      senderName: latest.senderName,
+      latestText,
+      attachmentNames: Array.from(new Set(attachmentNames)),
+      hasOfficeAttachment,
+    });
+  }
+
+  private async getActiveWorkbenchGrant(): Promise<{
+    id: string;
+    model: string;
+    effort: string;
+    allowNetwork: boolean;
+    maxTurns: number;
+    usedTurns: number;
+  } | null> {
+    if (this.chatCfg.type !== 'direct') return null;
+    try {
+      const grant = await this.callHost<{
+        id: string;
+        model: string;
+        effort: string;
+        allowNetwork: boolean;
+        maxTurns: number;
+        usedTurns: number;
+      } | null>('get_workbench_grant', {});
+      return grant || null;
+    } catch {
+      return null;
+    }
+  }
+
+  private async runWorkbenchBatchInDirectChat(
+    batch: PendingBatchItem[] | null,
+    grant: {
+      id: string;
+      model: string;
+      effort: string;
+      allowNetwork: boolean;
+      maxTurns: number;
+      usedTurns: number;
+    },
+    opts: { isAutoRerun: boolean },
+  ): Promise<void> {
+    const myNick = this.me?.nickname || '哈基米猫猫';
+    const recentHistory = this.getRecentHistory(14);
+
+    // 收集本次批次及近期未处理的文件/图片附件
+    const attachments: Array<{ absolutePath: string; filename?: string }> = [];
+    const seenPaths = new Set<string>();
+    const addAtt = (abs?: string, filename?: string) => {
+      if (!abs || seenPaths.has(abs) || !fs.existsSync(abs)) return;
+      seenPaths.add(abs);
+      attachments.push({ absolutePath: abs, filename });
+    };
+
+    if (batch && batch.length > 0) {
+      for (const item of batch) {
+        addAtt(item.mediaAbsolutePath, item.mediaFilename);
+        addAtt(item.quotedMediaAbsolutePath, item.quotedMediaFilename);
+      }
+    }
+    for (const r of recentHistory.slice(-10)) {
+      if (r.direction === 'incoming' && r.mediaAbsolutePath) {
+        addAtt(r.mediaAbsolutePath, r.mediaFilename);
+      }
+    }
+
+    const historyLines = recentHistory.map((r) => {
+      const who = r.direction === 'outgoing' ? `我(${myNick})` : r.senderName;
+      const att = r.mediaFilename ? ` [附件:${r.mediaFilename}]` : '';
+      return `[${new Date(r.timestamp).toLocaleTimeString('zh-CN', { hour12: false })}] ${who}: ${r.text}${att}`;
+    });
+
+    const latestUserLines =
+      batch && batch.length > 0
+        ? batch.map((b) => `${b.senderName}: ${b.formattedText}${b.mediaFilename ? ` [附件:${b.mediaFilename}]` : ''}`)
+        : [];
+
+    const taskPrompt = [
+      opts.isAutoRerun
+        ? '管理员刚刚批准了本次工作台任务，请结合以下截至批准时刻的最新私聊记录与附件，直接为用户完成他们的文档/排版/写稿需求：'
+        : '用户在当前工作台临时授权窗口内发来新消息，请结合工作区已有文件与上下文继续完成修改/处理：',
+      '',
+      '--- 近期私聊上下文 ---',
+      ...historyLines,
+      ...(latestUserLines.length > 0 ? ['', '--- 本轮最新消息 ---', ...latestUserLines] : []),
+    ].join('\n');
+
+    // Q13：批准开干时向私聊发一句自然开场提示
+    const startNotice = opts.isAutoRerun
+      ? `管理员已批准工作台临时授权，正在独立沙箱中用 ${grant.model} (${grant.effort}) 帮你处理，请稍等~`
+      : `收到，正在工作台沙箱中继续帮你处理（${grant.model} / ${grant.effort}），请稍等~`;
+    try {
+      await this.callHost('send_wx_text', {
+        threadId: this.chatCfg.chatId,
+        text: startNotice,
+      });
+    } catch {
+      // ignore start notice failure
+    }
+
+    this.emitLog(
+      'info',
+      `[工作台] 开始执行私聊任务 (${grant.model}/${grant.effort}, 外网=${grant.allowNetwork ? '开' : '关'}, 附件=${attachments.length})`,
+    );
+
+    const res = await this.callHost<{
+      ok: boolean;
+      response: string;
+      deliverables: Array<{ displayName: string; relativePath: string }>;
+      blockedFiles: Array<{ displayName: string; reason: string }>;
+      model: string;
+      effort: string;
+      remainingTurns: number;
+      durationSeconds: number;
+      error?: string;
+      chargeTurn: boolean;
+    }>('execute_workbench_turn', {
+      prompt: taskPrompt,
+      attachments,
+    });
+
+    if (!res.ok) {
+      const failText = `抱歉，工作台本次处理遇到异常（未扣减授权次数）：${res.error || '未知错误'}`;
+      try {
+        await this.callHost('send_wx_text', {
+          threadId: this.chatCfg.chatId,
+          text: failText,
+        });
+      } catch {
+        // ignore
+      }
+      this.appendHistory({
+        id: `wb-err-${Date.now()}`,
+        chatId: this.chatCfg.chatId,
+        senderId: this.me?.username || 'self',
+        senderName: myNick,
+        direction: 'outgoing',
+        text: failText,
+        timestamp: Date.now(),
+      });
+      return;
+    }
+
+    const replyText = res.response.trim() || '文件已经帮你处理好啦，请查收附件~';
+    const deliverableList =
+      res.deliverables.length > 0
+        ? `\n\n[已自动回传附件：${res.deliverables.map((d) => d.displayName).join('、')}]`
+        : '';
+    const blockedHint =
+      res.blockedFiles.length > 0
+        ? `\n（另有 ${res.blockedFiles.length} 个不满足安全出站白名单的文件未自动发送）`
+        : '';
+
+    try {
+      await this.callHost('send_wx_text', {
+        threadId: this.chatCfg.chatId,
+        text: `${replyText}${blockedHint}`,
+      });
+    } catch (err) {
+      this.emitLog('warn', `[工作台] 发送结果文本失败: ${(err as Error).message}`);
+    }
+
+    // Q12：将独立工作台结果与交付文件精炼摘要同步回主私聊历史与主会话上下文
+    const syncText = `${replyText}${deliverableList}`;
+    this.appendHistory({
+      id: `wb-out-${Date.now()}`,
+      chatId: this.chatCfg.chatId,
+      senderId: this.me?.username || 'self',
+      senderName: myNick,
+      direction: 'outgoing',
+      text: syncText,
+      timestamp: Date.now(),
+    });
+    this.fastReplySyncNotes.push(
+      `[工作台(${res.model}/${res.effort})已完成处理] ${replyText.slice(0, 260)}${deliverableList}`,
+    );
+    if (this.fastReplySyncNotes.length > 6) this.fastReplySyncNotes.shift();
+
+    this.session.totalReplies += 1;
+    this.session.lastReplyAt = Date.now();
+    this.emitState();
+  }
+
   // --- 主线程控制指令 ---
 
   async handleCommand(msg: Record<string, unknown>): Promise<void> {
@@ -3316,6 +3592,21 @@ class ChatWorkerRunner {
           });
           reply(true, this.session);
           break;
+        case 'run_workbench_approved': {
+          const grant = msg.grant as {
+            id: string;
+            model: string;
+            effort: string;
+            allowNetwork: boolean;
+            maxTurns: number;
+            usedTurns: number;
+          };
+          void this.enqueueTask(async () => {
+            await this.runWorkbenchBatchInDirectChat(null, grant, { isAutoRerun: true });
+          });
+          reply(true, { scheduled: true });
+          break;
+        }
         case 'record_manual_outgoing':
           this.appendHistory({
             id: `manual-${Date.now()}`,

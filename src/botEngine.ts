@@ -12,12 +12,13 @@ import type { GeminiLiveClient } from './geminiLiveClient.js';
 import { IdentityStore } from './identityStore.js';
 import { sanitizeOutboundGroundingLinks } from './linkSafety.js';
 import type { BotLogger } from './logger.js';
-import { DiaryMemoryStore } from './memoryStore.js';
+import { DiaryMemoryStore, isConfiguredAdmin } from './memoryStore.js';
 import { isEmptyMentionMessage, isMentioningSelf } from './mentionUtils.js';
 import {
   assertPathInsideRoot,
   assertRegularFileInSandbox,
   ensureIsolatedSandboxDir,
+  sanitizeSandboxTree,
   validateOutboundAttachment,
 } from './securityUtils.js';
 import type { StateStore } from './stateStore.js';
@@ -32,9 +33,16 @@ import type {
   SecurityAlert,
   SecurityAlertKind,
   WatchChatConfig,
+  WorkbenchApprovalRequest,
+  WorkbenchGrant,
   WxMe,
   WxMessage,
 } from './types.js';
+import {
+  WorkbenchManager,
+  diffWorkbenchDeliverables,
+  snapshotWorkbenchWorkspace,
+} from './workbenchManager.js';
 import { WxClient, type IncomingWxEvent } from './wxClient.js';
 
 function parseHmMinutes(hhmm: string, fallbackMinutes: number): number {
@@ -64,6 +72,7 @@ export class BotEngine extends EventEmitter {
   private readonly fastReplyPool: AgyFastReplyPool;
   private readonly memoryStore: DiaryMemoryStore;
   private readonly identityStore: IdentityStore;
+  private readonly workbench: WorkbenchManager;
 
   private running = false;
   private wxConnected = false;
@@ -83,6 +92,7 @@ export class BotEngine extends EventEmitter {
   private memoryWorker: Worker | null = null;
   private memoryThreadId: number | null = null;
   private processedIds = new Set<string>();
+  private pendingMessageTasks = new Map<string, Promise<void>>();
   private securityAlerts: SecurityAlert[] = [];
   private cmdSeq = 0;
   private alertSeq = 0;
@@ -110,6 +120,35 @@ export class BotEngine extends EventEmitter {
     this.fastReplyPool = new AgyFastReplyPool(agy, config, logger, () => this.emitState());
     this.memoryStore = new DiaryMemoryStore(config.rootDir);
     this.identityStore = new IdentityStore(config.rootDir);
+    this.workbench = new WorkbenchManager(config.rootDir, config, logger);
+    this.workbench.on('change', () => {
+      this.emitState();
+    });
+    this.workbench.on('request_created', (req: WorkbenchApprovalRequest) => {
+      this.recordSecurityAlert(
+        'workbench_alert',
+        `工作台授权提醒：私聊「${req.chatName}」(${req.senderName}) 请求处理文件/写稿（置信度 ${(req.decisionProb * 100).toFixed(0)}%）`,
+        {
+          chatId: req.chatId,
+          chatName: req.chatName,
+          senderName: req.senderName,
+          detail: req.triggerSummary,
+        },
+      );
+    });
+    this.workbench.on(
+      'sandbox_expiring',
+      (evt: { chatId: string; chatName: string; summary: string }) => {
+        this.recordSecurityAlert('workbench_sandbox_expiring', evt.summary, {
+          chatId: evt.chatId,
+          chatName: evt.chatName,
+        });
+      },
+    );
+  }
+
+  getWorkbenchManager(): WorkbenchManager {
+    return this.workbench;
   }
 
   getMemoryStore(): DiaryMemoryStore {
@@ -334,6 +373,68 @@ export class BotEngine extends EventEmitter {
         }
         break;
       }
+
+      case 'workbench_detected': {
+        const chatId = String(msg.chatId || '').trim();
+        const chatName = String(msg.chatName || chatId).trim();
+        const senderId = String(msg.senderId || '').trim();
+        const senderName = String(msg.senderName || chatName).trim();
+        const triggerSummary = String(msg.triggerSummary || '').trim();
+        const recentMessages = Array.isArray(msg.recentMessages) ? msg.recentMessages.map(String) : [];
+        const attachmentNames = Array.isArray(msg.attachmentNames) ? msg.attachmentNames.map(String) : [];
+        const hasOfficeAttachment = Boolean(msg.hasOfficeAttachment);
+        const decisionProb = Number(msg.decisionProb) || 0;
+        const networkRecommended = Boolean(msg.networkRecommended);
+        const networkProb = Number(msg.networkProb) || 0;
+
+        if (!chatId) break;
+        const wbCfg = this.config.getWorkbenchSettings();
+        if (!wbCfg.enabled) break;
+        const watchCfg = this.resolvedChats.get(chatId);
+        if (!watchCfg || watchCfg.type !== 'direct' || !watchCfg.enabled || watchCfg.workbenchEnabled === false) {
+          break;
+        }
+        // 已在工作台授权窗口中则不再重复发授权提醒
+        if (this.workbench.getActiveValidGrant(chatId)) {
+          break;
+        }
+
+        // 若启用管理员免审且当前私聊对方为配置管理员，直接自动批准并补跑
+        const adminIds = this.config.getSettings().security?.adminIds;
+        if (wbCfg.allowAdminAutoApprove && isConfiguredAdmin(senderId, adminIds)) {
+          const grant = this.workbench.createManualGrant({
+            chatId,
+            chatName,
+            model: wbCfg.defaultModel || this.config.getSettings().agy.model,
+            effort: wbCfg.defaultEffort,
+            durationMinutes: wbCfg.defaultDurationMinutes,
+            maxTurns: wbCfg.defaultMaxTurns,
+            allowNetwork: networkRecommended,
+            approvedBy: 'admin_auto',
+          });
+          this.logger.info(
+            `[工作台] 管理员私聊免审直通：已自动批准 ${chatName} (${grant.model}/${grant.effort})`,
+            { chatId, chatName },
+          );
+          void this.triggerApprovedWorkbenchRerun(chatId, grant);
+          break;
+        }
+
+        this.workbench.upsertPendingRequest({
+          chatId,
+          chatName,
+          senderId,
+          senderName,
+          triggerSummary,
+          recentMessages,
+          attachmentNames,
+          hasOfficeAttachment,
+          decisionProb,
+          networkRecommended,
+          networkProb,
+        });
+        break;
+      }
     }
   }
 
@@ -518,6 +619,33 @@ export class BotEngine extends EventEmitter {
         break;
       }
 
+      case 'direct_message_for_workbench': {
+        const wbCfg = this.config.getWorkbenchSettings();
+        if (!wbCfg.enabled) break;
+        const watchCfg = this.resolvedChats.get(handle.chatId);
+        if (!watchCfg || watchCfg.type !== 'direct' || !watchCfg.enabled || watchCfg.workbenchEnabled === false) {
+          break;
+        }
+        // 已有生效授权窗口时直接走工作台，不再触发识别
+        if (this.workbench.getActiveValidGrant(handle.chatId)) {
+          break;
+        }
+        if (!this.memoryWorker) {
+          this.spawnMemoryWorker();
+        }
+        this.memoryWorker?.postMessage({
+          type: 'check_workbench',
+          chatId: handle.chatId,
+          chatName: watchCfg.name || handle.chatId,
+          senderId: String(msg.senderId || ''),
+          senderName: String(msg.senderName || watchCfg.name || handle.chatId),
+          latestText: String(msg.latestText || ''),
+          attachmentNames: Array.isArray(msg.attachmentNames) ? msg.attachmentNames : [],
+          hasOfficeAttachment: Boolean(msg.hasOfficeAttachment),
+        });
+        break;
+      }
+
       case 'host_rpc': {
         const reqId = String(msg.reqId || '');
         const method = String(msg.method || '');
@@ -544,6 +672,10 @@ export class BotEngine extends EventEmitter {
               throw new Error(check.reason || '附件未通过被动文件安全校验');
             }
             result = await this.wx.sendFile(targetThread, verifiedPath);
+          } else if (method === 'get_workbench_grant') {
+            result = this.workbench.getActiveValidGrant(handle.chatId);
+          } else if (method === 'execute_workbench_turn') {
+            result = await this.executeWorkbenchTurnForChat(handle.chatId, payload);
           } else if (method === 'download_media') {
             const targetThread = String(payload.threadId);
             let targetSandboxDir: string | undefined;
@@ -631,6 +763,68 @@ export class BotEngine extends EventEmitter {
             error: (err as Error).message,
           });
         }
+        break;
+      }
+
+      case 'workbench_detected': {
+        const chatId = String(msg.chatId || '').trim();
+        const chatName = String(msg.chatName || chatId).trim();
+        const senderId = String(msg.senderId || '').trim();
+        const senderName = String(msg.senderName || chatName).trim();
+        const triggerSummary = String(msg.triggerSummary || '').trim();
+        const recentMessages = Array.isArray(msg.recentMessages) ? msg.recentMessages.map(String) : [];
+        const attachmentNames = Array.isArray(msg.attachmentNames) ? msg.attachmentNames.map(String) : [];
+        const hasOfficeAttachment = Boolean(msg.hasOfficeAttachment);
+        const decisionProb = Number(msg.decisionProb) || 0;
+        const networkRecommended = Boolean(msg.networkRecommended);
+        const networkProb = Number(msg.networkProb) || 0;
+
+        if (!chatId) break;
+        const wbCfg = this.config.getWorkbenchSettings();
+        if (!wbCfg.enabled) break;
+        const watchCfg = this.resolvedChats.get(chatId);
+        if (!watchCfg || watchCfg.type !== 'direct' || !watchCfg.enabled || watchCfg.workbenchEnabled === false) {
+          break;
+        }
+        // 已在工作台授权窗口中则不再重复发授权提醒
+        if (this.workbench.getActiveValidGrant(chatId)) {
+          break;
+        }
+
+        // 若启用管理员免审且当前私聊对方为配置管理员，直接自动批准并补跑
+        const adminIds = this.config.getSettings().security?.adminIds;
+        if (wbCfg.allowAdminAutoApprove && isConfiguredAdmin(senderId, adminIds)) {
+          const grant = this.workbench.createManualGrant({
+            chatId,
+            chatName,
+            model: wbCfg.defaultModel || this.config.getSettings().agy.model,
+            effort: wbCfg.defaultEffort,
+            durationMinutes: wbCfg.defaultDurationMinutes,
+            maxTurns: wbCfg.defaultMaxTurns,
+            allowNetwork: networkRecommended,
+            approvedBy: 'admin_auto',
+          });
+          this.logger.info(
+            `[工作台] 管理员私聊免审直通：已自动批准 ${chatName} (${grant.model}/${grant.effort})`,
+            { chatId, chatName },
+          );
+          void this.triggerApprovedWorkbenchRerun(chatId, grant);
+          break;
+        }
+
+        this.workbench.upsertPendingRequest({
+          chatId,
+          chatName,
+          senderId,
+          senderName,
+          triggerSummary,
+          recentMessages,
+          attachmentNames,
+          hasOfficeAttachment,
+          decisionProb,
+          networkRecommended,
+          networkProb,
+        });
         break;
       }
     }
@@ -905,6 +1099,7 @@ export class BotEngine extends EventEmitter {
       this.memoryWorker = null;
       this.memoryThreadId = null;
     }
+    this.workbench.dispose();
   }
 
   async reloadConfig(): Promise<void> {
@@ -963,6 +1158,7 @@ export class BotEngine extends EventEmitter {
       accountUsage: this.accountUsage,
       botUsage: this.store.getBotUsage(),
       securityAlerts: this.securityAlerts,
+      workbench: this.workbench.getSnapshot(),
     };
   }
 
@@ -987,7 +1183,26 @@ export class BotEngine extends EventEmitter {
   private async handleIncomingWatchEvent(evt: IncomingWxEvent): Promise<void> {
     if (!this.running) return;
     if (evt.direction === 'outgoing') return;
-    if (!this.rememberProcessed(evt.messageId)) return;
+    if (this.processedIds.has(evt.messageId)) return;
+
+    // 同一 messageId 串行处理，避免 message.committed 与紧随其后的 message.updated (file_upload_completed) 并发竞态
+    const prevTask = this.pendingMessageTasks.get(evt.messageId) ?? Promise.resolve();
+    const nextTask = prevTask
+      .catch(() => undefined)
+      .then(() => this.processIncomingWatchEventSerialized(evt));
+    this.pendingMessageTasks.set(evt.messageId, nextTask);
+    void nextTask.finally(() => {
+      if (this.pendingMessageTasks.get(evt.messageId) === nextTask) {
+        this.pendingMessageTasks.delete(evt.messageId);
+      }
+    });
+    await nextTask;
+  }
+
+  private async processIncomingWatchEventSerialized(evt: IncomingWxEvent): Promise<void> {
+    if (!this.running) return;
+    if (evt.direction === 'outgoing') return;
+    if (this.processedIds.has(evt.messageId)) return;
 
     const chatCfg = this.resolvedChats.get(evt.threadId);
     if (!chatCfg || !chatCfg.enabled) return;
@@ -1009,6 +1224,30 @@ export class BotEngine extends EventEmitter {
     if (msg.direction === 'outgoing') return;
     if (this.me?.username && msg.senderId === this.me.username) return;
     if (msg.type === 10000) return;
+
+    // 微信发送/转发文件分两阶段：先触发 message.committed (appMessageType=74 / [File uploading])，
+    // 上传完成后通过 message.updated (change=file_upload_completed) 原地更新同一 messageId 为 appMessageType=6。
+    // 若收到上传中占位消息，暂不标记为已处理，等待 file_upload_completed 再下载并投递。
+    if (WxClient.isUploadingFilePlaceholder(msg)) {
+      if (evt.kind === 'message.updated' && evt.change === 'file_upload_completed') {
+        await new Promise((r) => setTimeout(r, 500));
+        try {
+          msg = await this.wx.getMessage(evt.threadId, evt.messageId);
+        } catch {
+          // keep previous msg
+        }
+      }
+      if (WxClient.isUploadingFilePlaceholder(msg)) {
+        const preview = (msg.body || '').trim() || evt.messageId;
+        this.logger.info(`收到文件上传中占位消息，等待上传完成事件: ${preview}`, {
+          chatId: evt.threadId,
+          chatName: chatCfg.name,
+        });
+        return;
+      }
+    }
+
+    if (!this.rememberProcessed(evt.messageId)) return;
 
     const senderName = await this.wx.resolveSenderName(evt.threadId, msg.senderId, msg.senderName);
     const quoteSenderName = msg.quote?.senderId
@@ -1228,5 +1467,267 @@ export class BotEngine extends EventEmitter {
   clearSecurityAlerts(): void {
     this.securityAlerts = [];
     this.emitState();
+  }
+
+  // ============================================================================
+  // 工作台审批触发与宿主侧安全执行编排
+  // ============================================================================
+
+  approveWorkbenchRequest(
+    requestId: string,
+    opts: {
+      model: string;
+      effort: EffortLevel;
+      durationMinutes: number;
+      maxTurns: number;
+      allowNetwork: boolean;
+    },
+  ): { request: WorkbenchApprovalRequest; grant: WorkbenchGrant } {
+    const res = this.workbench.approveRequest(requestId, {
+      ...opts,
+      approvedBy: 'web_admin',
+    });
+    // Q3：管理员批准后立刻异步自动补跑该私聊最新请求
+    void this.triggerApprovedWorkbenchRerun(res.grant.chatId, res.grant);
+    return res;
+  }
+
+  createManualWorkbenchGrant(opts: {
+    chatId: string;
+    model: string;
+    effort: EffortLevel;
+    durationMinutes: number;
+    maxTurns: number;
+    allowNetwork: boolean;
+    triggerNow?: boolean;
+  }): WorkbenchGrant {
+    const watchCfg = this.config.getSettings().watchChats.find((c) => c.chatId === opts.chatId);
+    if (!watchCfg || watchCfg.type !== 'direct') {
+      throw new Error('仅支持为已配置的私聊会话开启工作台授权');
+    }
+    const grant = this.workbench.createManualGrant({
+      chatId: opts.chatId,
+      chatName: watchCfg.name || opts.chatId,
+      model: opts.model,
+      effort: opts.effort,
+      durationMinutes: opts.durationMinutes,
+      maxTurns: opts.maxTurns,
+      allowNetwork: opts.allowNetwork,
+      approvedBy: 'web_admin',
+    });
+    if (opts.triggerNow) {
+      void this.triggerApprovedWorkbenchRerun(grant.chatId, grant);
+    }
+    return grant;
+  }
+
+  private async triggerApprovedWorkbenchRerun(chatId: string, grant: WorkbenchGrant): Promise<void> {
+    const handle = this.workers.get(chatId);
+    if (!handle) {
+      this.logger.warn(`[工作台] 无法自动补跑：私聊线程未运行 (${grant.chatName})`, {
+        chatId,
+        chatName: grant.chatName,
+      });
+      return;
+    }
+    try {
+      await this.sendWorkerCommand(chatId, { type: 'run_workbench_approved', grant });
+    } catch (err) {
+      this.logger.warn(`[工作台] 触发批准自动补跑失败 (${grant.chatName}): ${(err as Error).message}`, {
+        chatId,
+        chatName: grant.chatName,
+      });
+    }
+  }
+
+  private async executeWorkbenchTurnForChat(
+    chatId: string,
+    payload: Record<string, unknown>,
+  ): Promise<{
+    ok: boolean;
+    response: string;
+    deliverables: Array<{ displayName: string; relativePath: string }>;
+    blockedFiles: Array<{ displayName: string; reason: string }>;
+    model: string;
+    effort: EffortLevel;
+    remainingTurns: number;
+    durationSeconds: number;
+    error?: string;
+    chargeTurn: boolean;
+  }> {
+    const grant = this.workbench.getActiveValidGrant(chatId);
+    if (!grant) {
+      throw new Error('当前私聊工作台临时授权已失效或轮数已用尽');
+    }
+    const watchCfg = this.resolvedChats.get(chatId);
+    const chatName = watchCfg?.name || grant.chatName || chatId;
+    const wbCfg = this.config.getWorkbenchSettings();
+
+    const runCtx = await this.workbench.createRunContext(chatId, chatName, grant);
+    const originalNameMap = new Map<string, string>();
+    const inboxCopied: string[] = [];
+
+    try {
+      // 1. 将私聊附件安全复制到该私聊专属的 6h 工作台 /workspace/inbox/
+      const attachments = Array.isArray(payload.attachments)
+        ? (payload.attachments as Array<{ absolutePath?: string; filename?: string }>)
+        : [];
+      const chatSandboxRoot = ensureIsolatedSandboxDir(this.config.rootDir, chatId);
+      const inboxDir = path.join(runCtx.workspaceDir, 'inbox');
+
+      for (const att of attachments) {
+        if (!att?.absolutePath) continue;
+        try {
+          const verifiedSrc = assertRegularFileInSandbox(chatSandboxRoot, att.absolutePath);
+          fs.mkdirSync(inboxDir, { recursive: true, mode: 0o700 });
+          const rawName = (att.filename || path.basename(verifiedSrc)).replace(/[<>:"/\\|?*]/g, '_');
+          const safeName = rawName || `file_${Date.now()}`;
+          const destPath = path.join(inboxDir, safeName);
+          fs.copyFileSync(verifiedSrc, destPath);
+          originalNameMap.set(path.resolve(destPath), safeName);
+          inboxCopied.push(`inbox/${safeName}`);
+        } catch {
+          // 跳过非法或不存在的附件路径
+        }
+      }
+
+      sanitizeSandboxTree(runCtx.workspaceDir, { removeUnsafe: true });
+      const beforeSnapshot = snapshotWorkbenchWorkspace(runCtx.workspaceDir);
+
+      // 2. 构造工作台专属安全执行提示词
+      const userTaskPrompt = String(payload.prompt || '').trim();
+      const inboxNote =
+        inboxCopied.length > 0
+          ? `\n【本次已导入工作区的文件】\n${inboxCopied.map((p) => `- /workspace/${p}`).join('\n')}\n`
+          : '';
+      const existingFiles = this.workbench
+        .listSandboxFiles(chatId)
+        .slice(0, 30)
+        .map((f) => `- /workspace/${f.relativePath} (${(f.size / 1024).toFixed(1)} KB)`);
+      const existingNote =
+        existingFiles.length > 0
+          ? `\n【当前 6 小时工作区已有文件】\n${existingFiles.join('\n')}\n`
+          : '';
+
+      const workbenchPrompt = [
+        '【工作台安全与交付规则（宿主强制执行）】',
+        '1. 你正运行在管理员临时授权的独立工作台沙箱中，工作区目录为当前目录（/workspace）。',
+        '2. 如需执行 Python/Node/LibreOffice/Pandoc 等排版或文档处理命令，请调用 MCP 工具 `workbench_exec`。',
+        `3. 当前沙箱外网策略：${grant.allowNetwork ? '已开启受控公网代理（仅公网 80/443，严禁内网）' : '完全断网（仅使用预装工具链离线处理）'}。`,
+        '4. 请把所有中间脚本、临时文件、渲染预览图写入 `/tmp/` 或 `/workspace/_tmp/`；把需要自动回传给用户的最终交付文档（如 .docx/.pptx/.xlsx/.pdf/.md/.png 等）直接保存在 `/workspace/` 根目录或清晰子目录下（不要放在 `_tmp/` 或隐藏目录）。',
+        '5. 如果需要生成或排版 Word/PPT/PDF，完成后建议用 python 检查文档结构（或用 libreoffice/pdftoppm 在 /tmp 下做核验），确保格式整洁、中文字体正常、无报错。',
+        '6. 最终给用户的回复请简洁清晰，说明已完成的处理内容与交付文件名（宿主会自动将新建或修改的交付文件作为微信附件回传）。',
+        inboxNote,
+        existingNote,
+        '【本次私聊任务上下文与用户要求】',
+        userTaskPrompt,
+      ]
+        .filter(Boolean)
+        .join('\n');
+
+      // 3. 启动双层隔离工作台 agy 执行
+      const agyRes = await this.agy.runWorkbenchPrompt({
+        prompt: workbenchPrompt,
+        workspaceDir: runCtx.workspaceDir,
+        mcpSocketPath: runCtx.mcpSocketPath,
+        conversationId: grant.conversationId,
+        model: grant.model,
+        effort: grant.effort,
+        timeoutSeconds: wbCfg.turnTimeoutSeconds,
+        signal: runCtx.abortController.signal,
+      });
+
+      this.store.recordAgyUsage(
+        agyRes.usage.input_tokens,
+        agyRes.usage.output_tokens,
+        agyRes.usage.total_tokens,
+      );
+
+      // 4. 对比前后快照筛选安全交付文件并自动回传
+      sanitizeSandboxTree(runCtx.workspaceDir, { removeUnsafe: true });
+      const diff = diffWorkbenchDeliverables(runCtx.workspaceDir, beforeSnapshot, originalNameMap);
+
+      for (const blk of diff.blocked) {
+        this.recordSecurityAlert(
+          'active_attachment_blocked',
+          `[工作台] 已拦截不允许自动回传的文件: ${blk.displayName} (${blk.reason})`,
+          { chatId, chatName, detail: `path=${blk.relativePath}, mime=${blk.detectedMime}` },
+        );
+      }
+
+      const sentDeliverables: Array<{ displayName: string; relativePath: string }> = [];
+      for (const file of diff.allowed) {
+        try {
+          const verified = assertRegularFileInSandbox(runCtx.workspaceDir, file.absolutePath);
+          const check = validateOutboundAttachment(verified, file.displayName);
+          if (!check.allowed) continue;
+          // 如文件名需要展示友好名，复制到 _outbox 中转发送（不污染主工作区）
+          const outboxDir = path.join(runCtx.workspaceDir, '_outbox');
+          fs.mkdirSync(outboxDir, { recursive: true, mode: 0o700 });
+          const staged = path.join(outboxDir, file.displayName);
+          fs.copyFileSync(verified, staged);
+          await this.wx.sendFile(chatId, staged);
+          sentDeliverables.push({
+            displayName: file.displayName,
+            relativePath: file.relativePath,
+          });
+        } catch (err) {
+          this.logger.warn(`[工作台] 回传交付附件失败 (${file.displayName}): ${(err as Error).message}`, {
+            chatId,
+            chatName,
+          });
+        }
+      }
+
+      // 5. 仅在任务成功完成时扣减本轮授权次数（Q13）
+      const updatedGrant = this.workbench.consumeGrantTurn(chatId, grant.id, agyRes.conversationId);
+      const remainingTurns = updatedGrant ? Math.max(0, updatedGrant.maxTurns - updatedGrant.usedTurns) : 0;
+
+      this.workbench.recordAudit(
+        chatId,
+        chatName,
+        'run_finished',
+        `工作台本轮完成（耗时 ${agyRes.durationSeconds.toFixed(1)}s，自动回传 ${sentDeliverables.length} 个文件，剩余 ${remainingTurns} 轮）`,
+        {
+          ok: true,
+          detail: sentDeliverables.map((d) => d.displayName).join('、') || undefined,
+        },
+      );
+
+      return {
+        ok: true,
+        response: agyRes.response || (sentDeliverables.length > 0 ? '文件已经帮你处理好并发过去啦，请查收~' : '工作台任务已完成。'),
+        deliverables: sentDeliverables,
+        blockedFiles: diff.blocked.map((b) => ({ displayName: b.displayName, reason: b.reason })),
+        model: grant.model,
+        effort: grant.effort,
+        remainingTurns,
+        durationSeconds: agyRes.durationSeconds,
+        chargeTurn: true,
+      };
+    } catch (err) {
+      const errMsg = (err as Error).message;
+      this.workbench.recordAudit(
+        chatId,
+        chatName,
+        'run_finished',
+        `工作台执行异常（未扣减轮数）：${errMsg.slice(0, 180)}`,
+        { ok: false, detail: errMsg },
+      );
+      return {
+        ok: false,
+        response: '',
+        deliverables: [],
+        blockedFiles: [],
+        model: grant.model,
+        effort: grant.effort,
+        remainingTurns: Math.max(0, grant.maxTurns - grant.usedTurns),
+        durationSeconds: 0,
+        error: errMsg,
+        chargeTurn: false,
+      };
+    } finally {
+      await runCtx.cleanup();
+    }
   }
 }

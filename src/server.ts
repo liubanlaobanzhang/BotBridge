@@ -12,6 +12,7 @@ import {
   mergeClientSettingsUpdate,
   redactSettingsForClient,
 } from './securityUtils.js';
+import type { EffortLevel } from './types.js';
 import type { WxClient } from './wxClient.js';
 
 const MUTATING_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
@@ -804,6 +805,217 @@ export function createServer(
       });
     } catch (err) {
       res.status(400).json({ ok: false, error: (err as Error).message });
+    }
+  });
+
+  // ============================================================================
+  // 机器人工作台（Workbench）审批、临时提权、沙箱文件浏览与强停接口
+  // ============================================================================
+
+  app.get('/api/workbench/state', (_req: Request, res: Response) => {
+    res.json({
+      ok: true,
+      workbench: engine.getWorkbenchManager().getSnapshot(),
+      settings: safeSettings().workbench,
+    });
+  });
+
+  app.post('/api/workbench/requests/:id/approve', (req: Request, res: Response) => {
+    try {
+      const id = decodeURIComponent(String(req.params.id || ''));
+      const body = req.body || {};
+      const wbCfg = config.getWorkbenchSettings();
+      const model = typeof body.model === 'string' && body.model.trim() ? body.model.trim() : wbCfg.defaultModel;
+      const effort = (
+        typeof body.effort === 'string' && ['none', 'low', 'medium', 'high', 'xhigh', 'max'].includes(body.effort)
+          ? body.effort
+          : wbCfg.defaultEffort
+      ) as EffortLevel;
+      const durationMinutes = Number(body.durationMinutes) || wbCfg.defaultDurationMinutes;
+      const maxTurns = Number(body.maxTurns) || wbCfg.defaultMaxTurns;
+      const allowNetwork = Boolean(body.allowNetwork);
+
+      const result = engine.approveWorkbenchRequest(id, {
+        model,
+        effort,
+        durationMinutes,
+        maxTurns,
+        allowNetwork,
+      });
+      res.json({
+        ok: true,
+        ...result,
+        workbench: engine.getWorkbenchManager().getSnapshot(),
+        snapshot: engine.getSnapshot(),
+      });
+    } catch (err) {
+      res.status(400).json({ ok: false, error: (err as Error).message });
+    }
+  });
+
+  app.post('/api/workbench/requests/:id/reject', (req: Request, res: Response) => {
+    try {
+      const id = decodeURIComponent(String(req.params.id || ''));
+      const rejected = engine.getWorkbenchManager().rejectRequest(id, 'web_admin');
+      res.json({
+        ok: true,
+        rejected,
+        workbench: engine.getWorkbenchManager().getSnapshot(),
+        snapshot: engine.getSnapshot(),
+      });
+    } catch (err) {
+      res.status(400).json({ ok: false, error: (err as Error).message });
+    }
+  });
+
+  app.post('/api/workbench/grants/manual', (req: Request, res: Response) => {
+    try {
+      const body = req.body || {};
+      const chatId = String(body.chatId || '').trim();
+      if (!chatId) {
+        res.status(400).json({ ok: false, error: '请选择一个私聊会话' });
+        return;
+      }
+      const wbCfg = config.getWorkbenchSettings();
+      const model = typeof body.model === 'string' && body.model.trim() ? body.model.trim() : wbCfg.defaultModel;
+      const effort = (
+        typeof body.effort === 'string' && ['none', 'low', 'medium', 'high', 'xhigh', 'max'].includes(body.effort)
+          ? body.effort
+          : wbCfg.defaultEffort
+      ) as EffortLevel;
+      const durationMinutes = Number(body.durationMinutes) || wbCfg.defaultDurationMinutes;
+      const maxTurns = Number(body.maxTurns) || wbCfg.defaultMaxTurns;
+      const allowNetwork = Boolean(body.allowNetwork);
+      const triggerNow = Boolean(body.triggerNow);
+
+      const grant = engine.createManualWorkbenchGrant({
+        chatId,
+        model,
+        effort,
+        durationMinutes,
+        maxTurns,
+        allowNetwork,
+        triggerNow,
+      });
+      res.json({
+        ok: true,
+        grant,
+        workbench: engine.getWorkbenchManager().getSnapshot(),
+        snapshot: engine.getSnapshot(),
+      });
+    } catch (err) {
+      res.status(400).json({ ok: false, error: (err as Error).message });
+    }
+  });
+
+  app.post('/api/workbench/grants/:chatId/extend', (req: Request, res: Response) => {
+    try {
+      const chatId = decodeURIComponent(String(req.params.chatId || ''));
+      const body = req.body || {};
+      const extraMinutes = Number(body.extraMinutes) || 0;
+      const extraTurns = Number(body.extraTurns) || 0;
+      const grant = engine.getWorkbenchManager().extendGrant(chatId, extraMinutes, extraTurns);
+      res.json({
+        ok: true,
+        grant,
+        workbench: engine.getWorkbenchManager().getSnapshot(),
+      });
+    } catch (err) {
+      res.status(400).json({ ok: false, error: (err as Error).message });
+    }
+  });
+
+  app.post('/api/workbench/grants/:chatId/revoke', (req: Request, res: Response) => {
+    try {
+      const chatId = decodeURIComponent(String(req.params.chatId || ''));
+      const abortRunning = Boolean(req.body?.abortRunning);
+      const revoked = engine.getWorkbenchManager().revokeGrant(chatId, abortRunning);
+      res.json({
+        ok: true,
+        revoked,
+        workbench: engine.getWorkbenchManager().getSnapshot(),
+      });
+    } catch (err) {
+      res.status(400).json({ ok: false, error: (err as Error).message });
+    }
+  });
+
+  app.post('/api/workbench/runs/:chatId/abort', (req: Request, res: Response) => {
+    try {
+      const chatId = decodeURIComponent(String(req.params.chatId || ''));
+      const aborted = engine.getWorkbenchManager().abortActiveRun(chatId);
+      res.json({
+        ok: true,
+        aborted,
+        workbench: engine.getWorkbenchManager().getSnapshot(),
+      });
+    } catch (err) {
+      res.status(400).json({ ok: false, error: (err as Error).message });
+    }
+  });
+
+  app.get('/api/workbench/sandboxes/:chatId/files', (req: Request, res: Response) => {
+    try {
+      const chatId = decodeURIComponent(String(req.params.chatId || ''));
+      const files = engine.getWorkbenchManager().listSandboxFiles(chatId);
+      res.json({ ok: true, chatId, files });
+    } catch (err) {
+      res.status(400).json({ ok: false, error: (err as Error).message });
+    }
+  });
+
+  app.get('/api/workbench/sandboxes/:chatId/files/download', (req: Request, res: Response) => {
+    try {
+      const chatId = decodeURIComponent(String(req.params.chatId || ''));
+      const relPath = typeof req.query.path === 'string' ? req.query.path : '';
+      if (!relPath) {
+        res.status(400).json({ ok: false, error: '缺少 path 参数' });
+        return;
+      }
+      const { absolutePath, filename } = engine
+        .getWorkbenchManager()
+        .resolveSandboxFileForDownload(chatId, relPath);
+      res.download(absolutePath, filename);
+    } catch (err) {
+      res.status(400).json({ ok: false, error: (err as Error).message });
+    }
+  });
+
+  app.post('/api/workbench/sandboxes/:chatId/renew', (req: Request, res: Response) => {
+    try {
+      const chatId = decodeURIComponent(String(req.params.chatId || ''));
+      const hours = req.body?.hours !== undefined ? Number(req.body.hours) : undefined;
+      const sandbox = engine.getWorkbenchManager().renewSandbox(chatId, hours);
+      res.json({
+        ok: true,
+        sandbox,
+        workbench: engine.getWorkbenchManager().getSnapshot(),
+      });
+    } catch (err) {
+      res.status(400).json({ ok: false, error: (err as Error).message });
+    }
+  });
+
+  app.delete('/api/workbench/sandboxes/:chatId', (req: Request, res: Response) => {
+    try {
+      const chatId = decodeURIComponent(String(req.params.chatId || ''));
+      const cleared = engine.getWorkbenchManager().clearSandbox(chatId);
+      res.json({
+        ok: true,
+        cleared,
+        workbench: engine.getWorkbenchManager().getSnapshot(),
+      });
+    } catch (err) {
+      res.status(400).json({ ok: false, error: (err as Error).message });
+    }
+  });
+
+  app.post('/api/workbench/notify/test', async (_req: Request, res: Response) => {
+    try {
+      const results = await engine.getWorkbenchManager().testNotifications();
+      res.json({ ok: true, results });
+    } catch (err) {
+      res.status(500).json({ ok: false, error: (err as Error).message });
     }
   });
 

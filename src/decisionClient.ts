@@ -16,6 +16,8 @@ export interface DecisionEvalRequest {
   askWebSearch: boolean;
   askMemorize?: boolean;
   askSecondaryTtl?: boolean;
+  askWorkbench?: boolean;
+  askWorkbenchNetwork?: boolean;
   timeoutMs?: number;
   overrideApiKey?: string;
   overrideProxyUrl?: string;
@@ -24,6 +26,8 @@ export interface DecisionEvalRequest {
   overrideWebSearchThreshold?: number;
   overrideMemorizeThreshold?: number;
   overrideSecondaryMemorizeThreshold?: number;
+  overrideWorkbenchThreshold?: number;
+  overrideWorkbenchNetworkThreshold?: number;
   disableRetries?: boolean;
 }
 
@@ -39,6 +43,10 @@ export interface DecisionEvalResult {
   secondaryTtlProb?: number;
   secondaryTtlHours?: number;
   memorizeProb?: number;
+  needWorkbench?: boolean;
+  workbenchProb?: number;
+  workbenchNeedNetwork?: boolean;
+  workbenchNetworkProb?: number;
   durationMs: number;
   inputTokens?: number;
 }
@@ -147,6 +155,15 @@ export class GeminiDecisionClient {
         ),
       ),
     );
+    const wbCfg = this.config.getWorkbenchSettings();
+    const workbenchThreshold = Math.max(
+      0,
+      Math.min(1, Number(req.overrideWorkbenchThreshold ?? wbCfg.detectThreshold ?? 0.65)),
+    );
+    const workbenchNetworkThreshold = Math.max(
+      0,
+      Math.min(1, Number(req.overrideWorkbenchNetworkThreshold ?? wbCfg.networkRecommendThreshold ?? 0.6)),
+    );
     const timeoutMs = req.timeoutMs ?? 12000;
 
     const ai = this.getAiClient(apiKey);
@@ -225,6 +242,34 @@ export class GeminiDecisionClient {
             '涉及未来几天的计划、持续数日的阶段性进展/活动/项目背景、或几天内仍可能再次提及的重要近期信息，需要较长保留时间。',
           false_description:
             '仅在几小时或当天内有效的临时状态、即时动态/行程/琐事、或很快就会过时的短暂话题背景，只需短时保留。',
+        },
+      };
+    }
+
+    if (req.askWorkbench) {
+      questions.need_workbench = {
+        type: 'noul',
+        instructions:
+          '判断微信私聊中的用户请求，是否需要启动独立沙箱「工作台」（具备文档生成/排版脚本、办公文件处理、长文稿件制作等能力）来完成。',
+        criteria: {
+          true_description:
+            '用户明确要求处理、修改、排版、美化或转换办公文件（如 Word/docx、PPT/pptx、Excel/xlsx、PDF、Markdown 稿件），要求撰写并输出成文件/正式稿件/方案/报告/表格/PPT，或者发来文档附件要求加工整理。',
+          false_description:
+            '普通日常闲聊、情绪交流、简单问答、简短文案回复、看图聊天、或仅通过普通文字对话即可轻松满足的轻度咨询。',
+        },
+      };
+    }
+
+    if (req.askWorkbenchNetwork) {
+      questions.workbench_need_network = {
+        type: 'noul',
+        instructions:
+          '假设即将为该私聊任务启用沙箱工作台，判断沙箱内的脚本/命令在执行过程中是否需要访问外部公网（如抓取网页素材、下载外部公开资源或最新数据）。',
+        criteria: {
+          true_description:
+            '任务明确需要从公网下载图片/模板/资料、查询最新实时数据写入文档、或请求指定 URL 的外部网页内容作为稿件素材。',
+          false_description:
+            '任务仅基于用户已上传的本地附件与对话内容即可离线完成（如本地 Word/PPT 排版美化、数据整理、润色改稿、纯文稿撰写）。',
         },
       };
     }
@@ -308,6 +353,18 @@ export class GeminiDecisionClient {
     if (ttlAns && ttlAns.type === 'noul') {
       result.secondaryTtlProb = ttlAns.noul;
       result.secondaryTtlHours = computeSecondaryTtlHours(ttlAns.noul);
+    }
+
+    const wbAns = response.answers?.need_workbench;
+    if (wbAns && wbAns.type === 'noul') {
+      result.workbenchProb = wbAns.noul;
+      result.needWorkbench = wbAns.noul >= workbenchThreshold;
+    }
+
+    const wbNetAns = response.answers?.workbench_need_network;
+    if (wbNetAns && wbNetAns.type === 'noul') {
+      result.workbenchNetworkProb = wbNetAns.noul;
+      result.workbenchNeedNetwork = wbNetAns.noul >= workbenchNetworkThreshold;
     }
 
     return result;

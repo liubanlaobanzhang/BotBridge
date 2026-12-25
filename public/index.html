@@ -1707,6 +1707,77 @@
     }
     .wx-chat-item:last-child { border-bottom: none; }
 
+    .wb-banner {
+      border: 1px solid var(--accent-border);
+      background: var(--accent-soft);
+      border-radius: var(--radius);
+      padding: 12px 16px;
+      margin-bottom: 12px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+    .wb-req-card {
+      border: 1px solid var(--accent-border);
+      border-radius: var(--radius-md);
+      background: var(--panel-2);
+      padding: 14px;
+      margin-bottom: 12px;
+    }
+    .wb-req-controls {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+      gap: 10px;
+      margin-top: 12px;
+      align-items: end;
+    }
+    .wb-preset-row {
+      display: flex;
+      gap: 6px;
+      flex-wrap: wrap;
+      margin-top: 4px;
+    }
+    .wb-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: var(--text-xs);
+      border: 1px solid var(--border);
+      background: var(--panel);
+      color: var(--text);
+    }
+    .wb-pill.warn {
+      border-color: var(--red-border);
+      color: var(--red);
+    }
+    .wb-pill.accent {
+      border-color: var(--accent-border);
+      color: var(--accent);
+      background: var(--accent-soft);
+    }
+    .wb-file-list {
+      margin-top: 10px;
+      border: 1px solid var(--border);
+      border-radius: var(--radius-md);
+      background: var(--panel);
+      max-height: 240px;
+      overflow-y: auto;
+    }
+    .wb-file-row {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 10px;
+      padding: 8px 12px;
+      border-bottom: 1px solid var(--border);
+      font-size: var(--text-sm);
+    }
+    .wb-file-row:last-child { border-bottom: none; }
+
     .passkey-item {
       display: flex;
       justify-content: space-between;
@@ -2181,6 +2252,15 @@
   <main>
     <!-- 全局安全告警与待审批面板（有内容时置顶显示） -->
     <div class="global-banners">
+      <div id="workbench-alert-banner" class="wb-banner" role="region" aria-live="polite" aria-label="工作台授权提醒" style="display:none;">
+        <div>
+          <strong id="wb-banner-title" style="color:var(--accent);">工作台授权提醒</strong>
+          <div id="wb-banner-desc" class="subtext" style="margin-top:2px;"></div>
+        </div>
+        <div class="actions">
+          <button type="button" class="primary compact" data-switch-tab="workbench">前往工作台审批</button>
+        </div>
+      </div>
       <div id="alerts-card" class="alert-sheet" style="display:none;">
         <div class="sheet-header" style="margin-bottom:8px;">
           <div>
@@ -2196,6 +2276,7 @@
     <div class="tabs" role="tablist" aria-label="控制台主导航">
       <button type="button" class="tab active" role="tab" id="nav-overview" aria-selected="true" data-tab="overview">总览</button>
       <button type="button" class="tab" role="tab" id="nav-sessions" aria-selected="false" data-tab="sessions">监听会话 <span id="tab-sessions-count" class="tab-count">0</span></button>
+      <button type="button" class="tab" role="tab" id="nav-workbench" aria-selected="false" data-tab="workbench">工作台 <span id="tab-workbench-count" class="tab-count">0</span></button>
       <button type="button" class="tab" role="tab" id="nav-logs" aria-selected="false" data-tab="logs">实时日志</button>
       <button type="button" class="tab" role="tab" id="nav-memory" aria-selected="false" data-tab="memory">记忆与人设</button>
       <button type="button" class="tab" role="tab" id="nav-engine" aria-selected="false" data-tab="engine">引擎与策略</button>
@@ -2231,6 +2312,245 @@
           <button type="button" class="compact" data-switch-tab="logs">查看全部日志</button>
         </div>
         <div id="mini-logs" class="log-list" style="max-height:420px;"></div>
+      </div>
+    </section>
+
+    <!-- Tab: Workbench -->
+    <section id="tab-workbench" class="tab-pane" role="tabpanel" aria-labelledby="nav-workbench">
+      <div class="sheet">
+        <div class="sheet-header" style="margin-bottom:12px;">
+          <div>
+            <h2 class="sheet-title">待审批工作台授权队列</h2>
+            <div class="subtext">私聊触发文档排版/写稿识别后在此展示；可自定义模型、思考强度、临时提升时长、硬性轮数上限与受控外网开关，批准后自动补跑任务</div>
+          </div>
+          <div class="actions">
+            <button type="button" class="compact" id="btn-wb-refresh">刷新工作台状态</button>
+          </div>
+        </div>
+        <div id="wb-pending-list"></div>
+      </div>
+
+      <div class="sheet">
+        <div class="sheet-header" style="margin-bottom:12px;">
+          <div>
+            <h2 class="sheet-title">生效中授权窗口 & 运行中任务</h2>
+            <div class="subtext">时间与轮数任一先到自动降回普通聊天；运行中可随时一键强停（立即 SIGKILL 整个沙箱 PID 命名空间）</div>
+          </div>
+        </div>
+        <div id="wb-grants-list"></div>
+
+        <details style="margin-top:14px;">
+          <summary style="cursor:pointer;font-weight:600;font-size:var(--text-sm);color:var(--accent);">+ 手动为指定私聊主动开启工作台授权</summary>
+          <div class="wb-req-controls" style="margin-top:10px;padding:12px;border:1px solid var(--border);border-radius:var(--radius-md);background:var(--panel-2);">
+            <div>
+              <label class="subtext" for="wb-manual-chat">私聊会话</label>
+              <select id="wb-manual-chat"></select>
+            </div>
+            <div>
+              <label class="subtext" for="wb-manual-model">模型</label>
+              <select id="wb-manual-model"></select>
+            </div>
+            <div>
+              <label class="subtext" for="wb-manual-effort">思考强度</label>
+              <select id="wb-manual-effort">
+                <option value="low">low</option>
+                <option value="medium" selected>medium</option>
+                <option value="high">high</option>
+                <option value="xhigh">xhigh</option>
+                <option value="max">max</option>
+              </select>
+            </div>
+            <div>
+              <label class="subtext" for="wb-manual-minutes">临时提升时长（分钟）</label>
+              <input id="wb-manual-minutes" type="number" min="1" max="1440" value="30" />
+            </div>
+            <div>
+              <label class="subtext" for="wb-manual-turns">硬性最大轮数</label>
+              <input id="wb-manual-turns" type="number" min="1" max="50" value="5" />
+            </div>
+            <div class="check-row">
+              <input id="wb-manual-net" type="checkbox" />
+              <label for="wb-manual-net">允许受控外网</label>
+            </div>
+            <div class="check-row">
+              <input id="wb-manual-trigger" type="checkbox" />
+              <label for="wb-manual-trigger">立即执行当前上下文</label>
+            </div>
+            <div>
+              <button type="button" class="primary" id="btn-wb-manual-grant" style="width:100%;">主动授权</button>
+            </div>
+          </div>
+        </details>
+      </div>
+
+      <div class="sheet">
+        <div class="sheet-header" style="margin-bottom:12px;">
+          <div>
+            <h2 class="sheet-title">6 小时独立隔离沙箱文件管理</h2>
+            <div class="subtext">按私聊物理隔离，滑动保留 6 小时；到期瞬间若正忙会自动推迟并在对话结束后提示续期</div>
+          </div>
+        </div>
+        <div id="wb-sandboxes-list"></div>
+      </div>
+
+      <div class="sheet">
+        <div class="sheet-header" style="margin-bottom:12px;">
+          <div>
+            <h2 class="sheet-title">实时命令与外网安检审计流</h2>
+            <div class="subtext">记录每条沙箱内 pivot_root 命令执行结果、UDS 出站代理放行/拦截明细及授权生命周期</div>
+          </div>
+        </div>
+        <div id="wb-audit-list" class="log-list" style="max-height:320px;"></div>
+      </div>
+
+      <div class="sheet">
+        <div class="sheet-header" style="margin-bottom:12px;">
+          <div>
+            <h2 class="sheet-title">工作台参数、护栏与外部提醒推送</h2>
+            <div class="subtext">控制 gemini-decision-2 触发阈值、私聊附件合并等待、硬资源上限、外网策略及可选 Telegram / 方糖推送</div>
+          </div>
+          <div class="actions">
+            <button type="button" class="compact" id="btn-wb-test-notify">测试外推通知</button>
+            <button type="button" class="primary compact" id="btn-wb-save-settings">保存工作台设置</button>
+          </div>
+        </div>
+
+        <div class="form-grid" id="wb-settings-form">
+          <div class="check-row">
+            <input id="wb-cfg-enabled" type="checkbox" />
+            <label for="wb-cfg-enabled">启用私聊工作台能力</label>
+          </div>
+          <div class="check-row">
+            <input id="wb-cfg-admin-auto" type="checkbox" />
+            <label for="wb-cfg-admin-auto">管理员私聊免审直通（默认关闭）</label>
+          </div>
+          <div>
+            <div class="subtext">Decision-2 识别阈值 (0.05~0.99)</div>
+            <input id="wb-cfg-detect-th" type="number" step="0.01" min="0.05" max="0.99" />
+          </div>
+          <div>
+            <div class="subtext">Decision-2 外网建议阈值 (0.05~0.99)</div>
+            <input id="wb-cfg-net-th" type="number" step="0.01" min="0.05" max="0.99" />
+          </div>
+          <div>
+            <div class="subtext">私聊附件合并等待（毫秒，默认 3000）</div>
+            <input id="wb-cfg-attach-debounce" type="number" step="500" min="0" max="30000" />
+          </div>
+          <div>
+            <div class="subtext">审批预填默认模型</div>
+            <select id="wb-cfg-default-model"></select>
+          </div>
+          <div>
+            <div class="subtext">审批预填默认思考强度</div>
+            <select id="wb-cfg-default-effort">
+              <option value="low">low</option>
+              <option value="medium">medium</option>
+              <option value="high">high</option>
+              <option value="xhigh">xhigh</option>
+              <option value="max">max</option>
+            </select>
+          </div>
+          <div>
+            <div class="subtext">预填临时提升时长（分钟）</div>
+            <input id="wb-cfg-default-min" type="number" min="1" max="1440" />
+          </div>
+          <div>
+            <div class="subtext">预填硬性轮数上限</div>
+            <input id="wb-cfg-default-turns" type="number" min="1" max="50" />
+          </div>
+          <div>
+            <div class="subtext">待审申请过期时间（分钟）</div>
+            <input id="wb-cfg-pending-exp" type="number" min="1" max="240" />
+          </div>
+          <div>
+            <div class="subtext">沙箱滑动保留时长（小时，默认 6）</div>
+            <input id="wb-cfg-retention-h" type="number" step="0.5" min="0.5" max="72" />
+          </div>
+          <div>
+            <div class="subtext">忙碌到期后宽限续期（分钟）</div>
+            <input id="wb-cfg-grace-min" type="number" min="5" max="240" />
+          </div>
+          <div>
+            <div class="subtext">单轮任务超时（秒，默认 300）</div>
+            <input id="wb-cfg-turn-timeout" type="number" min="30" max="1200" />
+          </div>
+          <div>
+            <div class="subtext">单条沙箱命令超时（秒，默认 60）</div>
+            <input id="wb-cfg-cmd-timeout" type="number" min="5" max="300" />
+          </div>
+          <div>
+            <div class="subtext">沙箱内存硬上限（MB，默认 1024）</div>
+            <input id="wb-cfg-max-mem" type="number" min="128" max="4096" />
+          </div>
+          <div>
+            <div class="subtext">沙箱最大进程数（默认 64）</div>
+            <input id="wb-cfg-max-procs" type="number" min="8" max="256" />
+          </div>
+          <div>
+            <div class="subtext">单文件上限（MB，默认 50）</div>
+            <input id="wb-cfg-max-file" type="number" min="1" max="200" />
+          </div>
+          <div>
+            <div class="subtext">单私聊沙箱总容量上限（MB，默认 300）</div>
+            <input id="wb-cfg-max-sb" type="number" min="32" max="2048" />
+          </div>
+          <div>
+            <div class="subtext">受控外网放行模式</div>
+            <select id="wb-cfg-net-mode">
+              <option value="public_only">拦截一切内网/回环，放行公网 80/443</option>
+              <option value="allowlist">严格公网域名白名单模式</option>
+            </select>
+          </div>
+          <div style="grid-column:1 / -1;">
+            <div class="subtext">严格白名单域名（每行一个，如 pypi.org / files.pythonhosted.org）</div>
+            <textarea id="wb-cfg-domains" rows="3" placeholder="pypi.org&#10;files.pythonhosted.org"></textarea>
+          </div>
+          <div style="grid-column:1 / -1;">
+            <div class="subtext" style="margin-bottom:6px;">按私聊单独开关「允许触发工作台」</div>
+            <div id="wb-cfg-chat-toggles" style="display:flex;gap:12px;flex-wrap:wrap;"></div>
+          </div>
+        </div>
+
+        <hr style="border:none;border-top:1px solid var(--border);margin:16px 0;" />
+        <h3 class="card-title" style="margin-bottom:10px;">外部授权提醒推送（可选，仅提醒，审批仍强制在控制台完成）</h3>
+        <div class="form-grid">
+          <div class="check-row">
+            <input id="wb-notify-browser" type="checkbox" />
+            <label for="wb-notify-browser">开启浏览器桌面通知</label>
+          </div>
+          <div class="check-row">
+            <input id="wb-notify-sound" type="checkbox" />
+            <label for="wb-notify-sound">开启控制台提示音</label>
+          </div>
+          <div>
+            <div class="subtext">控制台公网链接（附加在外推提醒中，可留空自动推导）</div>
+            <input id="wb-notify-url" type="text" placeholder="https://hakimi.laobanzhang.de5.net:8443" />
+          </div>
+          <div class="check-row">
+            <input id="wb-notify-tg-enabled" type="checkbox" />
+            <label for="wb-notify-tg-enabled">启用 Telegram 机器人推送</label>
+          </div>
+          <div>
+            <div class="subtext">Telegram Bot Token（留空保持已配置密钥）</div>
+            <input id="wb-notify-tg-token" type="password" placeholder="123456:ABC-..." autocomplete="off" />
+          </div>
+          <div>
+            <div class="subtext">Telegram Chat ID</div>
+            <input id="wb-notify-tg-chat" type="text" placeholder="例如 123456789" />
+          </div>
+          <div>
+            <div class="subtext">Telegram 代理地址（可留空继承系统代理）</div>
+            <input id="wb-notify-tg-proxy" type="text" placeholder="http://127.0.0.1:7890" />
+          </div>
+          <div class="check-row">
+            <input id="wb-notify-sc-enabled" type="checkbox" />
+            <label for="wb-notify-sc-enabled">启用方糖（Server酱）推送</label>
+          </div>
+          <div>
+            <div class="subtext">方糖 SendKey（留空保持已配置密钥）</div>
+            <input id="wb-notify-sc-key" type="password" placeholder="SCT..." autocomplete="off" />
+          </div>
+        </div>
       </div>
     </section>
 
