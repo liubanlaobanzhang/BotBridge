@@ -47,6 +47,7 @@ interface RateBucket {
   resetAt: number;
   lockedUntil: number;
   strikes: number;
+  lastLockoutAt?: number;
 }
 
 const SESSION_COOKIE = 'bot_session';
@@ -129,10 +130,12 @@ export class AuthManager {
   private regChallenges = new Map<string, PendingChallenge>();
   private authChallenges = new Map<string, PendingChallenge>();
   private stepUpChallenges = new Map<string, PendingChallenge & { purpose: string }>();
-  // 账户级失败退避桶（不受伪造 IP 头绕过，F-04）
-  private accountBucket: RateBucket = { count: 0, resetAt: 0, lockedUntil: 0, strikes: 0 };
+  // 账户级失败退避桶（不受伪造 IP 头绕过，F-04；但对本机及已完整认证的可信 IP 豁免远程锁定滥用）
+  private accountBucket: RateBucket = { count: 0, resetAt: 0, lockedUntil: 0, strikes: 0, lastLockoutAt: 0 };
   // IP 级辅助桶（有界 Map，防止内存耗尽）
   private failedAttempts = new Map<string, RateBucket>();
+  // 曾完整通过认证（含 Passkey 2FA）的可信客户端 IP 缓存（7 天 TTL，最多 32 个）
+  private trustedClientIps = new Map<string, number>();
   private onLockoutCallback?: (info: { ip: string; lockSeconds: number; strikes: number }) => void;
 
   constructor(rootDir: string, config: ConfigManager) {
@@ -481,6 +484,57 @@ export class AuthManager {
     return this.verifySessionToken(token).valid;
   }
 
+  /**
+   * 公开登录端点（/api/auth/login、/api/auth/passkey/login/verify）防登录 CSRF 校验：
+   * - 首先强制 Host 白名单与 Origin/Referer 同源校验；
+   * - 若客户端已携带 bot_csrf Cookie，则强制校验 X-CSRF-Token 双提交；
+   * - 若既无 Origin 也无 Referer，则要求提供有效的 X-CSRF-Token。
+   */
+  isValidOriginOrCsrfForLogin(req: Request): { ok: boolean; reason?: string } {
+    const originCheck = this.isValidOriginForMutation(req);
+    if (!originCheck.ok) {
+      return originCheck;
+    }
+    const originHeader = typeof req.headers.origin === 'string' ? req.headers.origin.trim() : '';
+    const refererHeader = typeof req.headers.referer === 'string' ? req.headers.referer.trim() : '';
+    const cookies = parseCookies(req.headers.cookie);
+    const hasCsrfCookie = Boolean(cookies[CSRF_COOKIE]);
+
+    if (hasCsrfCookie && !this.validateCsrfToken(req)) {
+      return { ok: false, reason: '缺少或无效的 CSRF Token（X-CSRF-Token）' };
+    }
+    if (!originHeader && !refererHeader && !this.validateCsrfToken(req)) {
+      return { ok: false, reason: '登录请求缺少同源 Origin/Referer 或有效的 CSRF Token' };
+    }
+    return { ok: true };
+  }
+
+  private recordTrustedClientIp(ip: string): void {
+    const clean = (ip || '').trim();
+    if (!clean) return;
+    const now = Date.now();
+    for (const [k, exp] of this.trustedClientIps.entries()) {
+      if (exp <= now) this.trustedClientIps.delete(k);
+    }
+    if (this.trustedClientIps.size >= 32) {
+      const oldest = this.trustedClientIps.keys().next().value;
+      if (oldest) this.trustedClientIps.delete(oldest);
+    }
+    this.trustedClientIps.set(clean, now + 7 * 24 * 3600 * 1000);
+  }
+
+  private isTrustedClientIp(ip: string): boolean {
+    const clean = (ip || '').trim();
+    if (!clean) return false;
+    const exp = this.trustedClientIps.get(clean);
+    if (!exp) return false;
+    if (exp <= Date.now()) {
+      this.trustedClientIps.delete(clean);
+      return false;
+    }
+    return true;
+  }
+
   issueSessionCookie(res: Response, req: Request): { expiresAt: number; ttlSeconds: number; token: string } {
     const cfg = this.getAuthConfig();
     const { token, expiresAt } = this.signSessionToken(cfg.tokenTtlSeconds);
@@ -498,6 +552,7 @@ export class AuthManager {
     if (isHttps) parts.push('Secure');
     this.appendSetCookie(res, parts.join('; '));
     this.ensureCsrfCookie(req, res);
+    this.recordTrustedClientIp(this.getClientIp(req));
     return { expiresAt, ttlSeconds: cfg.tokenTtlSeconds, token };
   }
 
@@ -543,7 +598,10 @@ export class AuthManager {
     if (trimmed.length < 8) {
       throw new Error('密码长度至少需要 8 位');
     }
-    if (this.store.passwordHash && currentPassword !== undefined) {
+    if (this.store.passwordHash) {
+      if (typeof currentPassword !== 'string' || currentPassword.length === 0) {
+        throw new Error('已设置管理密码，修改密码必须提供当前密码');
+      }
       if (!verifyPassword(currentPassword, this.store.passwordHash)) {
         throw new Error('当前密码不正确');
       }
@@ -552,16 +610,26 @@ export class AuthManager {
     // 轮换 sessionSecret 使旧远程 token 全部失效，并重置登录锁定计数
     this.store.sessionSecret = crypto.randomBytes(32).toString('hex');
     this.store.revokedJtis = {};
-    this.accountBucket = { count: 0, resetAt: 0, lockedUntil: 0, strikes: 0 };
+    this.accountBucket = { count: 0, resetAt: 0, lockedUntil: 0, strikes: 0, lastLockoutAt: 0 };
     this.failedAttempts.clear();
     this.saveStore();
   }
 
-  private checkRateLimit(ip: string): void {
+  private checkRateLimit(ip: string, exemptAccountLockout = false): void {
     const now = Date.now();
 
-    // 1. 优先检查账户级退避锁定（防伪造 IP 绕过）
-    if (this.accountBucket.lockedUntil > now) {
+    // 若已超过 2 小时未再触发锁定，自动衰减账户级 strikes
+    if (
+      this.accountBucket.lockedUntil <= now &&
+      this.accountBucket.lastLockoutAt &&
+      now - this.accountBucket.lastLockoutAt > 2 * 3600 * 1000
+    ) {
+      this.accountBucket.strikes = 0;
+      this.accountBucket.lastLockoutAt = 0;
+    }
+
+    // 1. 优先检查账户级退避锁定（防伪造 IP 绕过；本机与已完整认证可信 IP 豁免防 DoS）
+    if (!exemptAccountLockout && this.accountBucket.lockedUntil > now) {
       const waitSec = Math.ceil((this.accountBucket.lockedUntil - now) / 1000);
       throw new Error(`账户密码错误次数过多，已触发安全锁定，请 ${waitSec} 秒后再试`);
     }
@@ -570,7 +638,7 @@ export class AuthManager {
       this.accountBucket.resetAt = 0;
     }
 
-    // 2. 辅助检查 IP 级锁定
+    // 2. 辅助检查 IP 级锁定（即使豁免账户锁，单一 IP 仍受限流保护）
     const rec = this.failedAttempts.get(ip);
     if (!rec) return;
     if (rec.lockedUntil > now) {
@@ -585,7 +653,7 @@ export class AuthManager {
   private recordFailure(ip: string): void {
     const now = Date.now();
 
-    // 1. 账户级计数 + 指数退避（5 次锁 5 分钟，后续翻倍，上限 60 分钟）
+    // 1. 账户级计数 + 指数退避（5 次锁 5 分钟，后续翻倍，上限 15 分钟降低未认证 DoS 影响）
     if (this.accountBucket.resetAt <= now) {
       this.accountBucket.count = 1;
       this.accountBucket.resetAt = now + 15 * 60 * 1000;
@@ -593,9 +661,10 @@ export class AuthManager {
       this.accountBucket.count += 1;
     }
     if (this.accountBucket.count >= 5) {
-      this.accountBucket.strikes = Math.min(this.accountBucket.strikes + 1, 5);
-      const lockSec = Math.min(3600, 300 * Math.pow(2, this.accountBucket.strikes - 1));
+      this.accountBucket.strikes = Math.min(this.accountBucket.strikes + 1, 3);
+      const lockSec = Math.min(900, 300 * Math.pow(2, this.accountBucket.strikes - 1));
       this.accountBucket.lockedUntil = now + lockSec * 1000;
+      this.accountBucket.lastLockoutAt = now;
       this.accountBucket.count = 0;
       this.onLockoutCallback?.({ ip, lockSeconds: lockSec, strikes: this.accountBucket.strikes });
     }
@@ -627,7 +696,7 @@ export class AuthManager {
   }
 
   private clearFailure(ip: string): void {
-    this.accountBucket = { count: 0, resetAt: 0, lockedUntil: 0, strikes: 0 };
+    this.accountBucket = { count: 0, resetAt: 0, lockedUntil: 0, strikes: 0, lastLockoutAt: 0 };
     this.failedAttempts.delete(ip);
   }
 
@@ -640,7 +709,8 @@ export class AuthManager {
     | { authenticated: false; requiresPasskey: true; ticket: string; options: unknown }
   > {
     const ip = this.getClientIp(req);
-    this.checkRateLimit(ip);
+    const exemptAccountLockout = this.isLocalRequest(req) || this.isTrustedClientIp(ip);
+    this.checkRateLimit(ip, exemptAccountLockout);
 
     if (!this.store.passwordHash) {
       throw new Error('尚未设置管理密码，请先从本机打开仪表盘设置密码');

@@ -417,7 +417,7 @@ export class BotEngine extends EventEmitter {
           break;
         }
 
-        // 若启用管理员免审且当前私聊对方为配置管理员，直接自动批准并补跑
+        // 管理员免审直通（R-08：强制断网 allowNetwork=false，绝不根据模型建议自动开启外网）
         const adminIds = this.config.getSettings().security?.adminIds;
         if (wbCfg.allowAdminAutoApprove && isConfiguredAdmin(senderId, adminIds)) {
           const grant = this.workbench.createManualGrant({
@@ -427,11 +427,11 @@ export class BotEngine extends EventEmitter {
             effort: wbCfg.defaultEffort,
             durationMinutes: wbCfg.defaultDurationMinutes,
             maxTurns: wbCfg.defaultMaxTurns,
-            allowNetwork: networkRecommended,
-            approvedBy: 'admin_auto',
+            allowNetwork: false,
+            approvedBy: 'admin_auto_no_passkey',
           });
-          this.logger.info(
-            `[工作台] 管理员私聊免审直通：已自动批准 ${chatName} (${grant.model}/${grant.effort})`,
+          this.logger.warn(
+            `[工作台] 管理员私聊免审直通（绕过 Passkey，已强制断网）：已自动批准 ${chatName} (${grant.model}/${grant.effort})`,
             { chatId, chatName },
           );
           void this.triggerApprovedWorkbenchRerun(chatId, grant);
@@ -851,7 +851,7 @@ export class BotEngine extends EventEmitter {
           break;
         }
 
-        // 若启用管理员免审且当前私聊对方为配置管理员，直接自动批准并补跑
+        // 管理员免审直通（R-08：强制断网 allowNetwork=false，绝不根据模型建议自动开启外网）
         const adminIds = this.config.getSettings().security?.adminIds;
         if (wbCfg.allowAdminAutoApprove && isConfiguredAdmin(senderId, adminIds)) {
           const grant = this.workbench.createManualGrant({
@@ -861,11 +861,11 @@ export class BotEngine extends EventEmitter {
             effort: wbCfg.defaultEffort,
             durationMinutes: wbCfg.defaultDurationMinutes,
             maxTurns: wbCfg.defaultMaxTurns,
-            allowNetwork: networkRecommended,
-            approvedBy: 'admin_auto',
+            allowNetwork: false,
+            approvedBy: 'admin_auto_no_passkey',
           });
-          this.logger.info(
-            `[工作台] 管理员私聊免审直通：已自动批准 ${chatName} (${grant.model}/${grant.effort})`,
+          this.logger.warn(
+            `[工作台] 管理员私聊免审直通（绕过 Passkey，已强制断网）：已自动批准 ${chatName} (${grant.model}/${grant.effort})`,
             { chatId, chatName },
           );
           void this.triggerApprovedWorkbenchRerun(chatId, grant);

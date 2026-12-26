@@ -326,6 +326,7 @@ export class DiaryMemoryStore {
       overrideTier?: MemoryTier;
       overrideWeight?: number;
       maxEntries?: number;
+      allowedScopes?: Iterable<string>;
     },
   ): { entry: MemoryEntry; candidate: PendingMemoryCandidate } {
     const list = this.loadPendingList();
@@ -334,7 +335,20 @@ export class DiaryMemoryStore {
       throw new Error(`未找到待审记忆候选: ${pendingId}`);
     }
     const cand = list[idx];
-    const targetScope = opts.overrideScope || cand.scope;
+    const targetScope = (opts.overrideScope || cand.scope).trim();
+    if (!targetScope || targetScope.toLowerCase() === 'global') {
+      throw new Error('禁止将自动提炼的待审记忆审批写入全局核心记忆 (global)');
+    }
+    if (opts.allowedScopes) {
+      const allowedSet = new Set<string>();
+      for (const s of opts.allowedScopes) {
+        const clean = String(s || '').trim();
+        if (clean && clean.toLowerCase() !== 'global') allowedSet.add(clean);
+      }
+      if (targetScope !== cand.scope && !allowedSet.has(targetScope)) {
+        throw new Error(`目标作用域 ${targetScope} 不在允许的监听会话范围内`);
+      }
+    }
     const targetLabel = opts.overrideScopeLabel || cand.scopeLabel;
     const targetTier: MemoryTier = opts.overrideTier || cand.tier || 'secondary';
 

@@ -92,6 +92,11 @@ export function createServer(
   });
 
   app.post('/api/auth/login', async (req: Request, res: Response) => {
+    const loginCheck = auth.isValidOriginOrCsrfForLogin(req);
+    if (!loginCheck.ok) {
+      res.status(403).json({ ok: false, error: loginCheck.reason || '登录请求被拒绝' });
+      return;
+    }
     try {
       const password = String(req.body?.password ?? '');
       const result = await auth.loginWithPassword(req, res, password);
@@ -102,6 +107,11 @@ export function createServer(
   });
 
   app.post('/api/auth/passkey/login/verify', async (req: Request, res: Response) => {
+    const loginCheck = auth.isValidOriginOrCsrfForLogin(req);
+    if (!loginCheck.ok) {
+      res.status(403).json({ ok: false, error: loginCheck.reason || '登录请求被拒绝' });
+      return;
+    }
     try {
       const ticket = String(req.body?.ticket ?? '');
       const assertion = req.body?.response;
@@ -690,6 +700,18 @@ export function createServer(
       const memCfg = config.getSettings().memory;
       const body = req.body || {};
       const targetScope = typeof body.scope === 'string' && body.scope.trim() ? body.scope.trim() : undefined;
+      if (targetScope && targetScope.toLowerCase() === 'global') {
+        res.status(400).json({ ok: false, error: '禁止将待审记忆审批写入全局核心记忆 (global)' });
+        return;
+      }
+      const allowedScopes = new Set<string>();
+      for (const c of config.getSettings().watchChats || []) {
+        if (c?.chatId && c.chatId.toLowerCase() !== 'global') allowedScopes.add(c.chatId);
+      }
+      const snap = engine.getSnapshot?.();
+      for (const c of snap?.watchChats || []) {
+        if (c?.chatId && c.chatId.toLowerCase() !== 'global') allowedScopes.add(c.chatId);
+      }
       const targetTier = body.tier === 'long_term' ? 'long_term' : body.tier === 'secondary' ? 'secondary' : undefined;
       const result = memStore.approvePendingCandidate(pendingId, {
         approvedBy: 'web_admin',
@@ -697,7 +719,8 @@ export function createServer(
         overrideScopeLabel: targetScope ? resolveMemoryScopeLabel(targetScope) : undefined,
         overrideTier: targetTier,
         overrideWeight: typeof body.weight === 'number' ? body.weight : undefined,
-        maxEntries: targetScope === 'global' ? memCfg?.maxGlobalEntries ?? 100 : memCfg?.maxEntriesPerChat ?? 100,
+        maxEntries: memCfg?.maxEntriesPerChat ?? 100,
+        allowedScopes,
       });
       res.json({
         ok: true,

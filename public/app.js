@@ -2401,8 +2401,12 @@ document.getElementById('btn-set-pwd').addEventListener('click', async () => {
   const currentPassword = document.getElementById('sec-cur-pwd').value;
   const newPassword = document.getElementById('sec-new-pwd').value;
   try {
+    if (authStatus?.passwordSet && !currentPassword) {
+      toast('修改密码请输入当前密码');
+      return;
+    }
     const body = { newPassword };
-    if (authStatus?.passwordSet && currentPassword) body.currentPassword = currentPassword;
+    if (authStatus?.passwordSet) body.currentPassword = currentPassword;
     const res = await fetch('/api/auth/password', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
