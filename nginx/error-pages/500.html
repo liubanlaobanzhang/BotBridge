@@ -1,0 +1,26 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="color-scheme" content="light dark" />
+  <title>500 服务内部异常 | Gemini 哈基米猫猫</title>
+  <link rel="icon" type="image/jpeg" href="/_nginx_err/logo.jpg" />
+  <link rel="stylesheet" href="/_nginx_err/err.css" />
+</head>
+<body>
+  <main class="err-card" role="main">
+    <div class="avatar-wrap"><img src="/_nginx_err/logo.jpg" alt="哈基米猫猫" /></div>
+    <div class="code-badge err">500</div>
+    <h1>控制台开了一点小差</h1>
+    <p class="desc">后端服务在处理请求时遇到了意外错误，请稍候重试或查看服务器运行日志。</p>
+    <div class="status-box" id="auto-retry-box">准备自动尝试重新连接...</div>
+    <div class="actions">
+      <button type="button" class="btn primary" id="btn-retry">立即重试</button>
+      <a class="btn" href="/">返回控制台</a>
+    </div>
+    <div class="foot">Gemini 哈基米猫猫 控制台 | HTTP 500 Internal Server Error</div>
+  </main>
+  <script src="/_nginx_err/err.js"></script>
+</body>
+</html>

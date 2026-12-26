@@ -1,0 +1,26 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="color-scheme" content="light dark" />
+  <title>503 服务暂时不可用 | Gemini 哈基米猫猫</title>
+  <link rel="icon" type="image/jpeg" href="/_nginx_err/logo.jpg" />
+  <link rel="stylesheet" href="/_nginx_err/err.css" />
+</head>
+<body>
+  <main class="err-card" role="main">
+    <div class="avatar-wrap"><img src="/_nginx_err/logo.jpg" alt="哈基米猫猫" /></div>
+    <div class="code-badge warn">503</div>
+    <h1>服务正在维护或切换中</h1>
+    <p class="desc">控制台当前暂时无法接受新请求，请等待数秒后自动重连。</p>
+    <div class="status-box" id="auto-retry-box">准备自动尝试重新连接...</div>
+    <div class="actions">
+      <button type="button" class="btn primary" id="btn-retry">立即重试</button>
+      <a class="btn" href="/">返回控制台</a>
+    </div>
+    <div class="foot">Gemini 哈基米猫猫 控制台 | HTTP 503 Service Unavailable</div>
+  </main>
+  <script src="/_nginx_err/err.js"></script>
+</body>
+</html>

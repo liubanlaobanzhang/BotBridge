@@ -1,0 +1,26 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="color-scheme" content="light dark" />
+  <title>502 网关暂不可达 | Gemini 哈基米猫猫</title>
+  <link rel="icon" type="image/jpeg" href="/_nginx_err/logo.jpg" />
+  <link rel="stylesheet" href="/_nginx_err/err.css" />
+</head>
+<body>
+  <main class="err-card" role="main">
+    <div class="avatar-wrap"><img src="/_nginx_err/logo.jpg" alt="哈基米猫猫" /></div>
+    <div class="code-badge warn">502</div>
+    <h1>猫猫正在重启打盹中</h1>
+    <p class="desc">反向代理暂时无法连接到控制台后端（可能是服务正在重启或 SSH 隧道重连中），通常几秒内就会恢复。</p>
+    <div class="status-box" id="auto-retry-box">准备自动尝试重新连接...</div>
+    <div class="actions">
+      <button type="button" class="btn primary" id="btn-retry">立即重试</button>
+      <a class="btn" href="/">返回控制台</a>
+    </div>
+    <div class="foot">Gemini 哈基米猫猫 控制台 | HTTP 502 Bad Gateway</div>
+  </main>
+  <script src="/_nginx_err/err.js"></script>
+</body>
+</html>

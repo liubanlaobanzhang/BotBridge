@@ -1,0 +1,26 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="color-scheme" content="light dark" />
+  <title>504 响应超时 | Gemini 哈基米猫猫</title>
+  <link rel="icon" type="image/jpeg" href="/_nginx_err/logo.jpg" />
+  <link rel="stylesheet" href="/_nginx_err/err.css" />
+</head>
+<body>
+  <main class="err-card" role="main">
+    <div class="avatar-wrap"><img src="/_nginx_err/logo.jpg" alt="哈基米猫猫" /></div>
+    <div class="code-badge warn">504</div>
+    <h1>等猫猫回复超时啦</h1>
+    <p class="desc">上游服务在规定时间内没有完成响应，可能是网络抖动或任务繁忙，请稍候重试。</p>
+    <div class="status-box" id="auto-retry-box">准备自动尝试重新连接...</div>
+    <div class="actions">
+      <button type="button" class="btn primary" id="btn-retry">立即重试</button>
+      <a class="btn" href="/">返回控制台</a>
+    </div>
+    <div class="foot">Gemini 哈基米猫猫 控制台 | HTTP 504 Gateway Timeout</div>
+  </main>
+  <script src="/_nginx_err/err.js"></script>
+</body>
+</html>
