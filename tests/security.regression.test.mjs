@@ -663,7 +663,7 @@ test('F-04/F-05/F-06/F-07/F-09: HTTP control plane security boundaries', async (
     assert.match(lockedRes.json.error, /锁定/);
 
     // Reset account lockout via setPassword for subsequent tests
-    auth.setPassword('SuperStrongTestPass!2026');
+    auth.setPassword('SuperStrongTestPass!2026', 'SuperStrongTestPass!2026');
 
     // --- F-04: Remote login with requirePasskey2FA=true and 0 passkeys MUST fail-closed ---
     const remoteNoPk = await httpRequest({

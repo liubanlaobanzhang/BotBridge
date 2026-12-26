@@ -22,7 +22,8 @@
   - `npm run start:prod`：`node dist/index.js`（线上 `supervisord` 托管）
   - `npm run test:security`：`node --test tests/security.regression.test.mjs`（15 项安全、R-01~R-08、密钥轮换同步与 Gemini Live 回归测试）
 - `node --test tests/workbench.security.test.mjs`（9 项工作台模型规范化、工具白名单、外网拦截、cwd 防穿越、交付文件 diff、系统提示词限长隔离、UDS token 鉴权、轨迹去重/上限与 V-01 禁止内置 `search_web` 测试）
-- `node --test tests/mention.utils.test.mjs` / `tests/wx.file_upload.test.mjs`：@ 提及与文件上传相关测试（合计 31 项）
+- `node --test tests/audit_2026_12_26.regression.test.mjs`（8 项 MiniMax M4 审计修复回归测试：记忆分层与动态 TTL、办公附件判定、Punycode 同形字、DNS fail-closed、外链大小写/尾点与裸 URL、可执行文件扩展/魔数与 AMR 放行、免审直通强制断网、登录 CSRF/Origin、改密校验旧密码、账户锁定 DoS 豁免、待审记忆审批作用域限制）
+- `node --test tests/mention.utils.test.mjs` / `tests/wx.file_upload.test.mjs`：@ 提及与文件上传相关测试（合计 39 项）
 
 ## 2. 模块结构（`src/`）
 
@@ -186,6 +187,21 @@ curl -sf http://127.0.0.1:3721/api/auth/status
 
 - 最近已提交：`f160164`（工作台初版上线）、`3b46d5c`（模型-思考强度规范化、Passkey 审批二次验证、CSS 与告警修复）。
 - 当前工作区与 `qwenpaw` 线上保持 SHA-256 一致（含本轮复审修复，尚未 `git commit`）：
+  - **MiniMax M4 审计修复（2026-12-27，基于 `sim/TEST_REPORT_2026-12-26.md`，已部署 `qwenpaw` 并重启生效、待 `git commit`）**：
+    - **已修复**：
+      - P0 记忆分层阈值：`src/decisionClient.ts` 将 `askMemorize` 拆分为正交的 `should_memorize_long_term` 与 `should_memorize`（新增 `classifyMemoryDecisionTier` 与 `longTermMemorizeProb`），并将 `askSecondaryTtl` 接入 `memoryWorker.ts`/`chatWorker.ts` 实时计算二级记忆动态 TTL（`computeSecondaryTtlHours(prob, maxHours)`）。
+      - P0 工作台辅助门槛误判：`src/chatWorker.ts` 收窄 `OFFICE_ATTACHMENT_EXTS`（移除 `.txt`/`.md`/`.csv`/`.rtf` 与 `mediaKind === 'file'` 兜底），`src/memoryWorker.ts` 移除 `officeAssistThreshold`（`-0.25`）并中立化附件提示，严格遵循 `detectThreshold`；`decisionClient.ts` 的 `need_workbench` 显式排除仅询问附件内容。
+      - 4.1 同形异义域名（`src/linkSafety.ts`）：新增 `detectSuspiciousPunycodeDomain`（`domainToUnicode` 解码 + 西里尔/希腊/变音符骨架折叠 + 混写与纯 ASCII 同形字拦截 + 品牌词归一化比对，兼容合法中文 IDN）。
+      - 4.3 & 4.12 可执行文件检测与图片通道拦截提示（`src/wxClient.ts`、`src/chatWorker.ts`）：扩展高危扩展名（`.mjs`/`.py`/`.svg`/`.html`/`.url`/`.iso`/`.docm` 等）、归一化尾随空格/点、补齐 Mach-O/ShellLink/UTF-8+UTF-16 BOM+shebang 头检测（豁免 `#!AMR` 语音头）；`downloadMedia` 对图片/表情包同步执行可执行头检测并在 `chatWorker.ts` 透传 `mediaBlockedExecutable` 替换为拦截提示文案。
+      - 4.4 账户级锁定防滥用（`src/authManager.ts`）：本机与曾完整通过认证（含 Passkey 2FA）的可信客户端 IP 豁免远程 `accountBucket` 锁定（仍受单 IP 限流）；账户锁上限降至 15 分钟并支持 2 小时空闲衰减 `strikes`。
+      - 4.6 链接清洗增强（`src/linkSafety.ts`）：grounding 前缀改为大小写不敏感并兼容主机尾点；`sanitizeOutboundGroundingLinks` 扩展至扫描所有非 grounding 的裸/Markdown HTTP(S) URL（安全链接原样保留）。
+      - 4.7 免审直通强制断网（`src/botEngine.ts`）：两处 `workbench_detected` 管理员免审分支对齐 R-08，强制 `allowNetwork: false`、`approvedBy: 'admin_auto_no_passkey'`。
+      - 4.8 改密校验旧密码（`src/authManager.ts`、`public/app.js`）：已设密码时省略或错误 `currentPassword` 均拒绝。
+      - 4.9 DNS 失败 fail-closed（`src/linkSafety.ts`）：解析超时/失败仅在命中 10 分钟正向缓存时放行，否则拒绝放行。
+      - 4.10 登录 CSRF/Origin 校验（`src/authManager.ts`、`src/server.ts`）：`POST /api/auth/login` 与 `POST /api/auth/passkey/login/verify` 接入 `isValidOriginOrCsrfForLogin`。
+      - 4.11 待审记忆审批 `overrideScope` 限制（`src/memoryStore.ts`、`src/server.ts`）：禁止审批写入 `global` 或未监听的任意 `scope`。
+    - **按用户明确要求不予修复**：4.2 沙箱文件列表/下载缺 Passkey 二次验证；4.5 敏感个人信息自动提炼（记忆提炼提示词）。
+    - **验证**：本地与 `qwenpaw` 远端 `npm run build` 均通过；`node --test tests/security.regression.test.mjs tests/workbench.security.test.mjs tests/mention.utils.test.mjs tests/wx.file_upload.test.mjs tests/audit_2026_12_26.regression.test.mjs` **39/39 通过**；`gemini-wechat` 已重启（`RUNNING`，4 个会话线程与记忆巡检线程均就绪），`GET http://127.0.0.1:3721/api/auth/status` 返回 HTTP 200（`ok: true`, `passwordSet: true`, `passkeyCount: 2`）。
   - **发布版本**：`0.1.0-rc.1`（`package.json` / `package-lock.json`），GitHub Release 标签 `v0.1.0-rc.1`（预发布）。
   - **聊天沙箱媒体权限修复（2026-12-26）**：修复 `setpriv(uid=1000)` 降权后热挂载 `agy` 无法读取新下载图片/表情包/附件（`stat /tmp/.agy-ns-jail/workspace/media/...: permission denied`）的问题——`wxClient.downloadMedia` 创建 `media/` 与落盘最终媒体文件后立即调用 `chownForSandboxUser`；`AgyHotSession.sendTurn` 每轮发送前与 `AgyFastReplyPool.runFastPrompt` 拷贝 `stageFiles` 后递归同步属主；`chownForSandboxUser` 增加属主比对避免重复 `chown` 系统调用；已同步 `qwenpaw`、远端 `npm run build` + 31/31 回归测试通过并重启生效。
   - **密钥轮换同步修复（2026-12-26）**：修复通过 Web UI `PUT /api/settings` 更新密钥时新 Key 仅写入 `settings.json` 而被 `data/.env.secrets` 旧 Key 覆盖导致 401 的问题（新增 `extractIncomingSecretUpdates` + `upsertExternalSecrets` 原子写入 `data/.env.secrets` `0600` 并清空 `settings.json` 明文字段；`TRACE_SECRET_RE` 增加 `AQ.` 前缀脱敏）；已同步 `qwenpaw` 并通过 30/30 回归测试，实测 `gemini-decision-2` 恢复 HTTP 200（`295ms`）。
@@ -199,3 +215,74 @@ curl -sf http://127.0.0.1:3721/api/auth/status
   - 调优 `src/decisionClient.ts` 提示词：`should_reply` 增强负面情绪安慰识别并在 `false_description` 显式豁免；修复 `secondary_ttl` 错别字与跨天/当日时间刻度语义冲突（注：`askSecondaryTtl` 当前无调用入口）
   - 新增记忆模块审批可选开关（已同步 `qwenpaw` 并重启生效，SHA-256 一致，待 `git commit`）：`POST /api/memory/approval-toggle`、`GET /api/memory/scopes` 返回 `requireApprovalForAutoExtract` / `allowGroupAutoMemory`、`mergeClientSettingsUpdate` 布尔规范化，以及前端待审队列一键 `审批：开/关` 按钮与记忆参数复选框（关闭审批后私聊普通事实直写本会话 `diary.md`，疑似指令风险内容仍强制待审，禁止自动写入 `global`）。
 - 历史遗留未提交文件（与工作台无关，请勿误混提交）：`src/wxClient.ts`、`tests/wx.file_upload.test.mjs`、`GEMINI_SECURITY_FIX_PROMPT.md`、`SECURITY_AUDIT_REPORT_2026-12-25.md`、`security-audit/`。
+
+---
+
+## 6. 本地模拟测试环境（`sim/`，2026-12-26 新增）
+
+> 用途：在**不接触真实微信**的前提下，用真实 `agy` + 真实 `gemini-decision-2` 回放多人群聊/私聊场景做产品测试与阈值评估。完整报告见 `sim/TEST_REPORT_2026-12-26.md`。
+
+### 6.1 目录结构
+
+| 路径 | 说明 |
+| --- | --- |
+| `sim/remote/` | 从 `qwenpaw` **只读**拉取的 `settings.json` 与 `prompts/*.md`（基线，勿改） |
+| `sim/mock/launcher.cs` | C# 启动器源码（C# 5，csc 编译）；**必须直接写 stdout 原始 UTF-8 字节流**，管道场景 `Console.OutputEncoding` 不生效会导致中文乱码 |
+| `sim/mock/wx-mock.mjs` | mock wx 逻辑；argv 经环境变量 `SIM_WX_ARGV`（JSON 数组）传入 |
+| `sim/bin/wx-mock.exe` | 编译产物（`WxClient` 用 `spawn(shell:false)`，必须是真 `.exe`） |
+| `sim/state/` | mock 状态：`messages.json`/`media.json`/`queue.jsonl`/`outbox.jsonl`/`calls.jsonl`/`cursor.txt`/`seq.json`/`members.json`/`chats.json`/`me.json` |
+| `sim/run/` | 隔离运行根（`dist/`+`public/`+`prompts/`+`settings.json`+`data/`+`sandboxes/`），端口 **3799** |
+| `sim/fixtures/` | 测试夹具：`blue.png`/`red.png`/`anim.gif`/`tone.wav`/`voice.amr`/`note.txt`/`sneaky.txt`/`evil.exe`/`evil.png` |
+| `sim/tools/*.mjs` | `setup`（生成运行根）、`reset-state`（覆盖重置状态+机器人 cursor/history）、`harness`（注入/读出站）、`scenario-batch{1,2a,3,4a,4b}`、`sample-thresholds`、`eval-thresholds`、`probe-*` |
+| `sim/tmp/` | 临时产物（场景结果 JSON、阈值采样、探针脚本） |
+
+### 6.2 启动与复现
+
+```powershell
+# 编译 mock wx（覆盖编译，无需删除）
+& 'C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe' /nologo /target:exe /out:sim\bin\wx-mock.exe sim\mock\launcher.cs
+
+# 生成运行根与夹具
+node sim/tools/setup.mjs
+node sim/tools/make-fixtures.mjs
+node sim/tools/make-media-fixtures.mjs
+
+# 启动（密钥仅走环境变量，不落盘；须用后台任务，Start-Process 会被父 shell 回收）
+$env:SIM_STATE_DIR="$PWD\sim\state"; $env:SIM_WX_SCRIPT="$PWD\sim\mock\wx-mock.mjs"
+$env:SIM_NODE=(Get-Command node).Source
+$env:GEMINI_DECISION_API_KEY='<key>'; $env:HTTPS_PROXY='http://127.0.0.1:7897'; $env:NO_PROXY='localhost,127.0.0.1,::1'
+node sim/run/dist/index.js
+```
+
+### 6.3 模拟环境与线上的偏离（仅 `sim/run/settings.json`）
+
+| 项 | 线上 | 模拟 | 原因 |
+| --- | --- | --- | --- |
+| `agy.isolateProcess` | `true` | `false` | Windows 无 `unshare`，命名空间隔离不可用 |
+| `wx.binPath` | `/usr/local/bin/wx` | `sim/bin/wx-mock.exe` | 不接触真实微信 |
+| `webUi.port` | 3721 | 3799 | 避免端口冲突 |
+| `watchChats` | 4 个真实会话 | 模拟群 + 老班长 + 朔九. | 测试夹具 |
+| `decision.proxyUrl` | `127.0.0.1:7890` | `127.0.0.1:7897` | 本地仅 7897 可达 |
+
+### 6.4 已知坑位（踩过的）
+
+1. **中文乱码**：C# 启动器在管道场景必须写原始 UTF-8 字节，否则 Node `setEncoding('utf-8')` 读到 GBK 重编码字节 → 机器人抱怨「乱码」、Decision 吃到乱码分数。
+2. **@ 夹具格式**：微信真实格式是 `@昵称` **后接** U+2005（不是 `@`+U+2005+昵称）。产品代码 `isMentioningSelf` 本身正确。
+3. **cursor 语义**：机器人把持久化 cursor 作为 `--after` 传给 mock，重置状态时必须同步重置 `sim/run/data/wx-cursor.txt`，否则新注入消息被全部跳过。
+4. **进程生命周期**：必须用后台任务启动 `node sim/run/dist/index.js`；`Start-Process` 启动的进程会随父 shell 退出被回收（表现为「agy 热进程已关闭」刷屏后进程消失）。
+5. **`--json` 是无值开关**：mock 解析 argv 时不能对它 `i++` 跳过下一个参数。
+
+### 6.5 本轮测试发现（待修复，详见报告）
+
+| 优先级 | 项 | 位置 |
+| --- | --- | --- |
+| P0 | 记忆分层阈值失效：近期计划（82.6~94.6%）全部落入长期记忆，`secondaryTtlHours` 形同虚设 | `src/decisionClient.ts:221-233`（`should_memorize` 的 true/false 描述未区分长期/二级） |
+| P0 | 工作台辅助门槛误判：带附件时门槛降到 `detectThreshold-0.25=0.40`，p=57.6% 即触发门控并本轮不回复 | `src/memoryWorker.ts:899-902` + `src/chatWorker.ts:3340-3342`（任何 `file` 都算办公附件） |
+| P1 | 沙箱文件列表/下载缺 Passkey 二次验证（同组 renew/DELETE 都有） | `src/server.ts:1079-1104` |
+| P1 | 群聊负面情绪被提炼为敏感个人信息（「被裁员」）进待审队列 | 记忆提炼提示词 |
+| P2 | 图片/表情包通道未透传 `blockedExecutable`，伪装 PE 被拦但无用户提示 | `src/chatWorker.ts:1410-1428` |
+| P2 | `askSecondaryTtl` 无调用入口，二级记忆 TTL 恒为固定值 | `src/decisionClient.ts:235` |
+| P2 | `detectExecutableFile` 未覆盖 `.py/.mjs/.cjs/.svg/.html/.url/.iso`/Mach-O/无 shebang 脚本（出站侧已拦） | `src/wxClient.ts:35-78` |
+| P3 | 语音**发送**能力不存在（全库仅 `sendText`/`sendFile`；入站语音识别正常） | — |
+
+**阈值评估结论（35 条真实样本）**：`periodicChimeIn.threshold=0.772`、`decision.chimeInThreshold=0.65`、`webSearchThreshold=0.48`、`networkRecommendThreshold=0.6` 均合理（提问 84~91% / 负面情绪 96~98% / 闲聊 <16% / 群友对话 <9% / 需联网 97.9~98.7%，区分度干净）；**仅记忆分层阈值（0.78/0.43）失效**。
