@@ -62,6 +62,7 @@ interface PendingBatchItem {
   mediaAbsolutePath?: string;
   mediaMimeType?: string;
   mediaFilename?: string;
+  mediaBlockedExecutable?: boolean;
   quotedMediaKind?: 'sticker' | 'image' | 'voice' | 'file';
   quotedMediaRelativePath?: string;
   quotedMediaAbsolutePath?: string;
@@ -83,16 +84,12 @@ const OFFICE_ATTACHMENT_EXTS = new Set([
   '.xlsx',
   '.xls',
   '.pdf',
-  '.rtf',
-  '.csv',
-  '.md',
-  '.txt',
   '.odt',
   '.odp',
   '.ods',
 ]);
 
-function isOfficeAttachmentName(filename?: string): boolean {
+export function isOfficeAttachmentName(filename?: string): boolean {
   if (!filename) return false;
   const ext = path.extname(filename.trim().toLowerCase());
   return OFFICE_ATTACHMENT_EXTS.has(ext);
@@ -644,9 +641,17 @@ class ChatWorkerRunner {
       const needMain =
         (item.message.type === 3 && mediaCfg?.enableImages !== false) ||
         (item.message.type === 47 && mediaCfg?.enableStickers !== false);
-      if (needMain && (!item.mediaAbsolutePath || !fs.existsSync(item.mediaAbsolutePath))) {
+      if (needMain && !item.mediaBlockedExecutable && (!item.mediaAbsolutePath || !fs.existsSync(item.mediaAbsolutePath))) {
         const mediaInfo = await this.prepareIncomingMedia(item.message, item.senderName);
-        if (mediaInfo && !mediaInfo.blockedExecutable) {
+        if (mediaInfo?.blockedExecutable) {
+          item.mediaBlockedExecutable = true;
+          item.mediaKind = undefined;
+          item.mediaRelativePath = undefined;
+          item.mediaAbsolutePath = undefined;
+          item.mediaMimeType = undefined;
+          item.mediaFilename = mediaInfo.filename;
+          item.formattedText = `[已拦截可执行文件附件${mediaInfo.filename ? `: ${mediaInfo.filename}` : ''}，严禁运行]`;
+        } else if (mediaInfo) {
           item.mediaKind = mediaInfo.kind;
           item.mediaRelativePath = mediaInfo.relativePath;
           item.mediaAbsolutePath = mediaInfo.absolutePath;
@@ -954,11 +959,20 @@ class ChatWorkerRunner {
 
       for (const item of batch) {
         if (
+          !item.mediaBlockedExecutable &&
           !item.mediaRelativePath &&
           (item.message.type === 47 || item.message.type === 3)
         ) {
           const mediaInfo = await this.prepareIncomingMedia(item.message, item.senderName);
-          if (mediaInfo && !mediaInfo.blockedExecutable) {
+          if (mediaInfo?.blockedExecutable) {
+            item.mediaBlockedExecutable = true;
+            item.mediaKind = undefined;
+            item.mediaRelativePath = undefined;
+            item.mediaAbsolutePath = undefined;
+            item.mediaMimeType = undefined;
+            item.mediaFilename = mediaInfo.filename;
+            item.formattedText = `[已拦截可执行文件附件${mediaInfo.filename ? `: ${mediaInfo.filename}` : ''}，严禁运行]`;
+          } else if (mediaInfo) {
             item.mediaKind = mediaInfo.kind;
             item.mediaRelativePath = mediaInfo.relativePath;
             item.mediaAbsolutePath = mediaInfo.absolutePath;
@@ -1399,6 +1413,7 @@ class ChatWorkerRunner {
     let mediaAbsolutePath: string | undefined;
     let mediaMimeType: string | undefined;
     let mediaFilename: string | undefined;
+    let mediaBlockedExecutable: boolean | undefined;
     let quotedMediaKind: 'sticker' | 'image' | 'voice' | 'file' | undefined;
     let quotedMediaRelativePath: string | undefined;
     let quotedMediaAbsolutePath: string | undefined;
@@ -1411,6 +1426,8 @@ class ChatWorkerRunner {
       const mediaInfo = await this.prepareIncomingMedia(msg, senderName);
       if (mediaInfo) {
         if (mediaInfo.blockedExecutable) {
+          mediaBlockedExecutable = true;
+          mediaFilename = mediaInfo.filename;
           formattedText = `[已拦截可执行文件附件${mediaInfo.filename ? `: ${mediaInfo.filename}` : ''}，严禁运行]`;
         } else {
           mediaKind = mediaInfo.kind;
@@ -1483,6 +1500,7 @@ class ChatWorkerRunner {
       mediaAbsolutePath,
       mediaMimeType,
       mediaFilename,
+      mediaBlockedExecutable,
       quotedMediaKind,
       quotedMediaRelativePath,
       quotedMediaAbsolutePath,
@@ -1599,13 +1617,21 @@ class ChatWorkerRunner {
     if (!downloaded) return null;
 
     if (downloaded.blockedExecutable) {
+      const kindLabel =
+        downloaded.kind === 'image'
+          ? '图片'
+          : downloaded.kind === 'sticker'
+            ? '表情包'
+            : downloaded.kind === 'voice'
+              ? '语音'
+              : '文件';
       this.emitSecurityAlert(
         'executable_blocked',
-        `已拦截可执行文件附件${downloaded.filename ? ` (${downloaded.filename})` : ''}：${downloaded.blockedReason || '严禁运行可执行文件'}`,
+        `已拦截可执行${kindLabel}附件${downloaded.filename ? ` (${downloaded.filename})` : ''}：${downloaded.blockedReason || '严禁运行可执行文件'}`,
         { senderName, detail: downloaded.blockedReason },
       );
       return {
-        kind: 'file',
+        kind: downloaded.kind,
         relativePath: '',
         absolutePath: '',
         contentType: downloaded.contentType,
@@ -1732,13 +1758,21 @@ class ChatWorkerRunner {
     if (!downloaded) return null;
 
     if (downloaded.blockedExecutable) {
+      const kindLabel =
+        downloaded.kind === 'image'
+          ? '图片'
+          : downloaded.kind === 'sticker'
+            ? '表情包'
+            : downloaded.kind === 'voice'
+              ? '语音'
+              : '文件';
       this.emitSecurityAlert(
         'executable_blocked',
-        `已拦截被引用消息中的可执行文件附件${downloaded.filename ? ` (${downloaded.filename})` : ''}：${downloaded.blockedReason || '严禁运行可执行文件'}`,
+        `已拦截被引用消息中的可执行${kindLabel}附件${downloaded.filename ? ` (${downloaded.filename})` : ''}：${downloaded.blockedReason || '严禁运行可执行文件'}`,
         { senderName, detail: downloaded.blockedReason },
       );
       return {
-        kind: 'file',
+        kind: downloaded.kind,
         relativePath: '',
         absolutePath: '',
         contentType: downloaded.contentType,
@@ -1993,10 +2027,14 @@ class ChatWorkerRunner {
           askChimeIn,
           askWebSearch,
           askMemorize,
+          askSecondaryTtl: askMemorize,
           overrideChimeInThreshold,
           overrideWebSearchThreshold,
           overrideMemorizeThreshold: askMemorize ? effMemTh.memorizeThreshold : undefined,
           overrideSecondaryMemorizeThreshold: askMemorize ? effMemTh.secondaryMemorizeThreshold : undefined,
+          overrideSecondaryMaxTtlHours: askMemorize
+            ? this.config.getSettings().memory?.secondaryTtlHours ?? 72
+            : undefined,
         });
         this.emitUsage('decision', {
           inputTokens: res.inputTokens ?? 0,
@@ -2014,14 +2052,24 @@ class ChatWorkerRunner {
             `联网概率 ${(res.webSearchProb * 100).toFixed(1)}% → ${res.needWebSearch ? '开启联网搜索' : '无需联网'}`,
           );
         }
-        if (askMemorize && res.memorizeProb !== undefined) {
+        if (askMemorize && (res.memorizeProb !== undefined || res.longTermMemorizeProb !== undefined)) {
+          const ltPct =
+            res.longTermMemorizeProb !== undefined
+              ? `${(res.longTermMemorizeProb * 100).toFixed(1)}%`
+              : '-';
+          const totalPct =
+            res.memorizeProb !== undefined ? `${(res.memorizeProb * 100).toFixed(1)}%` : '-';
+          const ttlNote =
+            res.memoryTier === 'secondary' && res.secondaryTtlHours
+              ? ` (TTL=${res.secondaryTtlHours}h)`
+              : '';
           const actionLabel =
             res.memoryTier === 'long_term'
               ? '后台归档长期记忆(diary.md)'
               : res.memoryTier === 'secondary'
-                ? '后台归档二级记忆'
+                ? `后台归档二级记忆${ttlNote}`
                 : '忽略';
-          parts.push(`记忆概率 ${(res.memorizeProb * 100).toFixed(1)}% → ${actionLabel}`);
+          parts.push(`记忆 长期 ${ltPct} / 总 ${totalPct} → ${actionLabel}`);
         }
         const tag =
           decisionMode === 'late_night_patrol'
@@ -2037,7 +2085,7 @@ class ChatWorkerRunner {
           res.shouldMemorize &&
           (res.memoryTier === 'long_term' || res.memoryTier === 'secondary')
         ) {
-          void this.extractAndSaveMemoryAsync(newItems, res.memoryTier);
+          void this.extractAndSaveMemoryAsync(newItems, res.memoryTier, undefined, res.secondaryTtlHours);
         }
 
         return {
@@ -2171,26 +2219,38 @@ class ChatWorkerRunner {
         askChimeIn: false,
         askWebSearch: false,
         askMemorize: true,
+        askSecondaryTtl: true,
         overrideMemorizeThreshold: effMemTh.memorizeThreshold,
         overrideSecondaryMemorizeThreshold: effMemTh.secondaryMemorizeThreshold,
+        overrideSecondaryMaxTtlHours: settings.memory?.secondaryTtlHours ?? 72,
       });
       this.emitUsage('decision', {
         inputTokens: res.inputTokens ?? 0,
         durationMs: res.durationMs,
       });
+      const ltPct =
+        res.longTermMemorizeProb !== undefined
+          ? `${(res.longTermMemorizeProb * 100).toFixed(1)}%`
+          : '-';
+      const totalPct =
+        res.memorizeProb !== undefined ? `${(res.memorizeProb * 100).toFixed(1)}%` : '-';
+      const ttlNote =
+        res.memoryTier === 'secondary' && res.secondaryTtlHours
+          ? ` (TTL=${res.secondaryTtlHours}h)`
+          : '';
       const actionLabel =
         res.memoryTier === 'long_term'
           ? '后台归档长期记忆(diary.md)'
           : res.memoryTier === 'secondary'
-            ? '后台归档二级记忆'
+            ? `后台归档二级记忆${ttlNote}`
             : '忽略';
       this.emitLog(
         'decision',
-        `[记忆评估 | ${res.model} | ${res.durationMs}ms] 记忆概率 ${((res.memorizeProb ?? 0) * 100).toFixed(1)}%${images.length > 0 ? ` | 附图 ${images.length} 张` : ''} → ${actionLabel}`,
+        `[记忆评估 | ${res.model} | ${res.durationMs}ms] 长期 ${ltPct} / 总 ${totalPct}${images.length > 0 ? ` | 附图 ${images.length} 张` : ''} → ${actionLabel}`,
         res,
       );
       if (res.shouldMemorize && (res.memoryTier === 'long_term' || res.memoryTier === 'secondary')) {
-        await this.extractAndSaveMemoryAsync(newItems, res.memoryTier, images);
+        await this.extractAndSaveMemoryAsync(newItems, res.memoryTier, images, res.secondaryTtlHours);
       }
     } catch (err) {
       this.emitLog('warn', `异步记忆评估失败: ${(err as Error).message}`);
@@ -2201,11 +2261,16 @@ class ChatWorkerRunner {
     newItems: PendingBatchItem[],
     tier: MemoryTier = 'long_term',
     preloadedImages?: AiStudioImageAttachment[],
+    dynamicSecondaryTtlHours?: number,
   ): Promise<void> {
     if (!this.isMemoryEnabled() || newItems.length === 0) return;
     const memCfg = this.config.getSettings().memory!;
     const isSecondary = tier === 'secondary';
     const defaultTtlHours = Math.max(1, Number(memCfg.secondaryTtlHours ?? 72));
+    const resolvedSecondaryTtlHours =
+      isSecondary && dynamicSecondaryTtlHours && dynamicSecondaryTtlHours > 0
+        ? Math.max(1, Math.round(dynamicSecondaryTtlHours))
+        : defaultTtlHours;
     const useAiStudio = memCfg.autoExtractProvider !== 'agy_only' && this.aiStudio.isReady();
     const images = preloadedImages ?? this.collectVisualAttachments(newItems);
     const imgIdxMap = new Map<string, number>();
@@ -2321,7 +2386,7 @@ class ChatWorkerRunner {
           chatType: this.chatCfg.type,
           content,
           tier,
-          defaultTtlHours,
+          defaultTtlHours: resolvedSecondaryTtlHours,
           requireApproval,
           allowGroupAuto,
           adminIds,
@@ -3337,8 +3402,6 @@ class ChatWorkerRunner {
       if (item.mediaFilename) {
         attachmentNames.push(item.mediaFilename);
         if (isOfficeAttachmentName(item.mediaFilename)) hasOfficeAttachment = true;
-      } else if (item.mediaKind === 'file') {
-        hasOfficeAttachment = true;
       }
       if (item.quotedMediaFilename) {
         attachmentNames.push(item.quotedMediaFilename);

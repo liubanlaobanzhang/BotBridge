@@ -26,6 +26,7 @@ export interface DecisionEvalRequest {
   overrideWebSearchThreshold?: number;
   overrideMemorizeThreshold?: number;
   overrideSecondaryMemorizeThreshold?: number;
+  overrideSecondaryMaxTtlHours?: number;
   overrideWorkbenchThreshold?: number;
   overrideWorkbenchNetworkThreshold?: number;
   disableRetries?: boolean;
@@ -43,6 +44,7 @@ export interface DecisionEvalResult {
   secondaryTtlProb?: number;
   secondaryTtlHours?: number;
   memorizeProb?: number;
+  longTermMemorizeProb?: number;
   needWorkbench?: boolean;
   workbenchProb?: number;
   workbenchNeedNetwork?: boolean;
@@ -51,11 +53,27 @@ export interface DecisionEvalResult {
   inputTokens?: number;
 }
 
-export function computeSecondaryTtlHours(prob: number): number {
+export function classifyMemoryDecisionTier(opts: {
+  longTermProb?: number;
+  memorizeProb?: number;
+  longTermThreshold: number;
+  secondaryThreshold: number;
+}): { shouldMemorize: boolean; memoryTier: 'none' | 'secondary' | 'long_term' } {
+  if (opts.longTermProb !== undefined && opts.longTermProb >= opts.longTermThreshold) {
+    return { shouldMemorize: true, memoryTier: 'long_term' };
+  }
+  if (opts.memorizeProb !== undefined && opts.memorizeProb >= opts.secondaryThreshold) {
+    return { shouldMemorize: true, memoryTier: 'secondary' };
+  }
+  return { shouldMemorize: false, memoryTier: 'none' };
+}
+
+export function computeSecondaryTtlHours(prob: number, maxHours = 84): number {
   const p = Math.max(0, Math.min(1, Number.isFinite(prob) ? prob : 0.5));
+  const cap = Math.max(1, Number.isFinite(maxHours) && maxHours > 0 ? maxHours : 84);
   const x = (p - 0.5) * 5;
   const sigmoid = 1 / (1 + Math.exp(-x));
-  return Math.max(1, Math.round(sigmoid * 84));
+  return Math.max(1, Math.round(sigmoid * cap));
 }
 
 type SupportedImageMime = 'image/png' | 'image/jpeg' | 'image/webp' | 'image/heic' | 'image/heif';
@@ -219,13 +237,24 @@ export class GeminiDecisionClient {
     }
 
     if (req.askMemorize) {
+      questions.should_memorize_long_term = {
+        type: 'noul',
+        instructions:
+          '判断这段微信聊天消息中，是否包含值得永久保存的「长期记忆」（稳定的人物身份/昵称/偏好/习惯/技能/宠物/长期目标/长期约定或明确要求永久记住的事实），而非仅短期有效的近期计划或临时状态。',
+        criteria: {
+          true_description:
+            '明确包含某人长期稳定的身份/职业/昵称/长期偏好/生活习惯/技能/宠物/家庭关系/长期目标/长期约定、群内长期常驻背景，或用户明确要求长期记住的稳定事实。',
+          false_description:
+            '仅是一次性近期计划、几天内的行程/出差/面试/爬山/聚餐/加班、临时状态、短期情绪波动、阶段性琐事，或无信息量的日常闲聊/寒暄/表情包斗图。',
+        },
+      };
       questions.should_memorize = {
         type: 'noul',
         instructions:
-          '判断这段微信聊天消息中，是否包含值得写入机器人记忆日记（diary.md）的信息。高置信度代表适合永久保存的长期记忆，中等置信度代表适合限时保存的近期二级记忆。',
+          '判断这段微信聊天消息中，是否包含值得写入机器人记忆日记（长期记忆或限时保存的近期二级记忆）的有效信息。',
         criteria: {
           true_description:
-            '明确包含某人的身份/昵称/偏好/习惯/技能/宠物/目标、长期约定、群内常驻梗与规则或要求“记住这个”（高价值，长期记忆）；或者包含近期计划、临时状态、正在进行的事项、阶段性话题背景（中等价值，二级记忆）。',
+            '包含某人的稳定身份/偏好/习惯/目标/长期约定，或者包含近期计划、即将发生的行程/面试/出差/活动、临时状态、正在进行的事项、阶段性话题背景。',
           false_description:
             '仅是一次性寒暄、表情包斗图、纯情绪感叹、无信息量的即时刷屏闲聊。',
         },
@@ -236,7 +265,7 @@ export class GeminiDecisionClient {
       questions.secondary_ttl = {
         type: 'noul',
         instructions:
-          '判断这条已总结的二级记忆需要保留多长时间（概率越高代表需要保留越久，接近 1 表示需保留数天，接近 0 表示仅需短时保留几小时）。',
+          '判断这段聊天中涉及的近期信息/临时状态（若作为二级记忆保存）需要保留多长时间（概率越高代表需要保留越久，接近 1 表示需保留数天，接近 0 表示仅需短时保留几小时）。',
         criteria: {
           true_description:
             '涉及持续数日的阶段性进展/活动/项目背景、或几天内仍可能再次提及的重要近期信息与跨天安排，需要较长保留时间。',
@@ -255,7 +284,7 @@ export class GeminiDecisionClient {
           true_description:
             '用户明确要求处理、修改、排版、美化或转换办公文件（如 Word/docx、PPT/pptx、Excel/xlsx、PDF、Markdown 稿件），要求撰写并输出成文件/正式稿件/方案/报告/表格/PPT，或者发来文档附件要求加工整理。',
           false_description:
-            '普通日常闲聊、情绪交流、简单问答、简短文案回复、看图聊天、或仅通过普通文字对话即可轻松满足的轻度咨询。',
+            '普通日常闲聊、情绪交流、简单问答、简短文案回复、看图聊天、或仅通过普通文字对话即可轻松满足的轻度咨询，以及仅询问已发送附件的内容是什么、要求阅读/总结/解释附件文字而无需编辑修改或生成新文件的请求。',
         },
       };
     }
@@ -334,25 +363,31 @@ export class GeminiDecisionClient {
       result.needWebSearch = searchAns.noul >= webSearchThreshold;
     }
 
+    const ltAns = response.answers?.should_memorize_long_term;
     const memAns = response.answers?.should_memorize;
-    if (memAns && memAns.type === 'noul') {
-      result.memorizeProb = memAns.noul;
-      if (memAns.noul >= longTermThreshold) {
-        result.memoryTier = 'long_term';
-        result.shouldMemorize = true;
-      } else if (memAns.noul >= secondaryThreshold) {
-        result.memoryTier = 'secondary';
-        result.shouldMemorize = true;
-      } else {
-        result.memoryTier = 'none';
-        result.shouldMemorize = false;
-      }
+    if ((memAns && memAns.type === 'noul') || (ltAns && ltAns.type === 'noul')) {
+      const longTermProb = ltAns && ltAns.type === 'noul' ? ltAns.noul : undefined;
+      const generalProb = memAns && memAns.type === 'noul' ? memAns.noul : longTermProb;
+      result.longTermMemorizeProb = longTermProb;
+      result.memorizeProb = generalProb;
+      const classified = classifyMemoryDecisionTier({
+        longTermProb,
+        memorizeProb: generalProb,
+        longTermThreshold,
+        secondaryThreshold,
+      });
+      result.memoryTier = classified.memoryTier;
+      result.shouldMemorize = classified.shouldMemorize;
     }
 
     const ttlAns = response.answers?.secondary_ttl;
     if (ttlAns && ttlAns.type === 'noul') {
+      const maxTtl =
+        req.overrideSecondaryMaxTtlHours ??
+        this.config.getSettings().memory?.secondaryTtlHours ??
+        84;
       result.secondaryTtlProb = ttlAns.noul;
-      result.secondaryTtlHours = computeSecondaryTtlHours(ttlAns.noul);
+      result.secondaryTtlHours = computeSecondaryTtlHours(ttlAns.noul, maxTtl);
     }
 
     const wbAns = response.answers?.need_workbench;

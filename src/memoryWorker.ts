@@ -278,24 +278,34 @@ class MemoryWorkerRunner {
             askChimeIn: false,
             askWebSearch: false,
             askMemorize: true,
+            askSecondaryTtl: true,
             overrideMemorizeThreshold: effMemTh.memorizeThreshold,
             overrideSecondaryMemorizeThreshold: effMemTh.secondaryMemorizeThreshold,
+            overrideSecondaryMaxTtlHours: memCfg.secondaryTtlHours ?? 72,
           });
           this.emitUsage('decision', {
             inputTokens: res.inputTokens ?? 0,
             durationMs: res.durationMs,
           });
 
+          const ltPct =
+            res.longTermMemorizeProb !== undefined
+              ? `${(res.longTermMemorizeProb * 100).toFixed(1)}%`
+              : '-';
           const pct = ((res.memorizeProb ?? 0) * 100).toFixed(1);
+          const ttlNote =
+            res.memoryTier === 'secondary' && res.secondaryTtlHours
+              ? ` (TTL=${res.secondaryTtlHours}h)`
+              : '';
           const actionLabel =
             res.memoryTier === 'long_term'
               ? '提炼写入长期记忆'
               : res.memoryTier === 'secondary'
-                ? '提炼写入二级记忆'
+                ? `提炼写入二级记忆${ttlNote}`
                 : '忽略';
           this.emitLog(
             'decision',
-            `[记忆巡检线程 #${threadId} | ${res.model} | ${res.durationMs}ms] 近 ${intervalSec}s 共 ${windowRecords.length} 条记录 | 记忆概率 ${pct}% → ${actionLabel}`,
+            `[记忆巡检线程 #${threadId} | ${res.model} | ${res.durationMs}ms] 近 ${intervalSec}s 共 ${windowRecords.length} 条记录 | 长期 ${ltPct} / 总记忆 ${pct}% → ${actionLabel}`,
             { chatId: chat.chatId, chatName: chat.name, detail: res },
           );
 
@@ -308,6 +318,7 @@ class MemoryWorkerRunner {
               windowRecords,
               intervalSec,
               res.memoryTier,
+              res.secondaryTtlHours,
             );
           }
         } catch (err) {
@@ -350,12 +361,17 @@ class MemoryWorkerRunner {
     windowRecords: HistoryRecord[],
     intervalSec: number,
     tier: MemoryTier = 'long_term',
+    dynamicSecondaryTtlHours?: number,
   ): Promise<void> {
     const memCfg = this.config.getSettings().memory;
     if (!memCfg || memCfg.enabled !== true || windowRecords.length === 0) return;
 
     const isSecondary = tier === 'secondary';
     const defaultTtlHours = Math.max(1, Number(memCfg.secondaryTtlHours ?? 72));
+    const resolvedSecondaryTtlHours =
+      isSecondary && dynamicSecondaryTtlHours && dynamicSecondaryTtlHours > 0
+        ? Math.max(1, Math.round(dynamicSecondaryTtlHours))
+        : defaultTtlHours;
     const myNick = this.me?.nickname || '哈基米猫猫';
     const useAiStudio = memCfg.autoExtractProvider !== 'agy_only' && this.aiStudio.isReady();
     const extractImages: AiStudioImageAttachment[] = [];
@@ -479,7 +495,7 @@ class MemoryWorkerRunner {
           chatType: chat.type,
           content,
           tier,
-          defaultTtlHours,
+          defaultTtlHours: resolvedSecondaryTtlHours,
           requireApproval,
           allowGroupAuto,
           adminIds,
@@ -862,7 +878,7 @@ class MemoryWorkerRunner {
       const contextText = [
         `会话类型：微信私聊「${chatName}」`,
         hasOfficeAttachment
-          ? `强信号提示：用户刚刚发送或附带了办公/文档类附件（${attachmentNames.join('、') || '文档附件'}）。`
+          ? `上下文附带办公文档附件（${attachmentNames.join('、') || '文档附件'}）。注意：若用户仅询问附件内容、要求阅读理解或口头摘要，则无需工作台；仅当要求编辑/排版/转换/生成文档文件时才需要。`
           : '',
         '最近私聊上下文：',
         ...recentLines,
@@ -895,11 +911,8 @@ class MemoryWorkerRunner {
           workbenchNetworkProb = evalRes.workbenchNetworkProb ?? 0;
           workbenchNeedNetwork = Boolean(evalRes.workbenchNeedNetwork);
 
-          // 混合判定：达到常规阈值，或携带办公文档附件且意图置信度不低于辅助门槛
-          const officeAssistThreshold = Math.max(0.25, wbCfg.detectThreshold - 0.25);
-          needWorkbench =
-            Boolean(evalRes.needWorkbench) ||
-            (hasOfficeAttachment && workbenchProb >= officeAssistThreshold);
+          // 严格遵循检测阈值，避免仅附带文件询问内容时被低辅助门槛误判阻断普通回复
+          needWorkbench = Boolean(evalRes.needWorkbench);
 
           this.emitLog(
             'decision',
