@@ -477,6 +477,20 @@ export class WxClient {
     return this.execWxJson<unknown>(args, (waitSec + 30) * 1000);
   }
 
+  async sendVoice(
+    threadId: string,
+    filePath: string,
+    options?: { quoteMessageId?: string },
+  ): Promise<unknown> {
+    const wx = this.config.getSettings().wx;
+    const waitSec = Math.max(60, wx.sendWaitSeconds || 30);
+    const args = ['messages', 'send', threadId, '--voice', filePath, '--wait', String(waitSec)];
+    if (options?.quoteMessageId) {
+      args.push('--quote-message-id', options.quoteMessageId);
+    }
+    return this.execWxJson<unknown>(args, (waitSec + 30) * 1000);
+  }
+
   async listSavedStickers(): Promise<Array<Record<string, unknown>>> {
     const res = await this.execWxJson<{ items?: Array<Record<string, unknown>> }>(
       ['stickers', 'list'],

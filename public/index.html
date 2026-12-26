@@ -3094,7 +3094,7 @@
           <button type="button" class="anchor-link active" aria-current="page" data-anchor-target="sec-eng-agy">AGY 主引擎</button>
           <button type="button" class="anchor-link" data-anchor-target="sec-eng-decision">Gemini Decision</button>
           <button type="button" class="anchor-link" data-anchor-target="sec-eng-aistudio">AI Studio API</button>
-          <button type="button" class="anchor-link" data-anchor-target="sec-eng-live">Gemini Live (预留)</button>
+          <button type="button" class="anchor-link" data-anchor-target="sec-eng-live">Gemini Live 与语音</button>
           <button type="button" class="anchor-link" data-anchor-target="sec-eng-dsh">dsh-tui 替班</button>
           <button type="button" class="anchor-link" data-anchor-target="sec-eng-context">上下文与巡检</button>
           <button type="button" class="anchor-link" data-anchor-target="sec-eng-concurrency">并发调度</button>
@@ -3343,6 +3343,45 @@
             <div style="grid-column:span 2;">
               <div class="subtext" style="margin-bottom:4px;">独立代理地址（留空自动复用 AI Studio / Decision 配置）</div>
               <input id="live-proxy" type="text" placeholder="留空则复用上方 AI Studio / Decision 的代理地址" />
+            </div>
+          </div>
+        </div>
+        <div class="card" style="margin-top:16px;">
+          <div class="card-header">
+            <div>
+              <h3 class="card-title">微信语音消息回复 (voiceReply)</h3>
+              <div class="subtext">仅在收到语音消息或用户明确要求发语音时触发，日常文字聊天绝不主动发语音；超长或合成失败自动回退文字</div>
+            </div>
+            <button type="button" class="primary" id="btn-vr-save">保存语音回复配置</button>
+          </div>
+          <div class="form-grid">
+            <div class="check-row"><input id="vr-enabled" type="checkbox" /><label for="vr-enabled">启用微信语音条回复</label></div>
+            <div class="check-row"><input id="vr-send-transcript" type="checkbox" /><label for="vr-send-transcript">发完语音后同时附带文字稿</label></div>
+            <div>
+              <div class="subtext" style="margin-bottom:4px;">语音合成引擎 (provider)</div>
+              <select id="vr-provider">
+                <option value="gemini_live">Gemini Live (gemini-live-1 文本转音频流，保活省 RPD)</option>
+                <option value="gemini_tts">Gemini 3.8 TTS (直出 WAV，防改词)</option>
+              </select>
+            </div>
+            <div>
+              <div class="subtext" style="margin-bottom:4px;">TTS 模型 (ttsModel)</div>
+              <select id="vr-tts-model">
+                <option value="gemini-3.8-flash-lite-tts">gemini-3.8-flash-lite-tts (推荐)</option>
+                <option value="gemini-3.8-flash-tts">gemini-3.8-flash-tts (高质量)</option>
+              </select>
+            </div>
+            <div><div class="subtext" style="margin-bottom:4px;">TTS 音色 (ttsVoice)</div><input id="vr-tts-voice" type="text" value="Kore" /></div>
+            <div><div class="subtext" style="margin-bottom:4px;">最大字数上限 (maxChars，超长回退文字)</div><input id="vr-max-chars" type="number" min="20" max="600" value="180" /></div>
+            <div><div class="subtext" style="margin-bottom:4px;">Live 会话保活分钟 (keepAliveMinutes)</div><input id="vr-keepalive" type="number" min="1" max="55" value="30" /></div>
+            <div style="grid-column:span 2;"><div class="subtext" style="margin-bottom:4px;">TTS 语气风格说明 (ttsStyle)</div><input id="vr-tts-style" type="text" value="自然亲切、轻松活泼的中文女声，语速适中" /></div>
+          </div>
+          <div class="quota-box" style="margin-top:14px;">
+            <div style="font-weight:600;font-size:13px;margin-bottom:8px;">测试发送语音条</div>
+            <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center;">
+              <select id="vr-test-chat" style="max-width:240px;"></select>
+              <input id="vr-test-text" type="text" value="你好呀，这是猫猫发来的语音测试！" style="flex:1;min-width:220px;" />
+              <button type="button" class="primary compact" id="btn-vr-test-send">合成并发送</button>
             </div>
           </div>
         </div>

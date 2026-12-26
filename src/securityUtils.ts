@@ -1877,5 +1877,42 @@ export function mergeClientSettingsUpdate(current: Settings, incomingRaw: unknow
     };
   }
 
+  if (incoming.voiceReply && typeof incoming.voiceReply === 'object') {
+    const vr = incoming.voiceReply as Record<string, unknown>;
+    const curVr = next.voiceReply || {
+      enabled: false,
+      provider: 'gemini_live' as const,
+      ttsModel: 'gemini-3.8-flash-lite-tts' as const,
+      ttsVoice: 'Kore',
+      ttsStyle: '自然亲切、轻松活泼的中文女声，语速适中',
+      maxChars: 180,
+      sendTranscriptText: false,
+      keepAliveMinutes: 30,
+    };
+    next.voiceReply = {
+      enabled: typeof vr.enabled === 'boolean' ? vr.enabled : curVr.enabled,
+      provider:
+        vr.provider === 'gemini_live' || vr.provider === 'gemini_tts'
+          ? vr.provider
+          : curVr.provider,
+      ttsModel:
+        vr.ttsModel === 'gemini-3.8-flash-lite-tts' || vr.ttsModel === 'gemini-3.8-flash-tts'
+          ? vr.ttsModel
+          : curVr.ttsModel,
+      ttsVoice: typeof vr.ttsVoice === 'string' && vr.ttsVoice.trim() ? vr.ttsVoice.trim().slice(0, 64) : curVr.ttsVoice,
+      ttsStyle: typeof vr.ttsStyle === 'string' ? vr.ttsStyle.trim().slice(0, 200) : curVr.ttsStyle,
+      maxChars:
+        typeof vr.maxChars === 'number' && Number.isFinite(vr.maxChars)
+          ? Math.max(20, Math.min(600, Math.floor(vr.maxChars)))
+          : curVr.maxChars,
+      sendTranscriptText:
+        typeof vr.sendTranscriptText === 'boolean' ? vr.sendTranscriptText : curVr.sendTranscriptText,
+      keepAliveMinutes:
+        typeof vr.keepAliveMinutes === 'number' && Number.isFinite(vr.keepAliveMinutes)
+          ? Math.max(1, Math.min(55, Math.floor(vr.keepAliveMinutes)))
+          : curVr.keepAliveMinutes,
+    };
+  }
+
   return next;
 }

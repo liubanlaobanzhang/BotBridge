@@ -24,6 +24,7 @@ import { IdentityStore } from './identityStore.js';
 import { sanitizeOutboundGroundingLinks } from './linkSafety.js';
 import { DiaryMemoryStore, evaluateAutoMemoryPolicy, isConfiguredAdmin } from './memoryStore.js';
 import { extractStickerTokens, StickerStore } from './stickerStore.js';
+import { sanitizeTextForSpeech, shouldReplyWithVoice } from './voiceTtsClient.js';
 import {
   assertRegularFileInSandbox,
   detectInstructionLikeMemory,
@@ -3181,21 +3182,58 @@ class ChatWorkerRunner {
 
     try {
       if (replyText) {
-        await this.callHost('send_wx_text', {
-          threadId: this.chatCfg.chatId,
-          text: replyText,
-          quoteMessageId: options.quoteMessageId,
-        });
+        const vrCfg = this.config.getSettings().voiceReply;
+        const speechText = sanitizeTextForSpeech(replyText);
+        const useVoice = shouldReplyWithVoice(
+          batch,
+          speechText,
+          vrCfg,
+          this.chatCfg.voiceReplyEnabled,
+        );
+        let voiceSent = false;
+        if (useVoice) {
+          try {
+            const vRes = (await this.callHost('send_wx_voice', {
+              threadId: this.chatCfg.chatId,
+              text: speechText,
+              quoteMessageId: options.quoteMessageId,
+            })) as { provider?: string; durationMs?: number; bytes?: number } | null;
+            voiceSent = true;
+            this.appendHistory({
+              id: `out-voice-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+              chatId: this.chatCfg.chatId,
+              senderId: this.me?.username || 'self',
+              senderName: this.me?.nickname || '猫猫',
+              direction: 'outgoing',
+              text: `[已发送语音条] ${speechText}`,
+              timestamp: Date.now(),
+            });
+            this.emitLog(
+              'message',
+              `[语音回复:${vRes?.provider || vrCfg?.provider || 'gemini_live'}] (${vRes?.durationMs ?? 0}ms, ${Math.round((vRes?.bytes ?? 0) / 1024)}KB) ${speechText}`,
+            );
+          } catch (voiceErr) {
+            this.emitLog('warn', `语音合成/发送失败，已自动降级回退文字: ${(voiceErr as Error).message}`);
+          }
+        }
 
-        this.appendHistory({
-          id: `out-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
-          chatId: this.chatCfg.chatId,
-          senderId: this.me?.username || 'self',
-          senderName: this.me?.nickname || '猫猫',
-          direction: 'outgoing',
-          text: replyText,
-          timestamp: Date.now(),
-        });
+        if (!voiceSent || vrCfg?.sendTranscriptText === true) {
+          await this.callHost('send_wx_text', {
+            threadId: this.chatCfg.chatId,
+            text: replyText,
+            quoteMessageId: !voiceSent ? options.quoteMessageId : undefined,
+          });
+
+          this.appendHistory({
+            id: `out-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+            chatId: this.chatCfg.chatId,
+            senderId: this.me?.username || 'self',
+            senderName: this.me?.nickname || '猫猫',
+            direction: 'outgoing',
+            text: replyText,
+            timestamp: Date.now(),
+          });
+        }
       }
 
       if (stickerIdsToSend.length > 0) {

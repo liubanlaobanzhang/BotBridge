@@ -13,6 +13,12 @@ import {
   extractStickerTokens,
   StickerStore,
 } from '../dist/stickerStore.js';
+import {
+  buildWavFromPcm24kMono,
+  detectExplicitVoiceRequest,
+  sanitizeTextForSpeech,
+  shouldReplyWithVoice,
+} from '../dist/voiceTtsClient.js';
 
 function makeTempProject() {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gw-panel-test-'));
@@ -250,4 +256,37 @@ test('StickerStore persists entries, updates metadata, and detects image magic b
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
+});
+
+test('VoiceTtsClient helpers build valid WAV header and enforce strict trigger policy', () => {
+  const pcm = Buffer.alloc(4800, 1);
+  const wav = buildWavFromPcm24kMono(pcm);
+  assert.equal(wav.length, 44 + pcm.length);
+  assert.equal(wav.toString('ascii', 0, 4), 'RIFF');
+  assert.equal(wav.toString('ascii', 8, 12), 'WAVE');
+  assert.equal(wav.readUInt32LE(24), 24000);
+  assert.equal(wav.readUInt16LE(22), 1);
+  assert.equal(wav.readUInt32LE(40), pcm.length);
+
+  assert.equal(detectExplicitVoiceRequest('发条语音给我听听'), true);
+  assert.equal(detectExplicitVoiceRequest('请用语音回复'), true);
+  assert.equal(detectExplicitVoiceRequest('别发语音了打字吧'), false);
+  assert.equal(detectExplicitVoiceRequest('今天天气不错'), false);
+
+  const cfg = { enabled: true, maxChars: 20 };
+  // 普通文字聊天绝不触发语音
+  assert.equal(shouldReplyWithVoice([{ formattedText: '你好呀' }], '你好呀', cfg), false);
+  // 入站语音触发
+  assert.equal(shouldReplyWithVoice([{ mediaKind: 'voice', formattedText: '[语音]' }], '收到啦', cfg), true);
+  // 显式请求触发
+  assert.equal(shouldReplyWithVoice([{ formattedText: '发条语音给我' }], '好的喵', cfg), true);
+  // 超长回退文字
+  assert.equal(
+    shouldReplyWithVoice([{ mediaKind: 'voice', formattedText: '[语音]' }], '这是一段非常非常非常非常非常非常非常长的话超过二十个字符', cfg),
+    false,
+  );
+  // 单会话关闭覆盖全局开启
+  assert.equal(shouldReplyWithVoice([{ mediaKind: 'voice', formattedText: '[语音]' }], '收到', cfg, false), false);
+  // sanitizeTextForSpeech 剥离 Markdown 与 URL
+  assert.equal(sanitizeTextForSpeech('**你好** https://example.com `ok`'), '你好 ok');
 });

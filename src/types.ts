@@ -69,6 +69,8 @@ export interface WatchChatConfig {
   workbenchEnabled?: boolean;
   /** 是否允许在该会话自主发送表情包（默认跟随全局 stickers.enabled） */
   stickersEnabled?: boolean;
+  /** 是否允许在该会话回复语音条（默认跟随全局 voiceReply.enabled） */
+  voiceReplyEnabled?: boolean;
   memberThresholds?: Record<string, MemberThresholdOverride>;
 }
 
@@ -572,6 +574,17 @@ export interface StickerSettings {
   autoTagOnImport: boolean;
 }
 
+export interface VoiceReplySettings {
+  enabled: boolean;
+  provider: 'gemini_live' | 'gemini_tts';
+  ttsModel: 'gemini-3.8-flash-lite-tts' | 'gemini-3.8-flash-tts';
+  ttsVoice: string;
+  ttsStyle?: string;
+  maxChars: number;
+  sendTranscriptText: boolean;
+  keepAliveMinutes: number;
+}
+
 export interface Settings {
   wx: WxSettings;
   agy: AgySettings;
@@ -580,6 +593,7 @@ export interface Settings {
   context: ContextSettings;
   media?: MediaSettings;
   stickers?: StickerSettings;
+  voiceReply?: VoiceReplySettings;
   linkSafety?: LinkSafetySettings;
   decision?: DecisionSettings;
   dshFallback?: DshFallbackSettings;

@@ -1678,5 +1678,24 @@ export function createServer(
     }
   });
 
+  // ============================================================================
+  // 微信语音条回复测试（Gemini Live 文本转音频流 / Gemini 3.8 TTS -> wx --voice）
+  // ============================================================================
+
+  app.post('/api/voice/test-send', async (req: Request, res: Response) => {
+    try {
+      const chatId = String(req.body?.chatId || '').trim();
+      const text = String(req.body?.text || '').trim();
+      if (!chatId || !text) {
+        res.status(400).json({ ok: false, error: '请选择目标会话并输入测试朗读文本' });
+        return;
+      }
+      const result = await engine.synthesizeAndSendVoice(chatId, text);
+      res.json({ ok: true, ...result });
+    } catch (err) {
+      res.status(400).json({ ok: false, error: (err as Error).message });
+    }
+  });
+
   return app;
 }

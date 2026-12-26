@@ -16,6 +16,7 @@ import type { BotLogger } from './logger.js';
 import { DiaryMemoryStore, isConfiguredAdmin } from './memoryStore.js';
 import { MetricsStore, type MetricsRange, type MetricsTimeSeriesResult } from './metricsStore.js';
 import { StickerStore } from './stickerStore.js';
+import { VoiceTtsClient } from './voiceTtsClient.js';
 import { isEmptyMentionMessage, isMentioningSelf } from './mentionUtils.js';
 import {
   assertPathInsideRoot,
@@ -74,6 +75,7 @@ export class BotEngine extends EventEmitter {
   private readonly store: StateStore;
   private readonly metrics: MetricsStore;
   private readonly stickers: StickerStore;
+  private readonly voiceTts: VoiceTtsClient;
   private readonly fastReplyPool: AgyFastReplyPool;
   private readonly memoryStore: DiaryMemoryStore;
   private readonly identityStore: IdentityStore;
@@ -132,6 +134,7 @@ export class BotEngine extends EventEmitter {
     this.metrics = new MetricsStore(config.rootDir);
     this.stickers = new StickerStore(config.rootDir);
     this.geminiLive = geminiLive;
+    this.voiceTts = new VoiceTtsClient(config, geminiLive);
     this.fastReplyPool = new AgyFastReplyPool(agy, config, logger, () => this.emitState());
     this.memoryStore = new DiaryMemoryStore(config.rootDir);
     this.identityStore = new IdentityStore(config.rootDir);
@@ -742,6 +745,18 @@ export class BotEngine extends EventEmitter {
               quoteMessageId: payload.quoteMessageId ? String(payload.quoteMessageId) : undefined,
             });
             this.stickers.incrementUsed(entry.id);
+          } else if (method === 'send_wx_voice') {
+            const targetThread = String(payload.threadId);
+            const text = String(payload.text || '').trim();
+            if (targetThread !== handle.chatId) {
+              throw new Error(`拒绝跨会话发送语音: ${targetThread} !== ${handle.chatId}`);
+            }
+            const sendRes = await this.synthesizeAndSendVoice(
+              targetThread,
+              text,
+              payload.quoteMessageId ? String(payload.quoteMessageId) : undefined,
+            );
+            result = sendRes;
           } else if (method === 'get_workbench_grant') {
             result = this.workbench.getActiveValidGrant(handle.chatId);
           } else if (method === 'check_workbench_for_direct') {
@@ -1213,6 +1228,26 @@ export class BotEngine extends EventEmitter {
     }
     this.workbench.dispose();
     this.metrics.flush();
+    this.voiceTts.close();
+  }
+
+  async synthesizeAndSendVoice(
+    chatId: string,
+    text: string,
+    quoteMessageId?: string,
+  ): Promise<{ provider: 'gemini_live' | 'gemini_tts'; durationMs: number; bytes: number }> {
+    const { wavBuffer, provider, durationMs } = await this.voiceTts.synthesize(text);
+    const sandboxDir = ensureIsolatedSandboxDir(this.config.rootDir, chatId);
+    const voiceDir = path.join(sandboxDir, '_voice');
+    fs.mkdirSync(voiceDir, { recursive: true });
+    const wavPath = path.join(voiceDir, `reply_${Date.now()}_${Math.random().toString(36).slice(2, 6)}.wav`);
+    try {
+      fs.writeFileSync(wavPath, wavBuffer);
+      await this.wx.sendVoice(chatId, wavPath, { quoteMessageId });
+      return { provider, durationMs, bytes: wavBuffer.length };
+    } finally {
+      try { if (fs.existsSync(wavPath)) fs.unlinkSync(wavPath); } catch {}
+    }
   }
 
   getMetricsTimeSeries(range: MetricsRange): MetricsTimeSeriesResult {

@@ -163,6 +163,9 @@ window.activateAnchorSection = function(sectionId, btnEl) {
   if (sectionId === 'sec-sys-stickers' && typeof window.loadStickers === 'function') {
     void window.loadStickers();
   }
+  if (sectionId === 'sec-eng-live' && typeof window.syncVoiceReplyForm === 'function') {
+    window.syncVoiceReplyForm();
+  }
 };
 window.scrollToAnchor = window.activateAnchorSection;
 
@@ -6057,6 +6060,88 @@ document.getElementById('btn-stk-upload')?.addEventListener('click', async (ev) 
     toast('上传并入库成功');
   } catch (err) {
     toast('上传失败: ' + err.message);
+  } finally {
+    btn.disabled = false;
+  }
+});
+
+// --- 微信语音条回复配置与测试 ---
+window.syncVoiceReplyForm = function () {
+  const vr = currentSettings?.voiceReply || {};
+  const setChecked = (id, v) => { const el = document.getElementById(id); if (el) el.checked = Boolean(v); };
+  const setVal = (id, v) => { const el = document.getElementById(id); if (el) el.value = String(v); };
+  setChecked('vr-enabled', vr.enabled === true);
+  setChecked('vr-send-transcript', vr.sendTranscriptText === true);
+  setVal('vr-provider', vr.provider === 'gemini_tts' ? 'gemini_tts' : 'gemini_live');
+  setVal('vr-tts-model', vr.ttsModel === 'gemini-3.8-flash-tts' ? 'gemini-3.8-flash-tts' : 'gemini-3.8-flash-lite-tts');
+  setVal('vr-tts-voice', vr.ttsVoice || 'Kore');
+  setVal('vr-tts-style', vr.ttsStyle ?? '自然亲切、轻松活泼的中文女声，语速适中');
+  setVal('vr-max-chars', vr.maxChars ?? 180);
+  setVal('vr-keepalive', vr.keepAliveMinutes ?? 30);
+
+  const sel = document.getElementById('vr-test-chat');
+  if (sel) {
+    const chats = (currentSettings?.watchChats || []).filter((c) => c.enabled !== false);
+    const prev = sel.value;
+    sel.textContent = '';
+    for (const c of chats) {
+      const opt = document.createElement('option');
+      opt.value = c.chatId;
+      opt.textContent = `${c.name} (${c.type === 'group' ? '群聊' : '私聊'})`;
+      sel.appendChild(opt);
+    }
+    if (prev && chats.some((c) => c.chatId === prev)) sel.value = prev;
+  }
+};
+
+document.getElementById('btn-vr-save')?.addEventListener('click', async () => {
+  try {
+    const payload = {
+      voiceReply: {
+        enabled: Boolean(document.getElementById('vr-enabled')?.checked),
+        sendTranscriptText: Boolean(document.getElementById('vr-send-transcript')?.checked),
+        provider: document.getElementById('vr-provider')?.value || 'gemini_live',
+        ttsModel: document.getElementById('vr-tts-model')?.value || 'gemini-3.8-flash-lite-tts',
+        ttsVoice: (document.getElementById('vr-tts-voice')?.value || 'Kore').trim(),
+        ttsStyle: (document.getElementById('vr-tts-style')?.value || '').trim(),
+        maxChars: Number(document.getElementById('vr-max-chars')?.value) || 180,
+        keepAliveMinutes: Number(document.getElementById('vr-keepalive')?.value) || 30,
+      },
+    };
+    const res = await fetch('/api/settings', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const data = await res.json();
+    if (!data.ok) throw new Error(data.error);
+    currentSettings = data.settings;
+    toast('语音回复配置已保存并热重载');
+  } catch (err) {
+    toast('保存失败: ' + err.message);
+  }
+});
+
+document.getElementById('btn-vr-test-send')?.addEventListener('click', async (ev) => {
+  const btn = ev.currentTarget;
+  const chatId = document.getElementById('vr-test-chat')?.value || '';
+  const text = (document.getElementById('vr-test-text')?.value || '').trim();
+  if (!chatId || !text) {
+    toast('请选择目标会话并输入测试文本');
+    return;
+  }
+  btn.disabled = true;
+  try {
+    const res = await fetch('/api/voice/test-send', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ chatId, text }),
+    });
+    const data = await res.json();
+    if (!data.ok) throw new Error(data.error);
+    toast(`语音测试已发送 (${data.provider}, ${data.durationMs}ms, ${Math.round(data.bytes / 1024)}KB)`);
+  } catch (err) {
+    toast('发送失败: ' + err.message);
   } finally {
     btn.disabled = false;
   }
