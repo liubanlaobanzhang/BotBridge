@@ -66,7 +66,9 @@ export function chownForSandboxUser(targetPath: string, recursive = false): void
   try {
     const st = fs.lstatSync(targetPath);
     if (st.isSymbolicLink()) return;
-    fs.chownSync(targetPath, ident.uid, ident.gid);
+    if (st.uid !== ident.uid || st.gid !== ident.gid) {
+      fs.chownSync(targetPath, ident.uid, ident.gid);
+    }
     if (recursive && st.isDirectory()) {
       for (const name of fs.readdirSync(targetPath)) {
         chownForSandboxUser(path.join(targetPath, name), true);

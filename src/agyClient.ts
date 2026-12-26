@@ -1353,6 +1353,10 @@ export class AgyHotSession {
   async sendTurn(prompt: string, timeoutSeconds = 90): Promise<AgyPromptResult> {
     // 每轮执行前再次清洗沙箱内的符号链接 / 非普通文件 (F-01)
     sanitizeSandboxTree(this.sandboxDir, { removeUnsafe: true });
+    // 热挂载子进程以非特权 uid(node) 长驻运行，每轮发送前同步新增媒体/附件属主，防止 EACCES
+    if (this.isolateProcess) {
+      chownForSandboxUser(this.sandboxDir, true);
+    }
 
     if (!this._ready) {
       await this.start();
@@ -2726,6 +2730,7 @@ export class AgyFastReplyPool {
             // ignore invalid or missing staged file
           }
         }
+        chownForSandboxUser(slot.slotDir, true);
       }
 
       const res = await slot.session.sendTurn(opts.prompt, timeoutSec);

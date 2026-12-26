@@ -5,6 +5,7 @@ import type { ConfigManager } from './config.js';
 import type { BotLogger } from './logger.js';
 import {
   assertRegularFileInSandbox,
+  chownForSandboxUser,
   ensureIsolatedSandboxDir,
   ensureSecureDir,
   sanitizeSandboxTree,
@@ -483,6 +484,7 @@ export class WxClient {
     const sandboxDir = targetSandboxDir || ensureIsolatedSandboxDir(this.config.rootDir, threadId);
     const mediaDir = path.join(sandboxDir, 'media');
     ensureSecureDir(mediaDir, 0o700);
+    chownForSandboxUser(mediaDir, false);
     sanitizeSandboxTree(mediaDir, { removeUnsafe: true });
 
     const safeStem = `${kind}_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
@@ -597,6 +599,7 @@ export class WxClient {
 
       this.pruneMediaCache(mediaDir, mediaCfg?.maxCacheFiles ?? 100);
       assertRegularFileInSandbox(sandboxDir, finalPath);
+      chownForSandboxUser(finalPath, false);
 
       return {
         kind,
