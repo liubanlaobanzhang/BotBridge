@@ -34,13 +34,18 @@ export interface DownloadedMedia {
 
 const EXECUTABLE_EXTENSIONS = new Set([
   '.exe', '.bat', '.cmd', '.ps1', '.psm1', '.psd1', '.msi', '.msp',
-  '.vbs', '.vbe', '.js', '.jse', '.wsf', '.wsh', '.scr', '.com', '.pif',
-  '.sh', '.bash', '.zsh', '.dll', '.sys', '.drv', '.ocx', '.cpl',
+  '.vbs', '.vbe', '.js', '.jse', '.mjs', '.cjs', '.wsf', '.wsh', '.scr', '.com', '.pif',
+  '.sh', '.bash', '.zsh', '.py', '.pyw', '.rb', '.pl', '.php',
+  '.dll', '.sys', '.drv', '.ocx', '.cpl',
   '.reg', '.hta', '.jar', '.lnk', '.apk', '.ipa', '.appimage', '.elf', '.bin', '.run',
+  '.svg', '.html', '.htm', '.xhtml', '.mhtml', '.url',
+  '.iso', '.img', '.vhd', '.vhdx', '.dmg', '.pkg', '.deb', '.rpm',
+  '.docm', '.xlsm', '.pptm', '.dotm', '.xltm', '.potm',
+  '.chm', '.swf', '.command', '.workflow', '.scpt', '.action', '.gadget', '.inf', '.scf',
 ]);
 
 export function detectExecutableFile(filePath: string, originalFilename?: string, contentType?: string): string | null {
-  const nameToCheck = (originalFilename || path.basename(filePath)).toLowerCase();
+  const nameToCheck = (originalFilename || path.basename(filePath)).trim().replace(/[. ]+$/, '').toLowerCase();
   const ext = path.extname(nameToCheck);
   if (ext && EXECUTABLE_EXTENSIONS.has(ext)) {
     return `禁止的可执行文件扩展名 (${ext})`;
@@ -58,8 +63,8 @@ export function detectExecutableFile(filePath: string, originalFilename?: string
   }
   try {
     const fd = fs.openSync(filePath, 'r');
-    const head = Buffer.alloc(4);
-    const bytesRead = fs.readSync(fd, head, 0, 4, 0);
+    const head = Buffer.alloc(32);
+    const bytesRead = fs.readSync(fd, head, 0, 32, 0);
     fs.closeSync(fd);
     if (bytesRead >= 2) {
       // Windows PE (MZ)
@@ -68,8 +73,72 @@ export function detectExecutableFile(filePath: string, originalFilename?: string
       if (bytesRead >= 4 && head[0] === 0x7f && head[1] === 0x45 && head[2] === 0x4c && head[3] === 0x46) {
         return '检测到 Linux ELF 可执行文件头';
       }
-      // Unix shebang (#!)
-      if (head[0] === 0x23 && head[1] === 0x21) return '检测到脚本 Shebang (#!) 可执行文件';
+      // Mach-O 32/64 & fat binaries
+      if (bytesRead >= 4) {
+        const magicBE = head.readUInt32BE(0);
+        if (
+          magicBE === 0xfeedface ||
+          magicBE === 0xcefaedfe ||
+          magicBE === 0xfeedfacf ||
+          magicBE === 0xcffaedfe ||
+          magicBE === 0xcafebabe ||
+          magicBE === 0xbebafeca ||
+          magicBE === 0xcafebabf ||
+          magicBE === 0xbfbafeca
+        ) {
+          return '检测到 Mach-O 可执行文件头';
+        }
+        // Windows ShellLink (.lnk)
+        if (head[0] === 0x4c && head[1] === 0x00 && head[2] === 0x00 && head[3] === 0x00) {
+          return '检测到 Windows ShellLink (.lnk) 快捷方式文件头';
+        }
+      }
+      // Unix shebang (#!) at offset 0 (排除 AMR 语音头 #!AMR)
+      const isAmr =
+        bytesRead >= 5 &&
+        head[0] === 0x23 &&
+        head[1] === 0x21 &&
+        head[2] === 0x41 &&
+        head[3] === 0x4d &&
+        head[4] === 0x52;
+      if (head[0] === 0x23 && head[1] === 0x21 && !isAmr) {
+        return '检测到脚本 Shebang (#!) 可执行文件';
+      }
+      // UTF-8 BOM + #!
+      if (
+        bytesRead >= 5 &&
+        head[0] === 0xef &&
+        head[1] === 0xbb &&
+        head[2] === 0xbf &&
+        head[3] === 0x23 &&
+        head[4] === 0x21
+      ) {
+        return '检测到带 UTF-8 BOM 的脚本 Shebang (#!) 可执行文件';
+      }
+      // UTF-16LE BOM + #!
+      if (
+        bytesRead >= 6 &&
+        head[0] === 0xff &&
+        head[1] === 0xfe &&
+        head[2] === 0x23 &&
+        head[3] === 0x00 &&
+        head[4] === 0x21 &&
+        head[5] === 0x00
+      ) {
+        return '检测到带 UTF-16LE BOM 的脚本 Shebang (#!) 可执行文件';
+      }
+      // UTF-16BE BOM + #!
+      if (
+        bytesRead >= 6 &&
+        head[0] === 0xfe &&
+        head[1] === 0xff &&
+        head[2] === 0x00 &&
+        head[3] === 0x23 &&
+        head[4] === 0x00 &&
+        head[5] === 0x21
+      ) {
+        return '检测到带 UTF-16BE BOM 的脚本 Shebang (#!) 可执行文件';
+      }
     }
   } catch {
     // ignore read error
@@ -577,7 +646,24 @@ export class WxClient {
           }
         }
       } else {
-        // sticker or image
+        // sticker or image：先执行可执行文件头与扩展名检测，拦截伪装成图片的可执行载荷
+        const blockedReason = detectExecutableFile(rawPath, origFilename, contentType);
+        if (blockedReason) {
+          try {
+            fs.unlinkSync(rawPath);
+          } catch {
+            // ignore
+          }
+          return {
+            kind,
+            absolutePath: '',
+            relativePath: '',
+            contentType: contentType || 'application/octet-stream',
+            filename: origFilename,
+            blockedExecutable: true,
+            blockedReason,
+          };
+        }
         if (contentType.includes('gif')) {
           // 动图表情包抽取首帧为 png，确保模型稳定识图
           finalPath = path.join(mediaDir, `${safeStem}.png`);
