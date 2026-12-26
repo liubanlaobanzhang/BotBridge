@@ -31,26 +31,39 @@ async function main(): Promise<void> {
   const auth = new AuthManager(rootDir, config);
   const engine = new BotEngine(config, logger, wx, agy, dsh, aiStudio, decision, store, geminiLive);
 
-  const app = createServer(rootDir, config, logger, wx, agy, decision, aiStudio, auth, engine, geminiLive);
+  let server: ReturnType<typeof app.listen>;
+  let shuttingDown = false;
+
+  const gracefulShutdown = () => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    logger.info('收到退出信号，正在优雅关闭...');
+    engine.shutdown();
+    if (server) {
+      server.close(() => {
+        process.exit(0);
+      });
+    } else {
+      process.exit(0);
+    }
+    setTimeout(() => process.exit(0), 3000).unref();
+  };
+
+  const app = createServer(rootDir, config, logger, wx, agy, decision, aiStudio, auth, engine, geminiLive, {
+    requestProcessRestart: () => {
+      gracefulShutdown();
+    },
+  });
   const { host, port } = settings.webUi;
 
-  const server = app.listen(port, host, () => {
+  server = app.listen(port, host, () => {
     logger.info(`Web UI 仪表盘已启动: http://${host}:${port}`);
   });
 
   await engine.initialize();
 
-  const shutdown = () => {
-    logger.info('收到退出信号，正在优雅关闭...');
-    engine.shutdown();
-    server.close(() => {
-      process.exit(0);
-    });
-    setTimeout(() => process.exit(0), 3000).unref();
-  };
-
-  process.on('SIGINT', shutdown);
-  process.on('SIGTERM', shutdown);
+  process.on('SIGINT', gracefulShutdown);
+  process.on('SIGTERM', gracefulShutdown);
 }
 
 main().catch((err) => {

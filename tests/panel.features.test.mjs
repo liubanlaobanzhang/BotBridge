@@ -109,3 +109,63 @@ test('standalone /login intercepts unauthenticated access to / and /app.js', asy
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('POST /api/system/restart validates target, confirm flag, and triggers restart callback', async () => {
+  const root = makeTempProject();
+  const settingsPath = path.join(root, 'settings.json');
+  const raw = JSON.parse(fs.readFileSync(settingsPath, 'utf-8'));
+  raw.webUi.auth.enabled = false;
+  raw.webUi.auth.bypassLocal = true;
+  fs.writeFileSync(settingsPath, JSON.stringify(raw), 'utf-8');
+
+  const config = new ConfigManager(root);
+  const logger = new BotLogger(50);
+  const auth = new AuthManager(root, config);
+  let restartCalls = 0;
+  const app = createServer(root, config, logger, {}, {}, {}, {}, auth, makeFakeEngine(), undefined, {
+    requestProcessRestart: () => { restartCalls += 1; },
+  });
+
+  const server = await new Promise((resolve) => {
+    const s = app.listen(0, '127.0.0.1', () => resolve(s));
+  });
+  const base = `http://127.0.0.1:${server.address().port}`;
+  try {
+    const st = await fetch(`${base}/api/auth/status`);
+    const stData = await st.json();
+    const csrf = stData.csrfToken;
+    const headers = {
+      'Content-Type': 'application/json',
+      'X-CSRF-Token': csrf,
+      Cookie: `bot_csrf=${encodeURIComponent(csrf)}`,
+    };
+
+    const badTarget = await fetch(`${base}/api/system/restart`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ target: 'shell', confirm: true }),
+    });
+    assert.equal(badTarget.status, 400);
+
+    const noConfirm = await fetch(`${base}/api/system/restart`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ target: 'bot' }),
+    });
+    assert.equal(noConfirm.status, 400);
+
+    const okBot = await fetch(`${base}/api/system/restart`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ target: 'bot', confirm: true }),
+    });
+    assert.equal(okBot.status, 200);
+    const okData = await okBot.json();
+    assert.equal(okData.restarting, true);
+    await new Promise((r) => setTimeout(r, 400));
+    assert.equal(restartCalls, 1);
+  } finally {
+    server.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

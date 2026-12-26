@@ -1,3 +1,5 @@
+import { spawn } from 'node:child_process';
+import fs from 'node:fs';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import path from 'node:path';
 import type { AgyClient } from './agyClient.js';
@@ -43,6 +45,10 @@ export function sanitizeNextPath(raw: unknown): string {
 const CSP_HEADER_VALUE =
   "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'";
 
+export interface CreateServerOptions {
+  requestProcessRestart?: () => void;
+}
+
 export function createServer(
   rootDir: string,
   config: ConfigManager,
@@ -54,6 +60,7 @@ export function createServer(
   auth: AuthManager,
   engine: BotEngine,
   geminiLive?: GeminiLiveClient,
+  options?: CreateServerOptions,
 ) {
   const app = express();
   app.disable('x-powered-by');
@@ -1286,6 +1293,114 @@ export function createServer(
       res.json({ ok: true, results });
     } catch (err) {
       res.status(500).json({ ok: false, error: (err as Error).message });
+    }
+  });
+
+  // ============================================================================
+  // 系统维护：服务重启（Passkey 二次验证）
+  // ============================================================================
+
+  const ALLOWED_RESTART_PURPOSES = new Set(['system_restart:bot', 'system_restart:wx']);
+
+  app.post('/api/system/passkey/options', async (req: Request, res: Response) => {
+    try {
+      const purpose = String(req.body?.purpose || '').trim();
+      if (!ALLOWED_RESTART_PURPOSES.has(purpose)) {
+        res.status(400).json({ ok: false, error: '不支持的验证用途标识' });
+        return;
+      }
+      const result = await auth.createStepUpPasskeyOptions(req, purpose);
+      res.json({ ok: true, ...result });
+    } catch (err) {
+      res.status(400).json({ ok: false, error: (err as Error).message });
+    }
+  });
+
+  app.post('/api/system/restart', async (req: Request, res: Response) => {
+    try {
+      const target = String(req.body?.target || '').trim();
+      if (target !== 'bot' && target !== 'wx') {
+        res.status(400).json({ ok: false, error: '无效的重启目标（仅支持 bot 或 wx）' });
+        return;
+      }
+
+      const purpose = `system_restart:${target}`;
+      let verifiedBy = 'confirm';
+      if (auth.hasPasskeys()) {
+        const passkeyRes = await auth.verifyStepUpPasskey(
+          String(req.body?.passkeyChallengeId || ''),
+          req.body?.passkeyResponse,
+          purpose,
+        );
+        verifiedBy = `passkey:${passkeyRes.passkeyName}`;
+      } else if (req.body?.confirm !== true) {
+        res.status(400).json({ ok: false, error: '缺少重启确认标记 (confirm: true)' });
+        return;
+      }
+
+      if (target === 'bot') {
+        logger.warn(`[系统维护] 管理员触发猫窝主程序优雅重启 (验证方式: ${verifiedBy})`);
+        res.json({ ok: true, target: 'bot', restarting: true, verifiedBy });
+        setTimeout(() => {
+          if (options?.requestProcessRestart) {
+            options.requestProcessRestart();
+          } else {
+            process.exit(0);
+          }
+        }, 300).unref();
+        return;
+      }
+
+      // target === 'wx'：仅在存在 supervisord 配置的 Linux 环境中调用 supervisorctl 重启 wx-serve
+      const supConf = '/etc/supervisor/conf.d/supervisord.conf';
+      if (process.platform !== 'linux' || !fs.existsSync(supConf)) {
+        res.status(400).json({
+          ok: false,
+          error: '当前运行环境不支持通过 supervisorctl 重启 wx-serve',
+        });
+        return;
+      }
+      logger.warn(`[系统维护] 管理员触发 wx-serve 重启 (验证方式: ${verifiedBy})`);
+      const output = await new Promise<string>((resolve, reject) => {
+        const child = spawn('supervisorctl', ['-c', supConf, 'restart', 'wx-serve'], {
+          shell: false,
+          stdio: ['ignore', 'pipe', 'pipe'],
+        });
+        let stdout = '';
+        let stderr = '';
+        let settled = false;
+        const timer = setTimeout(() => {
+          if (!settled) {
+            settled = true;
+            try { child.kill('SIGTERM'); } catch {}
+            reject(new Error('supervisorctl 重启 wx-serve 超时 (30s)'));
+          }
+        }, 30000);
+        child.stdout.setEncoding('utf-8');
+        child.stderr.setEncoding('utf-8');
+        child.stdout.on('data', (c: string) => { stdout += c; });
+        child.stderr.on('data', (c: string) => { stderr += c; });
+        child.on('error', (err) => {
+          if (!settled) {
+            settled = true;
+            clearTimeout(timer);
+            reject(err);
+          }
+        });
+        child.on('close', (code) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          const text = (stdout + '\n' + stderr).trim();
+          if (code === 0) resolve(text || 'wx-serve restarted');
+          else reject(new Error(`supervisorctl 退出码 ${code}: ${text.slice(0, 300)}`));
+        });
+      });
+
+      void engine.refreshWxIdentityAndChats().catch(() => undefined);
+      res.json({ ok: true, target: 'wx', output, verifiedBy });
+    } catch (err) {
+      res.status(400).json({ ok: false, error: (err as Error).message });
     }
   });
 

@@ -563,6 +563,10 @@ export class AuthManager {
     );
   }
 
+  hasPasskeys(): boolean {
+    return this.store.passkeys.length > 0;
+  }
+
   getStatus(req: Request, res?: Response) {
     const cfg = this.getAuthConfig();
     const isLocal = this.isLocalRequest(req);

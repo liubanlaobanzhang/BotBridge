@@ -5420,5 +5420,138 @@ document.getElementById('btn-wb-sysprompt-save')?.addEventListener('click', () =
   void saveWorkbenchSystemPrompt();
 });
 
+// --- 系统维护：服务重启（Passkey 二次验证 + 重启后自动重连刷新） ---
+document.getElementById('btn-pop-open-restart')?.addEventListener('click', () => {
+  const pop = document.getElementById('runtime-popover');
+  try { pop?.hidePopover?.(); } catch {}
+  switchTab('system');
+  window.scrollToAnchor('sec-sys-restart');
+});
+
+async function runSystemPasskeyStepUp(purpose) {
+  if (!authStatus || !authStatus.passkeyCount) {
+    return null;
+  }
+  if (!window.PublicKeyCredential || !navigator.credentials) {
+    throw new Error('当前浏览器或非 HTTPS 环境不支持 Passkey 二次验证');
+  }
+  const optRes = await fetch('/api/system/passkey/options', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ purpose }),
+  });
+  const optData = await optRes.json();
+  if (!optData.ok) throw new Error(optData.error || '无法生成 Passkey 验证挑战');
+  const opts = optData.options;
+  const publicKey = {
+    ...opts,
+    challenge: b64uToBuf(opts.challenge),
+    allowCredentials: (opts.allowCredentials || []).map((c) => ({
+      ...c,
+      id: b64uToBuf(c.id),
+    })),
+  };
+  const cred = await navigator.credentials.get({ publicKey });
+  return {
+    passkeyChallengeId: optData.challengeId,
+    passkeyResponse: {
+      id: cred.id,
+      rawId: bufToB64u(cred.rawId),
+      type: cred.type,
+      response: {
+        authenticatorData: bufToB64u(cred.response.authenticatorData),
+        clientDataJSON: bufToB64u(cred.response.clientDataJSON),
+        signature: bufToB64u(cred.response.signature),
+        userHandle: cred.response.userHandle ? bufToB64u(cred.response.userHandle) : undefined,
+      },
+      clientExtensionResults: cred.getClientExtensionResults?.() || {},
+    },
+  };
+}
+
+function setRestartStatus(msg, isActive) {
+  const el = document.getElementById('sys-restart-status');
+  if (!el) return;
+  if (!msg) {
+    el.style.display = 'none';
+    el.textContent = '';
+    el.classList.remove('active');
+    return;
+  }
+  el.style.display = 'flex';
+  el.textContent = msg;
+  el.classList.toggle('active', Boolean(isActive));
+}
+
+function pollUntilServerBack() {
+  const startedAt = Date.now();
+  const maxWaitMs = 60000;
+  setRestartStatus('猫窝主程序正在重启，正在等待服务恢复（自动重连中）...', true);
+  if (sseSource) {
+    try { sseSource.close(); } catch {}
+    sseSource = null;
+  }
+  const tick = async () => {
+    if (Date.now() - startedAt > maxWaitMs) {
+      setRestartStatus('等待服务恢复超时（60 秒），请手动刷新页面或查看日志', false);
+      return;
+    }
+    try {
+      const res = await fetch('/api/auth/status', { cache: 'no-store' });
+      if (res.ok) {
+        setRestartStatus('服务已恢复，正在刷新页面...', true);
+        toast('服务已重启恢复，即将刷新');
+        setTimeout(() => window.location.reload(), 400);
+        return;
+      }
+    } catch {}
+    setTimeout(tick, 1500);
+  };
+  setTimeout(tick, 2500);
+}
+
+async function triggerSystemRestart(target) {
+  const label = target === 'bot' ? '猫窝主程序 (gemini-wechat)' : '微信守护进程 (wx-serve)';
+  const btnBot = document.getElementById('btn-sys-restart-bot');
+  const btnWx = document.getElementById('btn-sys-restart-wx');
+  const ok = window.confirm(`确认重启「${label}」吗？${target === 'bot' ? '重启期间页面将短暂断开并在恢复后自动刷新。' : ''}`);
+  if (!ok) return;
+
+  if (btnBot) btnBot.disabled = true;
+  if (btnWx) btnWx.disabled = true;
+  try {
+    const stepUp = await runSystemPasskeyStepUp(`system_restart:${target}`);
+    setRestartStatus(`正在发送重启指令：${label}...`, true);
+    const body = { target, confirm: true, ...(stepUp || {}) };
+    const res = await fetch('/api/system/restart', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    const data = await res.json();
+    if (!data.ok) throw new Error(data.error || '重启失败');
+    if (target === 'bot') {
+      pollUntilServerBack();
+    } else {
+      setRestartStatus(`已重启 wx-serve：${data.output || '完成'}`, false);
+      toast('wx-serve 已重启，正在刷新状态');
+      if (btnBot) btnBot.disabled = false;
+      if (btnWx) btnWx.disabled = false;
+    }
+  } catch (err) {
+    setRestartStatus(`重启失败：${err.message || err}`, false);
+    toast('重启失败: ' + (err.message || err));
+    if (btnBot) btnBot.disabled = false;
+    if (btnWx) btnWx.disabled = false;
+  }
+}
+
+document.getElementById('btn-sys-restart-bot')?.addEventListener('click', () => {
+  void triggerSystemRestart('bot');
+});
+document.getElementById('btn-sys-restart-wx')?.addEventListener('click', () => {
+  void triggerSystemRestart('wx');
+});
+
 bootstrap();
 
