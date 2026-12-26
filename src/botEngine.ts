@@ -14,6 +14,7 @@ import { IdentityStore } from './identityStore.js';
 import { sanitizeOutboundGroundingLinks } from './linkSafety.js';
 import type { BotLogger } from './logger.js';
 import { DiaryMemoryStore, isConfiguredAdmin } from './memoryStore.js';
+import { MetricsStore, type MetricsRange, type MetricsTimeSeriesResult } from './metricsStore.js';
 import { isEmptyMentionMessage, isMentioningSelf } from './mentionUtils.js';
 import {
   assertPathInsideRoot,
@@ -70,6 +71,7 @@ export class BotEngine extends EventEmitter {
   private readonly decision: GeminiDecisionClient;
   private readonly geminiLive?: GeminiLiveClient;
   private readonly store: StateStore;
+  private readonly metrics: MetricsStore;
   private readonly fastReplyPool: AgyFastReplyPool;
   private readonly memoryStore: DiaryMemoryStore;
   private readonly identityStore: IdentityStore;
@@ -125,6 +127,7 @@ export class BotEngine extends EventEmitter {
     this.aiStudio = aiStudio;
     this.decision = decision;
     this.store = store;
+    this.metrics = new MetricsStore(config.rootDir);
     this.geminiLive = geminiLive;
     this.fastReplyPool = new AgyFastReplyPool(agy, config, logger, () => this.emitState());
     this.memoryStore = new DiaryMemoryStore(config.rootDir);
@@ -337,10 +340,13 @@ export class BotEngine extends EventEmitter {
         };
         if (kind === 'decision') {
           this.store.recordDecisionUsage(d.inputTokens, d.durationMs);
+          this.metrics.recordDecision(d.durationMs);
         } else if (kind === 'agy') {
           this.store.recordAgyUsage(d.inputTokens, d.outputTokens, d.totalTokens);
+          this.metrics.recordEngineCall('agy');
         } else if (kind === 'aistudio') {
           this.store.recordAiStudioUsage(d.inputTokens, d.outputTokens, d.totalTokens);
+          this.metrics.recordEngineCall('aistudio');
         }
         this.emitState();
         break;
@@ -589,12 +595,16 @@ export class BotEngine extends EventEmitter {
         };
         if (kind === 'agy') {
           this.store.recordAgyUsage(d.inputTokens, d.outputTokens, d.totalTokens);
+          this.metrics.recordEngineCall('agy');
         } else if (kind === 'dsh') {
           this.store.recordDshUsage(d.inputTokens, d.outputTokens, d.totalTokens, d.credits);
+          this.metrics.recordEngineCall('dsh');
         } else if (kind === 'aistudio') {
           this.store.recordAiStudioUsage(d.inputTokens, d.outputTokens, d.totalTokens);
+          this.metrics.recordEngineCall('aistudio');
         } else if (kind === 'decision') {
           this.store.recordDecisionUsage(d.inputTokens, d.durationMs);
+          this.metrics.recordDecision(d.durationMs);
         }
         this.emitState();
         break;
@@ -605,6 +615,7 @@ export class BotEngine extends EventEmitter {
         const durationMs = Number(msg.durationMs) || 0;
         if (durationMs > 0) {
           this.store.recordReplyLatency(backend, durationMs);
+          this.metrics.recordReplyLatency(backend, durationMs);
           this.emitState();
         }
         break;
@@ -1183,6 +1194,11 @@ export class BotEngine extends EventEmitter {
       this.memoryThreadId = null;
     }
     this.workbench.dispose();
+    this.metrics.flush();
+  }
+
+  getMetricsTimeSeries(range: MetricsRange): MetricsTimeSeriesResult {
+    return this.metrics.getTimeSeries(range);
   }
 
   async reloadConfig(): Promise<void> {
@@ -1865,6 +1881,7 @@ export class BotEngine extends EventEmitter {
         agyRes.usage.output_tokens,
         agyRes.usage.total_tokens,
       );
+      this.metrics.recordEngineCall('agy');
 
       // 4. 对比前后快照筛选安全交付文件并自动回传
       const postSanitize = sanitizeSandboxTree(runCtx.workspaceDir, { removeUnsafe: true });

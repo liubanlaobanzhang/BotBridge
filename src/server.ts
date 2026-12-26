@@ -285,6 +285,16 @@ export function createServer(
     });
   });
 
+  // 统计时间序列（4h / 1d / 7d）
+  app.get('/api/metrics/timeseries', (req: Request, res: Response) => {
+    const raw = String(req.query.range || '4h');
+    const range = raw === '1d' || raw === '7d' ? raw : '4h';
+    res.json({
+      ok: true,
+      ...engine.getMetricsTimeSeries(range),
+    });
+  });
+
   // SSE 实时推送
   app.get('/api/events', (req: Request, res: Response) => {
     res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');

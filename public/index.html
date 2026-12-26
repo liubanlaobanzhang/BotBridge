@@ -2566,6 +2566,7 @@
       <button type="button" class="tab active" role="tab" id="nav-overview" aria-selected="true" data-tab="overview">总览</button>
       <button type="button" class="tab" role="tab" id="nav-sessions" aria-selected="false" data-tab="sessions">监听会话 <span id="tab-sessions-count" class="tab-count">0</span></button>
       <button type="button" class="tab" role="tab" id="nav-workbench" aria-selected="false" data-tab="workbench">工作台 <span id="tab-workbench-count" class="tab-count">0</span></button>
+      <button type="button" class="tab" role="tab" id="nav-stats" aria-selected="false" data-tab="stats">统计</button>
       <button type="button" class="tab" role="tab" id="nav-logs" aria-selected="false" data-tab="logs">实时日志</button>
       <button type="button" class="tab" role="tab" id="nav-memory" aria-selected="false" data-tab="memory">记忆与人设</button>
       <button type="button" class="tab" role="tab" id="nav-engine" aria-selected="false" data-tab="engine">引擎与策略</button>
@@ -2887,6 +2888,58 @@
         <div id="session-grid" class="session-track" tabindex="0" role="group" aria-label="监听会话卡片轨道"></div>
         <nav id="session-markers" class="carousel-markers" aria-label="快速切换监听会话" hidden></nav>
         <p id="session-carousel-status" class="sr-only" role="status" aria-live="polite"></p>
+      </div>
+    </section>
+
+    <!-- Tab: Stats (ECharts v5) -->
+    <section id="tab-stats" class="tab-pane" role="tabpanel" aria-labelledby="nav-stats">
+      <div class="sheet">
+        <div class="sheet-header" style="align-items:center;margin-bottom:14px;">
+          <div>
+            <h2 class="sheet-title">响应耗时与调用量统计</h2>
+            <div class="subtext" id="stats-subtitle">本地时间序列持久化（保留 8 天），支持滚轮/拖拽缩放与图例开关</div>
+          </div>
+          <div class="actions">
+            <div role="group" aria-label="统计时间范围" style="display:inline-flex;gap:4px;">
+              <button type="button" class="compact primary" data-stats-range="4h">4 小时</button>
+              <button type="button" class="compact" data-stats-range="1d">1 天</button>
+              <button type="button" class="compact" data-stats-range="7d">7 天</button>
+            </div>
+            <button type="button" class="compact" id="btn-stats-refresh">刷新统计</button>
+          </div>
+        </div>
+        <div id="stats-kpi-strip" class="runtime-strip" style="grid-template-columns:repeat(4,minmax(0,1fr));margin-bottom:16px;">
+          <div class="runtime-cell">
+            <div class="subtext">区间平均回复用时</div>
+            <div id="stats-kpi-reply" style="font-size:1.25rem;font-weight:700;font-variant-numeric:tabular-nums;">-</div>
+          </div>
+          <div class="runtime-cell">
+            <div class="subtext">Decision 平均耗时</div>
+            <div id="stats-kpi-decision" style="font-size:1.25rem;font-weight:700;font-variant-numeric:tabular-nums;">-</div>
+          </div>
+          <div class="runtime-cell">
+            <div class="subtext">区间回复次数</div>
+            <div id="stats-kpi-reply-count" style="font-size:1.25rem;font-weight:700;font-variant-numeric:tabular-nums;">0</div>
+          </div>
+          <div class="runtime-cell">
+            <div class="subtext">区间总调用量</div>
+            <div id="stats-kpi-total-calls" style="font-size:1.25rem;font-weight:700;font-variant-numeric:tabular-nums;">0</div>
+          </div>
+        </div>
+        <div style="display:grid;grid-template-columns:1fr;gap:16px;">
+          <div class="quota-box" style="padding:14px 16px;">
+            <div style="font-weight:600;font-size:var(--text-sm);margin-bottom:8px;">平均回复用时（秒，综合与分引擎对比）</div>
+            <div id="chart-reply-latency" style="width:100%;height:280px;"></div>
+          </div>
+          <div class="quota-box" style="padding:14px 16px;">
+            <div style="font-weight:600;font-size:var(--text-sm);margin-bottom:8px;">Decision 平均耗时（毫秒）</div>
+            <div id="chart-decision-latency" style="width:100%;height:240px;"></div>
+          </div>
+          <div class="quota-box" style="padding:14px 16px;">
+            <div style="font-weight:600;font-size:var(--text-sm);margin-bottom:8px;">机器人调用量（次，堆叠分布）</div>
+            <div id="chart-call-volume" style="width:100%;height:260px;"></div>
+          </div>
+        </div>
       </div>
     </section>
 
@@ -3773,6 +3826,7 @@
 
   <div id="toast" class="toast" role="status" aria-live="polite"></div>
 
+  <script src="/vendor/echarts.min.js"></script>
   <script src="/app.js"></script>
 </body>
 </html>

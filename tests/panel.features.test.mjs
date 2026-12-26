@@ -6,6 +6,7 @@ import test from 'node:test';
 import { AuthManager } from '../dist/authManager.js';
 import { ConfigManager } from '../dist/config.js';
 import { BotLogger } from '../dist/logger.js';
+import { METRICS_BUCKET_MS, MetricsStore } from '../dist/metricsStore.js';
 import { createServer, sanitizeNextPath } from '../dist/server.js';
 
 function makeTempProject() {
@@ -166,6 +167,47 @@ test('POST /api/system/restart validates target, confirm flag, and triggers rest
     assert.equal(restartCalls, 1);
   } finally {
     server.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('MetricsStore aggregates 4h/1d/7d buckets accurately and prunes old entries', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gw-metrics-test-'));
+  try {
+    const store = new MetricsStore(root);
+    const now = Math.floor(Date.now() / METRICS_BUCKET_MS) * METRICS_BUCKET_MS;
+    // 写入当前桶与 9 天前过期桶
+    store.recordReplyLatency('agy', 2000, now);
+    store.recordReplyLatency('agy', 4000, now);
+    store.recordReplyLatency('aistudio', 1500, now);
+    store.recordEngineCall('agy', now);
+    store.recordEngineCall('agy', now);
+    store.recordEngineCall('aistudio', now);
+    store.recordDecision(300, now);
+    store.recordDecision(500, now);
+    store.recordEngineCall('dsh', now - 9 * 24 * 60 * 60 * 1000);
+    store.flush();
+
+    const s4 = store.getTimeSeries('4h', now);
+    assert.equal(s4.points.length, 48);
+    assert.equal(s4.bucketMinutes, 5);
+    assert.equal(s4.summary.replyCount, 3);
+    assert.equal(s4.summary.avgReplySec, 2.5);
+    assert.equal(s4.summary.agyAvgReplySec, 3);
+    assert.equal(s4.summary.aiStudioAvgReplySec, 1.5);
+    assert.equal(s4.summary.decisionAvgMs, 400);
+    assert.equal(s4.summary.totalCalls, 5);
+    assert.equal(s4.points[0].avgReplySec, null); // 空桶返回 null 而非 0
+
+    const s1d = store.getTimeSeries('1d', now);
+    assert.equal(s1d.points.length, 48);
+    assert.equal(s1d.bucketMinutes, 30);
+
+    const s7d = store.getTimeSeries('7d', now);
+    assert.equal(s7d.points.length, 56);
+    assert.equal(s7d.bucketMinutes, 180);
+    assert.equal(s7d.summary.dshCalls, 0); // 9 天前数据已裁剪
+  } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
 });

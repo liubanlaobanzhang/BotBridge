@@ -607,6 +607,11 @@ function switchTab(name, focusSelected = false) {
     if (typeof fillWorkbenchSettingsForm === 'function') fillWorkbenchSettingsForm();
     if (typeof loadWorkbenchSystemPrompt === 'function') void loadWorkbenchSystemPrompt();
   }
+  if (name === 'stats') {
+    if (typeof window.refreshStatsTab === 'function') {
+      void window.refreshStatsTab(true);
+    }
+  }
   if (name === 'thresholds') {
     if (typeof window.renderChatThresholdEditor === 'function') window.renderChatThresholdEditor();
     if (typeof window.populateMemberGroupSelect === 'function') window.populateMemberGroupSelect();
@@ -5552,6 +5557,235 @@ document.getElementById('btn-sys-restart-bot')?.addEventListener('click', () => 
 document.getElementById('btn-sys-restart-wx')?.addEventListener('click', () => {
   void triggerSystemRestart('wx');
 });
+
+// --- 统计选项卡（本地静态 ECharts v5 + 4h / 1d / 7d 切换 + 主题自适应） ---
+let currentStatsRange = '4h';
+let lastStatsData = null;
+const statsCharts = {
+  reply: null,
+  decision: null,
+  volume: null,
+};
+
+function isDarkThemeActive() {
+  const meta = document.querySelector('meta[name="color-scheme"]');
+  const content = meta ? meta.content : 'light dark';
+  if (content === 'dark') return true;
+  if (content === 'light') return false;
+  return Boolean(window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches);
+}
+
+function getStatsPalette() {
+  const dark = isDarkThemeActive();
+  return dark
+    ? {
+        text: '#E6EFEA',
+        muted: '#9EB0A6',
+        border: '#27342E',
+        surface: '#161E1A',
+        accent: '#34D399',
+        blue: '#60A5FA',
+        amber: '#FBBF24',
+        violet: '#A78BFA',
+        split: 'rgba(158, 176, 166, 0.14)',
+      }
+    : {
+        text: '#151B18',
+        muted: '#48544E',
+        border: '#E2E7E3',
+        surface: '#FFFFFF',
+        accent: '#127A4E',
+        blue: '#1D4ED8',
+        amber: '#B45309',
+        violet: '#6D28D9',
+        split: 'rgba(72, 84, 78, 0.12)',
+      };
+}
+
+function formatStatsLabel(ts, range) {
+  const d = new Date(ts);
+  const hh = String(d.getHours()).padStart(2, '0');
+  const mm = String(d.getMinutes()).padStart(2, '0');
+  if (range === '7d') {
+    const mo = String(d.getMonth() + 1).padStart(2, '0');
+    const da = String(d.getDate()).padStart(2, '0');
+    return `${mo}-${da} ${hh}:00`;
+  }
+  return `${hh}:${mm}`;
+}
+
+function ensureStatsChart(key, elId) {
+  if (typeof window.echarts === 'undefined') return null;
+  const el = document.getElementById(elId);
+  if (!el) return null;
+  if (!statsCharts[key]) {
+    statsCharts[key] = window.echarts.init(el);
+  }
+  return statsCharts[key];
+}
+
+function renderStatsCharts(data) {
+  if (!data) return;
+  const pal = getStatsPalette();
+  const s = data.summary || {};
+  const setKpi = (id, text) => {
+    const el = document.getElementById(id);
+    if (el) el.textContent = text;
+  };
+  setKpi('stats-kpi-reply', s.avgReplySec !== null && s.avgReplySec !== undefined ? `${s.avgReplySec.toFixed(2)} s` : '-');
+  setKpi('stats-kpi-decision', s.decisionAvgMs !== null && s.decisionAvgMs !== undefined ? `${s.decisionAvgMs} ms` : '-');
+  setKpi('stats-kpi-reply-count', String(s.replyCount || 0));
+  setKpi('stats-kpi-total-calls', String(s.totalCalls || 0));
+
+  const sub = document.getElementById('stats-subtitle');
+  if (sub) {
+    const rangeText = data.range === '7d' ? '近 7 天' : data.range === '1d' ? '近 1 天' : '近 4 小时';
+    sub.textContent = `${rangeText} | 粒度 ${data.bucketMinutes} 分钟 | 更新于 ${fmtTime(data.generatedAt)}`;
+  }
+
+  const pts = Array.isArray(data.points) ? data.points : [];
+  const labels = pts.map((p) => formatStatsLabel(p.ts, data.range));
+  const commonGrid = { left: 48, right: 20, top: 36, bottom: 48 };
+  const commonAxis = {
+    axisLine: { lineStyle: { color: pal.border } },
+    axisLabel: { color: pal.muted, fontSize: 11 },
+    splitLine: { lineStyle: { color: pal.split } },
+  };
+  const commonZoom = [
+    { type: 'inside', xAxisIndex: 0 },
+    { type: 'slider', xAxisIndex: 0, height: 18, bottom: 8, textStyle: { color: pal.muted } },
+  ];
+
+  const cReply = ensureStatsChart('reply', 'chart-reply-latency');
+  if (cReply) {
+    cReply.setOption({
+      animationDuration: 260,
+      tooltip: {
+        trigger: 'axis',
+        backgroundColor: pal.surface,
+        borderColor: pal.border,
+        textStyle: { color: pal.text, fontSize: 12 },
+      },
+      legend: { top: 0, textStyle: { color: pal.muted, fontSize: 12 } },
+      grid: commonGrid,
+      xAxis: { type: 'category', data: labels, ...commonAxis },
+      yAxis: { type: 'value', name: '秒', nameTextStyle: { color: pal.muted }, ...commonAxis },
+      dataZoom: commonZoom,
+      series: [
+        { name: '总平均', type: 'line', smooth: 0.25, connectNulls: false, showSymbol: false, lineStyle: { width: 2.5, color: pal.accent }, itemStyle: { color: pal.accent }, data: pts.map((p) => p.avgReplySec) },
+        { name: 'AGY', type: 'line', smooth: 0.25, connectNulls: false, showSymbol: false, lineStyle: { width: 1.8, type: 'dashed', color: pal.blue }, itemStyle: { color: pal.blue }, data: pts.map((p) => p.agyAvgReplySec) },
+        { name: 'AI Studio', type: 'line', smooth: 0.25, connectNulls: false, showSymbol: false, lineStyle: { width: 1.8, color: pal.violet }, itemStyle: { color: pal.violet }, data: pts.map((p) => p.aiStudioAvgReplySec) },
+        { name: 'DSH', type: 'line', smooth: 0.25, connectNulls: false, showSymbol: false, lineStyle: { width: 1.8, color: pal.amber }, itemStyle: { color: pal.amber }, data: pts.map((p) => p.dshAvgReplySec) },
+      ],
+    }, true);
+  }
+
+  const cDec = ensureStatsChart('decision', 'chart-decision-latency');
+  if (cDec) {
+    cDec.setOption({
+      animationDuration: 260,
+      tooltip: {
+        trigger: 'axis',
+        backgroundColor: pal.surface,
+        borderColor: pal.border,
+        textStyle: { color: pal.text, fontSize: 12 },
+      },
+      grid: { left: 56, right: 20, top: 24, bottom: 48 },
+      xAxis: { type: 'category', data: labels, ...commonAxis },
+      yAxis: { type: 'value', name: 'ms', nameTextStyle: { color: pal.muted }, ...commonAxis },
+      dataZoom: commonZoom,
+      series: [
+        {
+          name: 'Decision 平均耗时 (ms)',
+          type: 'line',
+          smooth: 0.25,
+          connectNulls: false,
+          showSymbol: false,
+          lineStyle: { width: 2.2, color: pal.blue },
+          itemStyle: { color: pal.blue },
+          areaStyle: { color: pal.blue, opacity: 0.14 },
+          data: pts.map((p) => p.decisionAvgMs),
+          markLine: s.decisionAvgMs !== null && s.decisionAvgMs !== undefined
+            ? { silent: true, symbol: 'none', lineStyle: { color: pal.amber, type: 'dashed' }, data: [{ yAxis: s.decisionAvgMs, name: '均值' }] }
+            : undefined,
+        },
+      ],
+    }, true);
+  }
+
+  const cVol = ensureStatsChart('volume', 'chart-call-volume');
+  if (cVol) {
+    cVol.setOption({
+      animationDuration: 260,
+      tooltip: {
+        trigger: 'axis',
+        axisPointer: { type: 'shadow' },
+        backgroundColor: pal.surface,
+        borderColor: pal.border,
+        textStyle: { color: pal.text, fontSize: 12 },
+      },
+      legend: { top: 0, textStyle: { color: pal.muted, fontSize: 12 } },
+      grid: commonGrid,
+      xAxis: { type: 'category', data: labels, ...commonAxis },
+      yAxis: { type: 'value', name: '次', minInterval: 1, nameTextStyle: { color: pal.muted }, ...commonAxis },
+      dataZoom: commonZoom,
+      series: [
+        { name: 'AGY 调用', type: 'bar', stack: 'calls', itemStyle: { color: pal.accent }, data: pts.map((p) => p.agyCalls) },
+        { name: 'AI Studio', type: 'bar', stack: 'calls', itemStyle: { color: pal.violet }, data: pts.map((p) => p.aiStudioCalls) },
+        { name: 'DSH 替班', type: 'bar', stack: 'calls', itemStyle: { color: pal.amber }, data: pts.map((p) => p.dshCalls) },
+        { name: 'Decision 判定', type: 'bar', stack: 'calls', itemStyle: { color: pal.blue }, data: pts.map((p) => p.decisionCalls) },
+      ],
+    }, true);
+  }
+}
+
+window.refreshStatsTab = async function (resizeAfter = false) {
+  try {
+    const res = await fetch(`/api/metrics/timeseries?range=${encodeURIComponent(currentStatsRange)}`, { cache: 'no-store' });
+    const data = await res.json();
+    if (!data.ok) throw new Error(data.error || '加载统计数据失败');
+    lastStatsData = data;
+    renderStatsCharts(data);
+    if (resizeAfter) {
+      requestAnimationFrame(() => {
+        Object.values(statsCharts).forEach((c) => { try { c?.resize(); } catch {} });
+      });
+    }
+  } catch (err) {
+    toast('加载统计失败: ' + (err.message || err));
+  }
+};
+
+document.querySelectorAll('[data-stats-range]').forEach((btn) => {
+  btn.addEventListener('click', () => {
+    const r = btn.getAttribute('data-stats-range') || '4h';
+    currentStatsRange = r;
+    document.querySelectorAll('[data-stats-range]').forEach((b) => {
+      b.classList.toggle('primary', b.getAttribute('data-stats-range') === r);
+    });
+    void window.refreshStatsTab(true);
+  });
+});
+
+document.getElementById('btn-stats-refresh')?.addEventListener('click', () => {
+  void window.refreshStatsTab(true);
+});
+
+window.addEventListener('resize', () => {
+  if (document.getElementById('tab-stats')?.classList.contains('active')) {
+    Object.values(statsCharts).forEach((c) => { try { c?.resize(); } catch {} });
+  }
+});
+
+// 监听 meta color-scheme 变化自动重绘 ECharts 深浅主题
+const metaSchemeEl = document.querySelector('meta[name="color-scheme"]');
+if (metaSchemeEl && typeof MutationObserver !== 'undefined') {
+  new MutationObserver(() => {
+    if (lastStatsData && document.getElementById('tab-stats')?.classList.contains('active')) {
+      renderStatsCharts(lastStatsData);
+    }
+  }).observe(metaSchemeEl, { attributes: true, attributeFilter: ['content'] });
+}
 
 bootstrap();
 
