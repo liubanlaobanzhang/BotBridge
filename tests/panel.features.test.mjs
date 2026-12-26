@@ -1,0 +1,111 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import { AuthManager } from '../dist/authManager.js';
+import { ConfigManager } from '../dist/config.js';
+import { BotLogger } from '../dist/logger.js';
+import { createServer, sanitizeNextPath } from '../dist/server.js';
+
+function makeTempProject() {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gw-panel-test-'));
+  fs.mkdirSync(path.join(root, 'data'), { recursive: true });
+  fs.mkdirSync(path.join(root, 'prompts'), { recursive: true });
+  fs.mkdirSync(path.join(root, 'public'), { recursive: true });
+  fs.writeFileSync(path.join(root, 'prompts', 'persona.md'), 'test persona\n', 'utf-8');
+  fs.writeFileSync(path.join(root, 'public', 'index.html'), '<html><body>SECRET_CONSOLE</body></html>', 'utf-8');
+  fs.writeFileSync(path.join(root, 'public', 'app.js'), 'console.log("SECRET_APP_JS");', 'utf-8');
+  fs.writeFileSync(path.join(root, 'public', 'login.html'), '<html><body>LOGIN_PAGE</body></html>', 'utf-8');
+  fs.writeFileSync(path.join(root, 'public', 'login.js'), 'console.log("LOGIN_JS");', 'utf-8');
+  fs.writeFileSync(path.join(root, 'public', 'theme-init.js'), '/* theme */', 'utf-8');
+  fs.writeFileSync(
+    path.join(root, 'settings.json'),
+    JSON.stringify({
+      wx: { binPath: 'wx', serverUrl: 'http://127.0.0.1:6175', account: '', cursorFile: 'data/wx-cursor.txt', reconnectDelayMs: 3000, sendWaitSeconds: 30 },
+      agy: { binPath: 'agy', model: 'gemini-helium-low', effort: 'low', sandbox: true, sandboxDir: '.agy-sandbox', disableTerminal: true, disableSlashCommands: true, printTimeoutSeconds: 60, decisionTimeoutSeconds: 30 },
+      persona: { systemPromptFile: 'prompts/persona.md' },
+      watchChats: [],
+      context: { maxTurnsBeforeCompact: 20, maxCharsBeforeCompact: 50000, maxCompactionsBeforeReset: 3, summaryLookbackHours: 6, historyRetentionHours: 48 },
+      webUi: {
+        host: '127.0.0.1',
+        port: 0,
+        auth: { enabled: true, bypassLocal: false, trustProxy: false, tokenTtlSeconds: 10800, requirePasskey2FA: true },
+      },
+      bot: { autoStart: false, maxLogEntries: 100 },
+    }),
+    'utf-8',
+  );
+  return root;
+}
+
+function makeFakeEngine() {
+  return {
+    on() {},
+    off() {},
+    getSnapshot() { return { running: false }; },
+    recordSecurityAlert() {},
+    getWorkbenchManager() { return { on() {}, off() {}, getSnapshot() { return {}; } }; },
+    async refreshWxIdentityAndChats() {},
+  };
+}
+
+test('sanitizeNextPath blocks open redirects and login loops', () => {
+  assert.equal(sanitizeNextPath('/'), '/');
+  assert.equal(sanitizeNextPath('/?tab=stats'), '/?tab=stats');
+  assert.equal(sanitizeNextPath('//evil.com'), '/');
+  assert.equal(sanitizeNextPath('https://evil.com/x'), '/');
+  assert.equal(sanitizeNextPath('/\\evil.com'), '/');
+  assert.equal(sanitizeNextPath('/login'), '/');
+  assert.equal(sanitizeNextPath('/login?next=/'), '/');
+  assert.equal(sanitizeNextPath('/login.html'), '/');
+  assert.equal(sanitizeNextPath(''), '/');
+  assert.equal(sanitizeNextPath(null), '/');
+});
+
+test('standalone /login intercepts unauthenticated access to / and /app.js', async () => {
+  const root = makeTempProject();
+  const config = new ConfigManager(root);
+  const logger = new BotLogger(50);
+  const auth = new AuthManager(root, config);
+  auth.setPassword('StrongPass!234');
+  const app = createServer(root, config, logger, {}, {}, {}, {}, auth, makeFakeEngine());
+
+  const server = await new Promise((resolve) => {
+    const s = app.listen(0, '127.0.0.1', () => resolve(s));
+  });
+  const addr = server.address();
+  const base = `http://127.0.0.1:${addr.port}`;
+
+  try {
+    // 未登录访问 / -> 302 跳转 /login?next=%2F
+    const resRoot = await fetch(`${base}/`, { redirect: 'manual' });
+    assert.equal(resRoot.status, 302);
+    assert.equal(resRoot.headers.get('location'), '/login?next=%2F');
+    const rootBody = await resRoot.text();
+    assert.ok(!rootBody.includes('SECRET_CONSOLE'));
+
+    // 未登录访问 /app.js -> 401 且不泄漏脚本
+    const resAppJs = await fetch(`${base}/app.js`, { redirect: 'manual' });
+    assert.equal(resAppJs.status, 401);
+    const appJsBody = await resAppJs.text();
+    assert.ok(!appJsBody.includes('SECRET_APP_JS'));
+
+    // 访问 /login -> 200 下发登录页并种下 bot_csrf Cookie
+    const resLogin = await fetch(`${base}/login`, { redirect: 'manual' });
+    assert.equal(resLogin.status, 200);
+    const loginHtml = await resLogin.text();
+    assert.ok(loginHtml.includes('LOGIN_PAGE'));
+    const setCookie = resLogin.headers.get('set-cookie') || '';
+    assert.ok(setCookie.includes('bot_csrf='));
+
+    // 公开资源 /login.js 与 /theme-init.js 放行
+    const resLoginJs = await fetch(`${base}/login.js`);
+    assert.equal(resLoginJs.status, 200);
+    const resTheme = await fetch(`${base}/theme-init.js`);
+    assert.equal(resTheme.status, 200);
+  } finally {
+    server.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

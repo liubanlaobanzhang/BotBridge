@@ -20,6 +20,26 @@ import type { WxClient } from './wxClient.js';
 
 const MUTATING_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
 
+const PUBLIC_STATIC_PATHS = new Set([
+  '/login',
+  '/login.html',
+  '/login.js',
+  '/theme-init.js',
+  '/logo.jpg',
+  '/favicon.ico',
+]);
+
+export function sanitizeNextPath(raw: unknown): string {
+  if (typeof raw !== 'string') return '/';
+  const trimmed = raw.trim();
+  if (!trimmed.startsWith('/') || trimmed.startsWith('//')) return '/';
+  if (trimmed.includes('\\') || /[\u0000-\u001f\u007f]/.test(trimmed)) return '/';
+  const qIdx = trimmed.indexOf('?');
+  const pathOnly = (qIdx >= 0 ? trimmed.slice(0, qIdx) : trimmed).toLowerCase();
+  if (pathOnly === '/login' || pathOnly === '/login.html') return '/';
+  return trimmed;
+}
+
 const CSP_HEADER_VALUE =
   "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'";
 
@@ -84,6 +104,56 @@ export function createServer(
   const safeSettings = () => redactSettingsForClient(config.getSettings(), config.rootDir);
 
   const publicDir = path.join(rootDir, 'public');
+
+  // 独立登录页路由：已登录或本地免密时跳回目标页，未登录时下发 login.html 并确保 CSRF Cookie
+  const serveLoginPage = (req: Request, res: Response) => {
+    const safeNext = sanitizeNextPath(req.query.next);
+    if (auth.isAuthenticated(req)) {
+      res.setHeader('Cache-Control', 'no-store');
+      res.redirect(302, safeNext);
+      return;
+    }
+    auth.ensureCsrfCookie(req, res);
+    res.setHeader('Cache-Control', 'no-store');
+    res.sendFile(path.join(publicDir, 'login.html'));
+  };
+  app.get('/login', serveLoginPage);
+  app.get('/login.html', serveLoginPage);
+
+  // 页面与静态资源严格鉴权拦截（未登录不得获取主控制台 HTML / JS / 资源）
+  app.use((req: Request, res: Response, next: NextFunction) => {
+    if (req.path.startsWith('/api/')) {
+      next();
+      return;
+    }
+    const method = req.method.toUpperCase();
+    if (method !== 'GET' && method !== 'HEAD') {
+      next();
+      return;
+    }
+    if (PUBLIC_STATIC_PATHS.has(req.path)) {
+      next();
+      return;
+    }
+    if (auth.isAuthenticated(req)) {
+      next();
+      return;
+    }
+    const accept = String(req.headers.accept || '').toLowerCase();
+    const isHtmlEntry = req.path === '/' || req.path === '/index.html' || accept.includes('text/html');
+    res.setHeader('Cache-Control', 'no-store');
+    if (isHtmlEntry) {
+      const nextPath = sanitizeNextPath(req.originalUrl);
+      res.redirect(302, `/login?next=${encodeURIComponent(nextPath)}`);
+      return;
+    }
+    res.status(401).json({
+      ok: false,
+      authRequired: true,
+      error: '管理控制面需要登录验证',
+    });
+  });
+
   app.use(express.static(publicDir));
 
   // --- 公开鉴权端点 ---

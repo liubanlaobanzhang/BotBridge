@@ -2164,29 +2164,6 @@
     }
     .toast.show { opacity: 1; transform: translateY(0); }
 
-    .auth-overlay {
-      position: fixed;
-      inset: 0;
-      background: var(--overlay-bg);
-      backdrop-filter: blur(8px);
-      display: none;
-      align-items: center;
-      justify-content: center;
-      z-index: 150;
-      padding: 20px;
-    }
-    .auth-overlay.show { display: flex; }
-
-    .auth-box {
-      width: 100%;
-      max-width: 420px;
-      background: var(--panel);
-      border: 1px solid var(--border);
-      border-radius: var(--radius);
-      padding: 24px;
-      box-shadow: var(--modal-shadow);
-    }
-
     .section-bar {
       display: flex;
       justify-content: space-between;
@@ -2454,30 +2431,6 @@
   </style>
 </head>
 <body>
-  <!-- 远程访问登录验证遮罩 -->
-  <div id="auth-overlay" class="auth-overlay" role="dialog" aria-modal="true" aria-labelledby="auth-dialog-title">
-    <div class="auth-box">
-      <h2 id="auth-dialog-title" class="sheet-title">远程访问安全验证</h2>
-      <div class="subtext" id="auth-desc" style="margin-bottom:16px;">检测到远程连接，请输入管理密码（Token 有效期 3 小时）</div>
-
-      <div id="auth-step-1">
-        <div class="subtext" style="margin-bottom:6px;">管理密码</div>
-        <input id="login-password" type="password" aria-label="管理密码" placeholder="输入管理密码..." autocomplete="current-password" />
-        <button type="button" id="btn-login-submit" class="primary" style="width:100%;margin-top:12px;">验证密码</button>
-      </div>
-
-      <div id="auth-step-2" style="display:none;">
-        <div class="inset-band active" style="margin-bottom:12px;">
-          <span>密码已通过，请完成第二步 <strong>Passkey 通行密钥</strong> 校验。</span>
-        </div>
-        <button type="button" id="btn-login-passkey" class="primary" style="width:100%;">使用 Passkey 完成两步验证</button>
-        <button type="button" id="btn-login-back" style="width:100%;margin-top:8px;">返回重新输入密码</button>
-      </div>
-
-      <div id="auth-error" role="alert" style="color:var(--red);font-size:var(--text-sm);margin-top:10px;min-height:18px;"></div>
-    </div>
-  </div>
-
   <div id="topbar-sentinel" aria-hidden="true"></div>
   <header class="topbar-sticky" id="topbar-sticky">
     <div class="topbar-surface">

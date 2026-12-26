@@ -1,0 +1,356 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="color-scheme" content="light dark" />
+  <meta id="meta-theme-color" name="theme-color" content="#F6F7F5" />
+  <script src="/theme-init.js"></script>
+  <title>登录 | Gemini 哈基米猫猫 控制台</title>
+  <link rel="icon" type="image/jpeg" href="/logo.jpg" />
+  <style>
+    :root {
+      color-scheme: light dark;
+      --bg-light: #F6F7F5;
+      --bg-dark: #0F1512;
+      --panel-light: #FFFFFF;
+      --panel-dark: #161E1A;
+      --panel-2-light: #F0F3F0;
+      --panel-2-dark: #1D2722;
+      --border-light: #E2E7E3;
+      --border-dark: #27342E;
+      --border-strong-light: #C9D2CC;
+      --border-strong-dark: #384A42;
+      --text-light: #151B18;
+      --text-dark: #E6EFEA;
+      --muted-light: #48544E;
+      --muted-dark: #9EB0A6;
+      --accent-light: #127A4E;
+      --accent-dark: #34D399;
+      --accent-hover-light: #0E643F;
+      --accent-hover-dark: #22C088;
+      --accent-soft-light: #E7F4EE;
+      --accent-soft-dark: rgba(52, 211, 153, 0.14);
+      --accent-border-light: rgba(18, 122, 78, 0.28);
+      --accent-border-dark: rgba(52, 211, 153, 0.34);
+      --on-accent-light: #FFFFFF;
+      --on-accent-dark: #062419;
+      --red-light: #C81E1E;
+      --red-dark: #F87171;
+      --shadow-light: 0 20px 56px rgba(21, 27, 24, 0.1);
+      --shadow-dark: 0 24px 64px rgba(0, 0, 0, 0.48);
+
+      --bg: var(--bg-light);
+      --panel: var(--panel-light);
+      --panel-2: var(--panel-2-light);
+      --border: var(--border-light);
+      --border-strong: var(--border-strong-light);
+      --text: var(--text-light);
+      --muted: var(--muted-light);
+      --accent: var(--accent-light);
+      --accent-hover: var(--accent-hover-light);
+      --accent-soft: var(--accent-soft-light);
+      --accent-border: var(--accent-border-light);
+      --on-accent: var(--on-accent-light);
+      --red: var(--red-light);
+      --shadow: var(--shadow-light);
+      --font-sans: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+    }
+
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: var(--bg-dark);
+        --panel: var(--panel-dark);
+        --panel-2: var(--panel-2-dark);
+        --border: var(--border-dark);
+        --border-strong: var(--border-strong-dark);
+        --text: var(--text-dark);
+        --muted: var(--muted-dark);
+        --accent: var(--accent-dark);
+        --accent-hover: var(--accent-hover-dark);
+        --accent-soft: var(--accent-soft-dark);
+        --accent-border: var(--accent-border-dark);
+        --on-accent: var(--on-accent-dark);
+        --red: var(--red-dark);
+        --shadow: var(--shadow-dark);
+      }
+    }
+
+    :root:has(> head > meta[name="color-scheme"][content="dark"]) { color-scheme: dark; }
+    :root:has(> head > meta[name="color-scheme"][content="light"]) { color-scheme: light; }
+
+    @supports (color: light-dark(white, black)) {
+      :root {
+        --bg: light-dark(var(--bg-light), var(--bg-dark));
+        --panel: light-dark(var(--panel-light), var(--panel-dark));
+        --panel-2: light-dark(var(--panel-2-light), var(--panel-2-dark));
+        --border: light-dark(var(--border-light), var(--border-dark));
+        --border-strong: light-dark(var(--border-strong-light), var(--border-strong-dark));
+        --text: light-dark(var(--text-light), var(--text-dark));
+        --muted: light-dark(var(--muted-light), var(--muted-dark));
+        --accent: light-dark(var(--accent-light), var(--accent-dark));
+        --accent-hover: light-dark(var(--accent-hover-light), var(--accent-hover-dark));
+        --accent-soft: light-dark(var(--accent-soft-light), var(--accent-soft-dark));
+        --accent-border: light-dark(var(--accent-border-light), var(--accent-border-dark));
+        --on-accent: light-dark(var(--on-accent-light), var(--on-accent-dark));
+        --red: light-dark(var(--red-light), var(--red-dark));
+        --shadow: light-dark(var(--shadow-light), var(--shadow-dark));
+      }
+    }
+
+    *, *::before, *::after { box-sizing: border-box; }
+
+    body {
+      margin: 0;
+      min-height: 100vh;
+      min-height: 100dvh;
+      font-family: var(--font-sans);
+      background:
+        radial-gradient(640px 360px at 15% 10%, var(--accent-soft), transparent 70%),
+        var(--bg);
+      color: var(--text);
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      padding: 24px 16px;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    .theme-btn {
+      position: fixed;
+      top: 18px;
+      right: 18px;
+      width: 40px;
+      height: 40px;
+      border-radius: 10px;
+      border: 1px solid var(--border);
+      background: var(--panel);
+      color: var(--text);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      cursor: pointer;
+      transition: border-color 160ms cubic-bezier(0.22, 1, 0.36, 1),
+                  background-color 160ms cubic-bezier(0.22, 1, 0.36, 1),
+                  color 160ms cubic-bezier(0.22, 1, 0.36, 1);
+    }
+
+    .theme-btn:hover {
+      border-color: var(--accent);
+      color: var(--accent);
+    }
+
+    .icon-sun { display: none; }
+    .icon-moon { display: block; }
+    @media (prefers-color-scheme: dark) {
+      :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .icon-sun { display: block; }
+      :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .icon-moon { display: none; }
+    }
+    :root:has(> head > meta[name="color-scheme"][content="dark"]) .icon-sun { display: block; }
+    :root:has(> head > meta[name="color-scheme"][content="dark"]) .icon-moon { display: none; }
+
+    .login-card {
+      width: 100%;
+      max-width: 420px;
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      padding: 28px 26px 24px;
+      box-shadow: var(--shadow);
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 14px;
+      margin-bottom: 18px;
+    }
+
+    .brand-mark {
+      width: 48px;
+      height: 48px;
+      border-radius: 12px;
+      overflow: hidden;
+      border: 1px solid var(--border);
+      flex-shrink: 0;
+      background: var(--panel-2);
+    }
+
+    .brand-mark img {
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+      display: block;
+    }
+
+    h1 {
+      margin: 0;
+      font-size: 1.25rem;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+      line-height: 1.25;
+    }
+
+    .subtext {
+      margin: 4px 0 0;
+      font-size: 0.8125rem;
+      color: var(--muted);
+      line-height: 1.5;
+    }
+
+    .field-label {
+      display: block;
+      font-size: 0.8125rem;
+      font-weight: 500;
+      color: var(--muted);
+      margin-bottom: 6px;
+    }
+
+    input[type="password"] {
+      width: 100%;
+      height: 42px;
+      padding: 0 12px;
+      border-radius: 8px;
+      border: 1px solid var(--border-strong);
+      background: var(--panel);
+      color: var(--text);
+      font-size: 0.875rem;
+      font-family: inherit;
+      transition: border-color 160ms cubic-bezier(0.22, 1, 0.36, 1),
+                  box-shadow 160ms cubic-bezier(0.22, 1, 0.36, 1);
+    }
+
+    input[type="password"]:focus {
+      outline: none;
+      border-color: var(--accent);
+      box-shadow: 0 0 0 3px var(--accent-soft);
+    }
+
+    .btn {
+      width: 100%;
+      height: 42px;
+      border-radius: 10px;
+      border: 1px solid var(--border-strong);
+      background: var(--panel);
+      color: var(--text);
+      font-family: inherit;
+      font-size: 0.875rem;
+      font-weight: 600;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 8px;
+      transition: background-color 160ms cubic-bezier(0.22, 1, 0.36, 1),
+                  border-color 160ms cubic-bezier(0.22, 1, 0.36, 1),
+                  color 160ms cubic-bezier(0.22, 1, 0.36, 1),
+                  opacity 160ms cubic-bezier(0.22, 1, 0.36, 1);
+    }
+
+    .btn:hover:not(:disabled) {
+      border-color: var(--accent);
+      color: var(--accent);
+    }
+
+    .btn.primary {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: var(--on-accent);
+    }
+
+    .btn.primary:hover:not(:disabled) {
+      background: var(--accent-hover);
+      border-color: var(--accent-hover);
+      color: var(--on-accent);
+    }
+
+    .btn:disabled {
+      opacity: 0.6;
+      cursor: not-allowed;
+    }
+
+    .notice {
+      padding: 10px 12px;
+      border-radius: 10px;
+      background: var(--accent-soft);
+      border: 1px solid var(--accent-border);
+      color: var(--accent);
+      font-size: 0.8125rem;
+      line-height: 1.5;
+      margin-bottom: 14px;
+    }
+
+    .err-msg {
+      margin-top: 12px;
+      min-height: 20px;
+      font-size: 0.8125rem;
+      color: var(--red);
+      line-height: 1.45;
+    }
+
+    .foot-note {
+      margin-top: 16px;
+      padding-top: 12px;
+      border-top: 1px solid var(--border);
+      font-size: 0.75rem;
+      color: var(--muted);
+      display: flex;
+      justify-content: space-between;
+      gap: 8px;
+      font-variant-numeric: tabular-nums;
+    }
+
+    :focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: 2px;
+    }
+  </style>
+</head>
+<body>
+  <button type="button" id="btn-theme-toggle" class="theme-btn" aria-label="切换浅色或深色主题" title="切换浅色 / 深色主题">
+    <svg class="icon-moon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+      <path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/>
+    </svg>
+    <svg class="icon-sun" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+      <circle cx="12" cy="12" r="4"/>
+      <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l1.41 1.41M19.07 4.93l1.41 1.41"/>
+    </svg>
+  </button>
+
+  <main class="login-card" role="main" aria-labelledby="login-title">
+    <div class="brand">
+      <div class="brand-mark" aria-hidden="true">
+        <img src="/logo.jpg" alt="" />
+      </div>
+      <div>
+        <h1 id="login-title">Gemini 哈基米猫猫</h1>
+        <p class="subtext" id="login-desc">安全登录以进入微信机器人控制面</p>
+      </div>
+    </div>
+
+    <div id="login-step-1">
+      <form id="login-form" autocomplete="on">
+        <label class="field-label" for="login-password">管理密码</label>
+        <input id="login-password" name="password" type="password" placeholder="请输入管理密码..." autocomplete="current-password" autofocus required />
+        <button type="submit" id="btn-login-submit" class="btn primary" style="margin-top:14px;">验证密码</button>
+      </form>
+    </div>
+
+    <div id="login-step-2" style="display:none;">
+      <div class="notice">密码已通过，请完成第二步 <strong>Passkey 通行密钥</strong> 校验。</div>
+      <button type="button" id="btn-login-passkey" class="btn primary">使用 Passkey 完成两步验证</button>
+      <button type="button" id="btn-login-back" class="btn" style="margin-top:10px;">返回重新输入密码</button>
+    </div>
+
+    <div id="login-error" class="err-msg" role="alert" aria-live="polite"></div>
+
+    <div class="foot-note">
+      <span id="login-source-note">正在检查连接状态...</span>
+      <span id="login-ttl-note">Token 3h</span>
+    </div>
+  </main>
+
+  <script src="/login.js"></script>
+</body>
+</html>

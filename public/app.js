@@ -708,14 +708,10 @@ function renderAuthStatus() {
   }
 }
 
-function showAuthOverlay(show) {
-  document.getElementById('auth-overlay').classList.toggle('show', show);
-  if (show) {
-    document.getElementById('auth-step-1').style.display = 'block';
-    document.getElementById('auth-step-2').style.display = 'none';
-    document.getElementById('auth-error').textContent = '';
-    pending2fa = null;
-  }
+function redirectToLogin() {
+  const next = (window.location.pathname || '/') + (window.location.search || '');
+  const target = next && next !== '/login' ? `/login?next=${encodeURIComponent(next)}` : '/login';
+  window.location.replace(target);
 }
 
 function renderHeader() {
@@ -2230,7 +2226,7 @@ function renderPersonaSelector(keepKey) {
 async function loadInitial() {
   const res = await fetch('/api/snapshot');
   if (res.status === 401) {
-    showAuthOverlay(true);
+    redirectToLogin();
     return false;
   }
   const data = await res.json();
@@ -2287,114 +2283,17 @@ async function bootstrap() {
   authStatus = await res.json();
   renderAuthStatus();
   if (!authStatus.authenticated) {
-    showAuthOverlay(true);
+    redirectToLogin();
     return;
   }
-  showAuthOverlay(false);
   const ok = await loadInitial();
   if (ok) connectSSE();
 }
 
-// --- 登录与 Passkey 两步验证事件 ---
-async function runPasskeyLogin() {
-  const errEl = document.getElementById('auth-error');
-  errEl.textContent = '';
-  if (!pending2fa) return;
-  if (!window.PublicKeyCredential || !navigator.credentials) {
-    errEl.textContent = '当前浏览器或非 HTTPS 远程环境不支持 Passkey WebAuthn';
-    return;
-  }
-  try {
-    const opts = pending2fa.options;
-    const publicKey = {
-      ...opts,
-      challenge: b64uToBuf(opts.challenge),
-      allowCredentials: (opts.allowCredentials || []).map(c => ({
-        ...c,
-        id: b64uToBuf(c.id),
-      })),
-    };
-    const cred = await navigator.credentials.get({ publicKey });
-    const payload = {
-      id: cred.id,
-      rawId: bufToB64u(cred.rawId),
-      type: cred.type,
-      response: {
-        authenticatorData: bufToB64u(cred.response.authenticatorData),
-        clientDataJSON: bufToB64u(cred.response.clientDataJSON),
-        signature: bufToB64u(cred.response.signature),
-        userHandle: cred.response.userHandle ? bufToB64u(cred.response.userHandle) : undefined,
-      },
-      clientExtensionResults: cred.getClientExtensionResults?.() || {},
-    };
-    const res = await fetch('/api/auth/passkey/login/verify', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ ticket: pending2fa.ticket, response: payload }),
-    });
-    const data = await res.json();
-    if (!data.ok) throw new Error(data.error);
-    authStatus = data.status;
-    renderAuthStatus();
-    showAuthOverlay(false);
-    await loadInitial();
-    connectSSE();
-    toast('Passkey 两步验证通过，Token 有效期 3 小时');
-  } catch (err) {
-    errEl.textContent = 'Passkey 验证失败: ' + (err.message || err);
-  }
-}
-
-document.getElementById('btn-login-submit').addEventListener('click', async () => {
-  const errEl = document.getElementById('auth-error');
-  errEl.textContent = '';
-  const password = document.getElementById('login-password').value;
-  if (!password) {
-    errEl.textContent = '请输入管理密码';
-    return;
-  }
-  try {
-    const res = await fetch('/api/auth/login', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ password }),
-    });
-    const data = await res.json();
-    if (!data.ok) throw new Error(data.error);
-    if (data.requiresPasskey) {
-      pending2fa = { ticket: data.ticket, options: data.options };
-      document.getElementById('auth-step-1').style.display = 'none';
-      document.getElementById('auth-step-2').style.display = 'block';
-      await runPasskeyLogin();
-      return;
-    }
-    authStatus = data.status;
-    renderAuthStatus();
-    showAuthOverlay(false);
-    await loadInitial();
-    connectSSE();
-    toast('登录成功，Token 有效期 3 小时');
-  } catch (err) {
-    errEl.textContent = err.message || String(err);
-  }
-});
-
-document.getElementById('login-password').addEventListener('keydown', (e) => {
-  if (e.key === 'Enter') document.getElementById('btn-login-submit').click();
-});
-
-document.getElementById('btn-login-passkey').addEventListener('click', runPasskeyLogin);
-document.getElementById('btn-login-back').addEventListener('click', () => {
-  document.getElementById('auth-step-1').style.display = 'block';
-  document.getElementById('auth-step-2').style.display = 'none';
-  pending2fa = null;
-});
-
 document.getElementById('btn-logout').addEventListener('click', async () => {
   await fetch('/api/auth/logout', { method: 'POST' });
   if (sseSource) sseSource.close();
-  await bootstrap();
-  toast('已退出登录');
+  redirectToLogin();
 });
 
 document.getElementById('btn-set-pwd').addEventListener('click', async () => {
