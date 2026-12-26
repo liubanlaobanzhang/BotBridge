@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
+import { domainToUnicode } from 'node:url';
 import { ProxyAgent, fetch as undiciFetch } from 'undici';
 import type { LogLevel, Settings } from './types.js';
 
@@ -12,6 +13,87 @@ const GROUNDING_HOST = 'vertexaisearch.cloud.google.com';
 const GROUNDING_PATH_PREFIX = '/grounding-api-redirect/';
 const CACHE_TTL_MS = 30 * 60 * 1000;
 const MAX_CACHE_ENTRIES = 500;
+const DNS_CACHE_TTL_MS = 10 * 60 * 1000;
+const MAX_DNS_CACHE_ENTRIES = 500;
+
+const CONFUSABLE_CHAR_MAP: Record<string, string> = {
+  // Cyrillic lookalikes
+  '\u0430': 'a', '\u0435': 'e', '\u0451': 'e', '\u0456': 'i', '\u0457': 'i',
+  '\u0458': 'j', '\u043e': 'o', '\u0440': 'p', '\u0441': 'c', '\u0443': 'y',
+  '\u0445': 'x', '\u0455': 's', '\u0501': 'd', '\u051b': 'q', '\u051d': 'w',
+  '\u04cf': 'l', '\u04bb': 'h', '\u043a': 'k', '\u043d': 'h', '\u0442': 't',
+  '\u0432': 'b', '\u0433': 'r', '\u043c': 'm', '\u043f': 'n', '\u0438': 'u',
+  '\u04d3': 'a', '\u04e7': 'o', '\u044c': 'b', '\u044f': 'r', '\u0437': '3',
+  '\u0444': 'f', '\u043b': 'n', '\u0434': 'd', '\u0491': 'g', '\u0454': 'e',
+  '\u04d1': 'a', '\u04e9': 'o', '\u050d': 'g',
+  // Greek lookalikes
+  '\u03b1': 'a', '\u03b2': 'b', '\u03b5': 'e', '\u03b9': 'i', '\u03ba': 'k',
+  '\u03bd': 'v', '\u03bf': 'o', '\u03c1': 'p', '\u03c4': 't', '\u03c5': 'u',
+  '\u03c7': 'x', '\u03c9': 'w', '\u03bc': 'm', '\u03b7': 'n', '\u03c2': 'c',
+  '\u03c3': 'o', '\u03b6': 'z', '\u03b3': 'y',
+};
+
+const INVISIBLE_UNICODE_RE = /[\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]/;
+const CYRILLIC_RE = /[\u0400-\u04ff]/;
+const GREEK_RE = /[\u0370-\u03ff]/;
+const ASCII_LATIN_RE = /[a-z]/;
+const PURE_ASCII_LABEL_RE = /^[a-z0-9-]+$/;
+
+function foldConfusableSkeleton(str: string): string {
+  const nfkd = str.normalize('NFKD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
+  let out = '';
+  for (const ch of nfkd) {
+    out += CONFUSABLE_CHAR_MAP[ch] ?? ch;
+  }
+  return out;
+}
+
+export function detectSuspiciousPunycodeDomain(rawHost: string): string | null {
+  const labels = rawHost.toLowerCase().replace(/\.+$/, '').split('.').filter(Boolean);
+  if (!labels.some((l) => l.startsWith('xn--'))) {
+    return null;
+  }
+
+  let unicodeHost = rawHost;
+  try {
+    unicodeHost = domainToUnicode(rawHost);
+  } catch {
+    return `非法 Punycode 域名 (${rawHost})`;
+  }
+
+  if (INVISIBLE_UNICODE_RE.test(unicodeHost)) {
+    return `域名包含不可见控制字符 (${rawHost})`;
+  }
+
+  const unicodeLabels = unicodeHost.toLowerCase().replace(/\.+$/, '').split('.').filter(Boolean);
+  for (let i = 0; i < labels.length; i++) {
+    if (!labels[i].startsWith('xn--')) continue;
+    const ul = unicodeLabels[i] || '';
+    if (!ul) continue;
+    const hasLatin = ASCII_LATIN_RE.test(ul);
+    const hasCyrillic = CYRILLIC_RE.test(ul);
+    const hasGreek = GREEK_RE.test(ul);
+    const hasNonAscii = /[^\x00-\x7f]/.test(ul);
+
+    if (hasLatin && (hasCyrillic || hasGreek)) {
+      return `疑似混合字符同形异义钓鱼域名 (${rawHost} -> ${unicodeHost})`;
+    }
+    const skel = foldConfusableSkeleton(ul);
+    if (hasNonAscii && PURE_ASCII_LABEL_RE.test(skel)) {
+      return `疑似 Punycode 同形异义钓鱼域名 (${rawHost} -> ${unicodeHost})`;
+    }
+  }
+
+  const joined = labels.join('.');
+  const skeletonHost = foldConfusableSkeleton(unicodeHost);
+  const hasBrandHint = TRUSTED_BRAND_FRAGMENTS.some(
+    (b) => joined.includes(b) || skeletonHost.includes(b),
+  );
+  if (hasBrandHint || labels.length >= 4) {
+    return `疑似 Punycode 同形字钓鱼域名 (${rawHost})`;
+  }
+  return null;
+}
 
 const DANGEROUS_EXTENSIONS = new Set([
   '.exe', '.bat', '.cmd', '.ps1', '.psm1', '.psd1', '.msi', '.msp',
@@ -54,6 +136,43 @@ interface CachedOutcome {
 }
 
 const resolutionCache = new Map<string, CachedOutcome>();
+const dnsLookupCache = new Map<
+  string,
+  { expiresAt: number; addrs: Array<{ address: string; family: number }> }
+>();
+
+export function clearLinkSafetyDnsCache(): void {
+  dnsLookupCache.clear();
+}
+
+function getCachedDnsLookup(
+  hostname: string,
+): Array<{ address: string; family: number }> | null {
+  const key = hostname.toLowerCase();
+  const hit = dnsLookupCache.get(key);
+  if (!hit) return null;
+  if (hit.expiresAt <= Date.now()) {
+    dnsLookupCache.delete(key);
+    return null;
+  }
+  return hit.addrs;
+}
+
+function setCachedDnsLookup(
+  hostname: string,
+  addrs: Array<{ address: string; family: number }>,
+): void {
+  if (!addrs.length) return;
+  const key = hostname.toLowerCase();
+  if (dnsLookupCache.size >= MAX_DNS_CACHE_ENTRIES) {
+    const firstKey = dnsLookupCache.keys().next().value;
+    if (firstKey) dnsLookupCache.delete(firstKey);
+  }
+  dnsLookupCache.set(key, {
+    expiresAt: Date.now() + DNS_CACHE_TTL_MS,
+    addrs,
+  });
+}
 
 function getCachedOutcome(url: string): UrlCheckOutcome | null {
   const hit = resolutionCache.get(url);
@@ -97,13 +216,22 @@ export function isValidGroundingRedirectUrl(rawUrl: string): boolean {
   try {
     const u = new URL(rawUrl);
     if (u.protocol !== 'https:') return false;
-    if (u.hostname.toLowerCase() !== GROUNDING_HOST) return false;
-    if (!u.pathname.startsWith(GROUNDING_PATH_PREFIX)) return false;
+    const hostNoDot = u.hostname.toLowerCase().replace(/\.+$/, '');
+    if (hostNoDot !== GROUNDING_HOST) return false;
+    if (u.port && u.port !== '443') return false;
+    if (!u.pathname.toLowerCase().startsWith(GROUNDING_PATH_PREFIX)) return false;
     if (u.username || u.password) return false;
     return true;
   } catch {
     return false;
   }
+}
+
+export function normalizeGroundingRedirectUrl(rawUrl: string): string {
+  const u = new URL(rawUrl);
+  const hostNoDot = u.hostname.toLowerCase().replace(/\.+$/, '');
+  const tail = u.pathname.slice(GROUNDING_PATH_PREFIX.length);
+  return `https://${hostNoDot}${GROUNDING_PATH_PREFIX}${tail}${u.search}${u.hash}`;
 }
 
 /**
@@ -205,7 +333,10 @@ async function dnsLookupWithTimeout(
  */
 export async function checkUrlSafetyLocal(
   rawUrl: string,
-  options?: { skipDns?: boolean },
+  options?: {
+    skipDns?: boolean;
+    dnsLookup?: (hostname: string) => Promise<Array<{ address: string; family: number }> | null>;
+  },
 ): Promise<{ safe: boolean; reason?: string; normalizedUrl?: string }> {
   if (!rawUrl || rawUrl.length > 4096) {
     return { safe: false, reason: 'URL 为空或长度超限' };
@@ -260,12 +391,9 @@ export async function checkUrlSafetyLocal(
   if (labels.length > 6) {
     return { safe: false, reason: `子域名层级异常过深 (${labels.length} 级)` };
   }
-  if (labels.some((l) => l.startsWith('xn--'))) {
-    const joined = labels.join('.');
-    const hasBrandHint = TRUSTED_BRAND_FRAGMENTS.some((b) => joined.includes(b));
-    if (hasBrandHint || labels.length >= 4) {
-      return { safe: false, reason: `疑似 Punycode 同形字钓鱼域名 (${rawHost})` };
-    }
+  const punyReason = detectSuspiciousPunycodeDomain(rawHost);
+  if (punyReason) {
+    return { safe: false, reason: punyReason };
   }
 
   // 6. 可执行文件 / 安装包下载后缀拦截
@@ -280,17 +408,34 @@ export async function checkUrlSafetyLocal(
     return { safe: false, reason: `拦截高危可执行/安装包下载链接 (${ext})` };
   }
 
-  // 7. DNS 解析复核（防止域名解析到内网/回环/元数据 IP）
+  // 7. DNS 解析复核（防止域名解析到内网/回环/元数据 IP；解析失败时 fail-closed，仅允许命中有效正向缓存）
   if (!options?.skipDns) {
-    const addrs = await dnsLookupWithTimeout(rawHost, 2000);
-    if (addrs && addrs.length > 0) {
-      for (const a of addrs) {
-        if (isPrivateOrReservedIp(a.address)) {
-          return {
-            safe: false,
-            reason: `域名 ${rawHost} 解析至内网或保留地址 (${a.address})`,
-          };
-        }
+    const addrs = options?.dnsLookup
+      ? await options.dnsLookup(rawHost)
+      : await dnsLookupWithTimeout(rawHost, 2500);
+    let effectiveAddrs: Array<{ address: string; family: number }> | null =
+      addrs && addrs.length > 0 ? addrs : null;
+    if (effectiveAddrs) {
+      if (!options?.dnsLookup) {
+        setCachedDnsLookup(rawHost, effectiveAddrs);
+      }
+    } else if (!options?.dnsLookup) {
+      effectiveAddrs = getCachedDnsLookup(rawHost);
+    }
+
+    if (!effectiveAddrs || effectiveAddrs.length === 0) {
+      return {
+        safe: false,
+        reason: `域名 ${rawHost} DNS 解析失败或超时（安全策略拒绝放行）`,
+      };
+    }
+
+    for (const a of effectiveAddrs) {
+      if (isPrivateOrReservedIp(a.address)) {
+        return {
+          safe: false,
+          reason: `域名 ${rawHost} 解析至内网或保留地址 (${a.address})`,
+        };
       }
     }
   }
@@ -446,6 +591,7 @@ export async function resolveGroundingRedirectInSandbox(
   if (!isValidGroundingRedirectUrl(redirectUrl)) {
     return { location: null, status: 0, error: '非法 grounding-api-redirect URL' };
   }
+  const normalizedRedirect = normalizeGroundingRedirectUrl(redirectUrl);
 
   const timeoutSec = Math.max(2, Math.min(30, Number(settings.linkSafety?.curlTimeoutSeconds ?? 8)));
   const proxyUrl = resolveProxyUrl(settings);
@@ -459,7 +605,7 @@ export async function resolveGroundingRedirectInSandbox(
       }
     }
 
-    let res = await execSandboxedCurlOnce(redirectUrl, {
+    let res = await execSandboxedCurlOnce(normalizedRedirect, {
       method: 'HEAD',
       timeoutSec,
       proxyUrl,
@@ -470,7 +616,7 @@ export async function resolveGroundingRedirectInSandbox(
       (!res.location || res.status < 300 || res.status >= 400) &&
       (res.status === 400 || res.status === 403 || res.status === 405)
     ) {
-      res = await execSandboxedCurlOnce(redirectUrl, {
+      res = await execSandboxedCurlOnce(normalizedRedirect, {
         method: 'GET',
         timeoutSec,
         proxyUrl,
@@ -481,7 +627,7 @@ export async function resolveGroundingRedirectInSandbox(
     if (res.status >= 300 && res.status < 400 && res.location) {
       // 处理相对 Location（理论上 Google 会返回绝对 URL）
       try {
-        const resolved = new URL(res.location, redirectUrl).toString();
+        const resolved = new URL(res.location, normalizedRedirect).toString();
         return { location: resolved, status: res.status };
       } catch {
         return { location: null, status: res.status, error: 'Location 头格式非法' };
@@ -685,18 +831,19 @@ interface LinkMatchToken {
   kind: 'markdown' | 'bare';
   label?: string;
   url: string;
+  isGrounding?: boolean;
 }
 
 /**
  * 查找文本中所有 Markdown 链接 `[label](https://vertexaisearch.cloud.google.com/grounding-api-redirect/...)`
- * 以及裸链接 `https://vertexaisearch.cloud.google.com/grounding-api-redirect/...`。
+ * 以及裸链接（大小写不敏感，兼容主机尾点）。
  */
 export function extractGroundingLinkTokens(text: string): LinkMatchToken[] {
   const tokens: LinkMatchToken[] = [];
   const mdRanges: Array<[number, number]> = [];
 
   // 1. 先匹配 Markdown 链接，支持 URL 内成对括号
-  const mdPrefixRe = /\[([^\]\r\n]+)\]\((https:\/\/vertexaisearch\.cloud\.google\.com\/grounding-api-redirect\/)/g;
+  const mdPrefixRe = /\[([^\]\r\n]+)\]\((https:\/\/vertexaisearch\.cloud\.google\.com\.*\/grounding-api-redirect\/)/gi;
   let m: RegExpExecArray | null;
   while ((m = mdPrefixRe.exec(text)) !== null) {
     const start = m.index;
@@ -713,19 +860,19 @@ export function extractGroundingLinkTokens(text: string): LinkMatchToken[] {
     if (depth === 0 && text[i] === ')') {
       const url = text.slice(urlStart, i);
       const end = i + 1;
-      tokens.push({ start, end, kind: 'markdown', label: m[1], url });
+      tokens.push({ start, end, kind: 'markdown', label: m[1], url, isGrounding: true });
       mdRanges.push([start, end]);
     }
   }
 
   // 2. 再匹配未落入 Markdown 链接范围的裸 URL
-  const bareRe = /https:\/\/vertexaisearch\.cloud\.google\.com\/grounding-api-redirect\/[^\s<>()[\]"'，。！？；：、）】》」』]+/g;
+  const bareRe = /https:\/\/vertexaisearch\.cloud\.google\.com\.*\/grounding-api-redirect\/[^\s<>()[\]"'，。！？；：、）】》」』]+/gi;
   while ((m = bareRe.exec(text)) !== null) {
     const start = m.index;
     const end = m.index + m[0].length;
     const insideMd = mdRanges.some(([rs, re]) => start >= rs && end <= re);
     if (insideMd) continue;
-    tokens.push({ start, end, kind: 'bare', url: m[0] });
+    tokens.push({ start, end, kind: 'bare', url: m[0], isGrounding: true });
   }
 
   tokens.sort((a, b) => a.start - b.start);
@@ -733,7 +880,65 @@ export function extractGroundingLinkTokens(text: string): LinkMatchToken[] {
 }
 
 /**
- * 根据检测结果替换文本中的 grounding-api-redirect 链接。
+ * 提取文本中所有出站 HTTP/HTTPS 链接（包含 grounding 跳转与普通裸/Markdown URL，大小写不敏感）。
+ */
+export function extractOutboundUrlTokens(text: string): Array<LinkMatchToken & { isGrounding: boolean }> {
+  const tokens: Array<LinkMatchToken & { isGrounding: boolean }> = [];
+  const mdRanges: Array<[number, number]> = [];
+
+  const mdPrefixRe = /\[([^\]\r\n]+)\]\((https?:\/\/)/gi;
+  let m: RegExpExecArray | null;
+  while ((m = mdPrefixRe.exec(text)) !== null) {
+    const start = m.index;
+    const urlStart = m.index + m[0].length - m[2].length;
+    let depth = 1;
+    let i = m.index + m[0].length;
+    while (i < text.length && depth > 0) {
+      const ch = text[i];
+      if (ch === '(') depth += 1;
+      else if (ch === ')') depth -= 1;
+      else if (/\s/.test(ch)) break;
+      if (depth > 0) i += 1;
+    }
+    if (depth === 0 && text[i] === ')') {
+      const url = text.slice(urlStart, i);
+      const end = i + 1;
+      tokens.push({
+        start,
+        end,
+        kind: 'markdown',
+        label: m[1],
+        url,
+        isGrounding: isValidGroundingRedirectUrl(url),
+      });
+      mdRanges.push([start, end]);
+    }
+  }
+
+  const bareRe = /https?:\/\/[^\s<>()[\]"'，。！？；：、）】》」』]+/gi;
+  while ((m = bareRe.exec(text)) !== null) {
+    const start = m.index;
+    let raw = m[0];
+    raw = raw.replace(/[.,;:!?'"]+$/, '');
+    if (!raw) continue;
+    const end = start + raw.length;
+    const insideMd = mdRanges.some(([rs, re]) => start >= rs && end <= re);
+    if (insideMd) continue;
+    tokens.push({
+      start,
+      end,
+      kind: 'bare',
+      url: raw,
+      isGrounding: isValidGroundingRedirectUrl(raw),
+    });
+  }
+
+  tokens.sort((a, b) => a.start - b.start);
+  return tokens;
+}
+
+/**
+ * 根据检测结果替换文本中的 grounding-api-redirect 与不安全出站链接。
  */
 export function applyGroundingLinkOutcomes(
   text: string,
@@ -747,20 +952,29 @@ export function applyGroundingLinkOutcomes(
   let out = '';
   let cursor = 0;
   let resolvedCount = 0;
+  let changed = false;
   const blockedAlerts: LinkSafetyBlockedAlert[] = [];
   const seenBlocked = new Set<string>();
 
   for (const tok of tokens) {
     out += text.slice(cursor, tok.start);
+    const originalSlice = text.slice(tok.start, tok.end);
     const outcome = outcomes.get(tok.url);
     if (outcome?.status === 'safe' && outcome.realUrl) {
-      resolvedCount += 1;
-      if (tok.kind === 'markdown') {
-        out += `[${tok.label}](${outcome.realUrl})`;
+      if (tok.isGrounding !== false) {
+        resolvedCount += 1;
+        changed = true;
+        if (tok.kind === 'markdown') {
+          out += `[${tok.label}](${outcome.realUrl})`;
+        } else {
+          out += outcome.realUrl;
+        }
       } else {
-        out += outcome.realUrl;
+        // 普通安全链接原样保留
+        out += originalSlice;
       }
     } else if (outcome?.status === 'unsafe') {
+      changed = true;
       const reason = outcome.reason || '未通过安全检测';
       if (tok.kind === 'markdown') {
         out += `${tok.label}（链接已因安全原因拦截）`;
@@ -777,6 +991,7 @@ export function applyGroundingLinkOutcomes(
         });
       }
     } else {
+      changed = true;
       // 解析失败或超时：剥离原始跳转链接，不裸发未校验重定向 URL
       if (tok.kind === 'markdown') {
         out += tok.label || '';
@@ -786,41 +1001,90 @@ export function applyGroundingLinkOutcomes(
   }
 
   out += text.slice(cursor);
+  if (!changed) {
+    return { text, resolvedCount: 0, blockedAlerts };
+  }
   const cleaned = out.replace(/[ \t]{2,}/g, ' ').replace(/\n{3,}/g, '\n\n').trim();
   return { text: cleaned, resolvedCount, blockedAlerts };
 }
 
 /**
  * 出站消息统一安全清洗入口：
- * 解析所有 grounding-api-redirect 302 背后的真实链接并执行第 1 层本地检测 + 可选第 2 层威胁情报扫描。
+ * - 解析所有 grounding-api-redirect（大小写不敏感、兼容尾点）302 背后的真实链接
+ * - 对非 grounding 的裸 URL 与 Markdown 链接也执行第 1 层本地检测 + 可选第 2 层威胁情报扫描
  */
 export async function sanitizeOutboundGroundingLinks(
   text: string,
   settings: Settings,
   options?: {
     logger?: (level: LogLevel, summary: string, detail?: unknown) => void;
+    checkLocalOptions?: {
+      skipDns?: boolean;
+      dnsLookup?: (hostname: string) => Promise<Array<{ address: string; family: number }> | null>;
+    };
   },
 ): Promise<SanitizeOutboundLinksResult> {
-  if (!text || !text.includes(GROUNDING_PREFIX)) {
+  if (!text || !/https?:\/\//i.test(text)) {
     return { text, resolvedCount: 0, blockedAlerts: [] };
   }
   if (settings.linkSafety?.enabled === false) {
     return { text, resolvedCount: 0, blockedAlerts: [] };
   }
 
-  const tokens = extractGroundingLinkTokens(text);
+  const tokens = extractOutboundUrlTokens(text);
   if (tokens.length === 0) {
     return { text, resolvedCount: 0, blockedAlerts: [] };
   }
 
-  const uniqueUrls = Array.from(new Set(tokens.map((t) => t.url)));
+  const urlTypeMap = new Map<string, boolean>();
+  for (const t of tokens) {
+    if (!urlTypeMap.has(t.url)) {
+      urlTypeMap.set(t.url, t.isGrounding);
+    }
+  }
   const outcomes = new Map<string, UrlCheckOutcome>();
   const log = options?.logger;
 
-  for (const rawUrl of uniqueUrls) {
+  for (const [rawUrl, isGrounding] of urlTypeMap.entries()) {
     const cached = getCachedOutcome(rawUrl);
     if (cached) {
       outcomes.set(rawUrl, cached);
+      continue;
+    }
+
+    if (!isGrounding) {
+      const localCheck = await checkUrlSafetyLocal(rawUrl, options?.checkLocalOptions);
+      if (!localCheck.safe) {
+        const outcome: UrlCheckOutcome = {
+          status: 'unsafe',
+          realUrl: rawUrl,
+          reason: localCheck.reason || '本地安全规则拦截',
+        };
+        outcomes.set(rawUrl, outcome);
+        setCachedOutcome(rawUrl, outcome);
+        log?.('warn', `[外链安全检测] 第 1 层本地拦截不安全链接: ${rawUrl} (${outcome.reason})`);
+        continue;
+      }
+
+      const safeUrl = localCheck.normalizedUrl || rawUrl;
+      const extCheck = await checkUrlSafetyExternal(safeUrl, settings, log);
+      if (!extCheck.safe) {
+        const outcome: UrlCheckOutcome = {
+          status: 'unsafe',
+          realUrl: safeUrl,
+          reason: extCheck.reason || '外部威胁情报拦截',
+        };
+        outcomes.set(rawUrl, outcome);
+        setCachedOutcome(rawUrl, outcome);
+        log?.('warn', `[外链安全检测] 第 2 层外部引擎拦截不安全链接: ${safeUrl} (${outcome.reason})`);
+        continue;
+      }
+
+      outcomes.set(rawUrl, {
+        status: 'safe',
+        realUrl: rawUrl,
+        degraded: extCheck.degraded,
+      });
       continue;
     }
 
@@ -831,7 +1095,7 @@ export async function sanitizeOutboundGroundingLinks(
       continue;
     }
 
-    const localCheck = await checkUrlSafetyLocal(resolved.location);
+    const localCheck = await checkUrlSafetyLocal(resolved.location, options?.checkLocalOptions);
     if (!localCheck.safe) {
       const outcome: UrlCheckOutcome = {
         status: 'unsafe',
