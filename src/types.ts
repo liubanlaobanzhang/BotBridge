@@ -67,6 +67,8 @@ export interface WatchChatConfig {
   effortOverride?: EffortLevel | '';
   /** 私聊是否允许触发工作台授权提醒（仅对 type='direct' 生效，默认 true） */
   workbenchEnabled?: boolean;
+  /** 是否允许在该会话自主发送表情包（默认跟随全局 stickers.enabled） */
+  stickersEnabled?: boolean;
   memberThresholds?: Record<string, MemberThresholdOverride>;
 }
 
@@ -563,6 +565,13 @@ export interface BotSettings {
   maxLogEntries: number;
 }
 
+export interface StickerSettings {
+  enabled: boolean;
+  cooldownSeconds: number;
+  maxPerReply: number;
+  autoTagOnImport: boolean;
+}
+
 export interface Settings {
   wx: WxSettings;
   agy: AgySettings;
@@ -570,6 +579,7 @@ export interface Settings {
   watchChats: WatchChatConfig[];
   context: ContextSettings;
   media?: MediaSettings;
+  stickers?: StickerSettings;
   linkSafety?: LinkSafetySettings;
   decision?: DecisionSettings;
   dshFallback?: DshFallbackSettings;

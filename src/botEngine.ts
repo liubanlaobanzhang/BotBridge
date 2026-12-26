@@ -15,6 +15,7 @@ import { sanitizeOutboundGroundingLinks } from './linkSafety.js';
 import type { BotLogger } from './logger.js';
 import { DiaryMemoryStore, isConfiguredAdmin } from './memoryStore.js';
 import { MetricsStore, type MetricsRange, type MetricsTimeSeriesResult } from './metricsStore.js';
+import { StickerStore } from './stickerStore.js';
 import { isEmptyMentionMessage, isMentioningSelf } from './mentionUtils.js';
 import {
   assertPathInsideRoot,
@@ -72,6 +73,7 @@ export class BotEngine extends EventEmitter {
   private readonly geminiLive?: GeminiLiveClient;
   private readonly store: StateStore;
   private readonly metrics: MetricsStore;
+  private readonly stickers: StickerStore;
   private readonly fastReplyPool: AgyFastReplyPool;
   private readonly memoryStore: DiaryMemoryStore;
   private readonly identityStore: IdentityStore;
@@ -128,6 +130,7 @@ export class BotEngine extends EventEmitter {
     this.decision = decision;
     this.store = store;
     this.metrics = new MetricsStore(config.rootDir);
+    this.stickers = new StickerStore(config.rootDir);
     this.geminiLive = geminiLive;
     this.fastReplyPool = new AgyFastReplyPool(agy, config, logger, () => this.emitState());
     this.memoryStore = new DiaryMemoryStore(config.rootDir);
@@ -724,6 +727,21 @@ export class BotEngine extends EventEmitter {
               throw new Error(check.reason || '附件未通过被动文件安全校验');
             }
             result = await this.wx.sendFile(targetThread, verifiedPath);
+          } else if (method === 'send_wx_sticker') {
+            const targetThread = String(payload.threadId);
+            const stickerId = String(payload.stickerId || '').trim();
+            if (targetThread !== handle.chatId) {
+              throw new Error(`拒绝跨会话发送表情包: ${targetThread} !== ${handle.chatId}`);
+            }
+            const entry = this.stickers.get(stickerId);
+            if (!entry || entry.enabled === false) {
+              throw new Error(`表情包不存在或未启用: ${stickerId}`);
+            }
+            result = await this.wx.sendSticker(targetThread, entry.id, {
+              pack: entry.pack,
+              quoteMessageId: payload.quoteMessageId ? String(payload.quoteMessageId) : undefined,
+            });
+            this.stickers.incrementUsed(entry.id);
           } else if (method === 'get_workbench_grant') {
             result = this.workbench.getActiveValidGrant(handle.chatId);
           } else if (method === 'check_workbench_for_direct') {
@@ -1199,6 +1217,10 @@ export class BotEngine extends EventEmitter {
 
   getMetricsTimeSeries(range: MetricsRange): MetricsTimeSeriesResult {
     return this.metrics.getTimeSeries(range);
+  }
+
+  getStickerStore(): StickerStore {
+    return this.stickers;
   }
 
   async reloadConfig(): Promise<void> {

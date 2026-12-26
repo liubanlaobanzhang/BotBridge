@@ -3605,6 +3605,7 @@
         <nav class="anchor-nav" aria-label="系统与安全目录">
           <div class="anchor-nav-title">目录导航</div>
           <button type="button" class="anchor-link active" aria-current="page" data-anchor-target="sec-sys-wx">微信与媒体</button>
+          <button type="button" class="anchor-link" data-anchor-target="sec-sys-stickers">表情包库管理</button>
           <button type="button" class="anchor-link" data-anchor-target="sec-sys-links">外链安全检测</button>
           <button type="button" class="anchor-link" data-anchor-target="sec-sys-auth">认证与 Passkey</button>
           <button type="button" class="anchor-link" data-anchor-target="sec-sys-restart">服务重启与维护</button>
@@ -3650,6 +3651,42 @@
             <div class="check-row"><button type="button" data-switch-tab="thresholds" data-anchor-target="sec-th-context">前往缓存保留阈值</button></div>
           </div>
         </div>
+          </div>
+          <div id="sec-sys-stickers" class="anchor-section" hidden>
+            <div class="card">
+              <div class="card-header">
+                <div>
+                  <h3 class="card-title">表情包库管理（混合模式 + 自动识图打标）</h3>
+                  <div class="subtext">可同步微信收藏表情或上传本地图片/GIF 入库；模型在对话中会克制地按 [sticker:ID] 自主发送</div>
+                </div>
+                <div class="actions">
+                  <button type="button" id="btn-stk-sync">同步微信收藏</button>
+                  <button type="button" class="primary" id="btn-stk-save-cfg">保存表情包策略</button>
+                </div>
+              </div>
+              <div class="form-grid" style="margin-bottom:14px;">
+                <div class="check-row"><input id="stk-enabled" type="checkbox" checked /><label for="stk-enabled">允许模型自主发表情包</label></div>
+                <div class="check-row"><input id="stk-autotag" type="checkbox" checked /><label for="stk-autotag">入库时自动识图生成语义标签</label></div>
+                <div><div class="subtext" style="margin-bottom:4px;">发送冷却秒数 (cooldownSeconds)</div><input id="stk-cooldown" type="number" min="0" max="3600" value="60" /></div>
+                <div><div class="subtext" style="margin-bottom:4px;">单次回复最多发送 (maxPerReply)</div><input id="stk-max-reply" type="number" min="1" max="3" value="1" /></div>
+              </div>
+              <div class="quota-box" style="margin-bottom:14px;">
+                <div style="font-weight:600;font-size:13px;margin-bottom:8px;">上传本地图片 / GIF 入库</div>
+                <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center;">
+                  <input id="stk-upload-file" type="file" accept="image/png,image/jpeg,image/gif,image/webp" style="max-width:260px;" />
+                  <input id="stk-upload-desc" type="text" placeholder="描述（留空自动识图）" style="max-width:220px;" />
+                  <input id="stk-upload-tags" type="text" placeholder="标签，逗号分隔（可选）" style="max-width:200px;" />
+                  <button type="button" class="primary compact" id="btn-stk-upload">上传并入库</button>
+                </div>
+              </div>
+              <div style="display:flex;gap:10px;align-items:center;margin-bottom:10px;flex-wrap:wrap;">
+                <span class="subtext">测试发送目标会话：</span>
+                <select id="stk-test-chat" style="max-width:260px;"></select>
+              </div>
+              <div id="stk-grid" style="display:grid;grid-template-columns:repeat(auto-fill,minmax(240px,1fr));gap:12px;">
+                <div class="subtext">正在加载表情包库...</div>
+              </div>
+            </div>
           </div>
           <div id="sec-sys-links" class="anchor-section" hidden>
             <div class="card">

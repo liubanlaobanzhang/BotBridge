@@ -8,6 +8,11 @@ import { ConfigManager } from '../dist/config.js';
 import { BotLogger } from '../dist/logger.js';
 import { METRICS_BUCKET_MS, MetricsStore } from '../dist/metricsStore.js';
 import { createServer, sanitizeNextPath } from '../dist/server.js';
+import {
+  detectImageMimeFromMagic,
+  extractStickerTokens,
+  StickerStore,
+} from '../dist/stickerStore.js';
 
 function makeTempProject() {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gw-panel-test-'));
@@ -207,6 +212,41 @@ test('MetricsStore aggregates 4h/1d/7d buckets accurately and prunes old entries
     assert.equal(s7d.points.length, 56);
     assert.equal(s7d.bucketMinutes, 180);
     assert.equal(s7d.summary.dshCalls, 0); // 9 天前数据已裁剪
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('extractStickerTokens filters unknown IDs, enforces maxCount, and handles sticker-only replies', () => {
+  const valid = new Set(['cat_happy', 'cat_sleep']);
+  const r1 = extractStickerTokens('好耶！[sticker:cat_happy] [sticker:fake_id] [sticker:cat_sleep]', valid, 1);
+  assert.equal(r1.cleanedText, '好耶！');
+  assert.deepEqual(r1.stickerIds, ['cat_happy']);
+
+  const r2 = extractStickerTokens('[sticker:cat_sleep]', valid, 1);
+  assert.equal(r2.cleanedText, '');
+  assert.deepEqual(r2.stickerIds, ['cat_sleep']);
+
+  const r3 = extractStickerTokens('晚安 [sticker:cat_happy] [sticker:cat_happy] [sticker:cat_sleep]', valid, 2);
+  assert.equal(r3.cleanedText, '晚安');
+  assert.deepEqual(r3.stickerIds, ['cat_happy', 'cat_sleep']);
+});
+
+test('StickerStore persists entries, updates metadata, and detects image magic bytes', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gw-sticker-test-'));
+  try {
+    const store = new StickerStore(root);
+    store.upsert({ id: 'stk1', source: 'uploaded', description: '开心摇摆', tags: ['开心'], mood: '开心' });
+    assert.equal(store.getEnabledIds().has('stk1'), true);
+    store.updateMeta('stk1', { enabled: false, description: '开心摇摆2' });
+    assert.equal(store.getEnabledIds().has('stk1'), false);
+    assert.equal(store.get('stk1')?.description, '开心摇摆2');
+    store.incrementUsed('stk1');
+    assert.equal(store.get('stk1')?.usedCount, 1);
+
+    const pngHeader = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    assert.deepEqual(detectImageMimeFromMagic(pngHeader), { mime: 'image/png', ext: '.png' });
+    assert.equal(detectImageMimeFromMagic(Buffer.from('MZ\x90\x00')), null);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

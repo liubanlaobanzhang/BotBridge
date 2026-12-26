@@ -18,7 +18,11 @@ import {
   upsertExternalSecrets,
 } from './securityUtils.js';
 import type { EffortLevel } from './types.js';
-import type { WxClient } from './wxClient.js';
+import {
+  autoTagStickerImage,
+  detectImageMimeFromMagic,
+} from './stickerStore.js';
+import { detectExecutableFile, type WxClient } from './wxClient.js';
 
 const MUTATING_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
 
@@ -1409,6 +1413,266 @@ export function createServer(
 
       void engine.refreshWxIdentityAndChats().catch(() => undefined);
       res.json({ ok: true, target: 'wx', output, verifiedBy });
+    } catch (err) {
+      res.status(400).json({ ok: false, error: (err as Error).message });
+    }
+  });
+
+  // ============================================================================
+  // 表情包库管理（混合模式：同步微信收藏 + 上传本地图片/GIF + 自动识图打标）
+  // ============================================================================
+
+  const getStickerSettings = () => {
+    const cur = config.getSettings().stickers;
+    return {
+      enabled: cur?.enabled !== false,
+      cooldownSeconds: cur?.cooldownSeconds ?? 60,
+      maxPerReply: cur?.maxPerReply ?? 1,
+      autoTagOnImport: cur?.autoTagOnImport !== false,
+    };
+  };
+
+  app.get('/api/stickers', (_req: Request, res: Response) => {
+    res.json({
+      ok: true,
+      settings: getStickerSettings(),
+      items: engine.getStickerStore().list(),
+    });
+  });
+
+  app.post('/api/stickers/sync', async (_req: Request, res: Response) => {
+    try {
+      const store = engine.getStickerStore();
+      const sCfg = getStickerSettings();
+      await wx.syncSavedStickers().catch(() => undefined);
+      const saved = await wx.listSavedStickers();
+      let imported = 0;
+      let tagged = 0;
+
+      for (const raw of saved) {
+        const id = String(raw.id || raw.md5 || raw.contentId || '').trim();
+        if (!id) continue;
+        const existing = store.get(id);
+        let previewFile = existing?.previewFile;
+        let mime = 'image/png';
+
+        if (!previewFile) {
+          const tmpOut = path.join(store.cacheDir, `tmp_${Date.now()}_${Math.random().toString(36).slice(2, 6)}.png`);
+          try {
+            fs.mkdirSync(store.cacheDir, { recursive: true });
+            await wx.downloadSavedSticker(id, tmpOut);
+            if (fs.existsSync(tmpOut)) {
+              const buf = fs.readFileSync(tmpOut);
+              const detected = detectImageMimeFromMagic(buf);
+              if (detected) {
+                mime = detected.mime;
+                previewFile = store.savePreviewFile(id, buf, detected.ext);
+              }
+              try { fs.unlinkSync(tmpOut); } catch {}
+            }
+          } catch {
+            try { if (fs.existsSync(tmpOut)) fs.unlinkSync(tmpOut); } catch {}
+          }
+        }
+
+        let description = existing?.description || String(raw.caption || raw.description || '').trim();
+        let mood = existing?.mood;
+        let tags = existing?.tags || [];
+
+        if (sCfg.autoTagOnImport && !existing && previewFile) {
+          const fullPreview = store.resolvePreviewPath(previewFile);
+          if (fullPreview) {
+            const auto = await autoTagStickerImage(fullPreview, mime, aiStudio);
+            if (auto) {
+              description = auto.description;
+              mood = auto.mood;
+              tags = auto.tags;
+              tagged += 1;
+            }
+          }
+        }
+
+        store.upsert({
+          id,
+          pack: typeof raw.pack === 'string' ? raw.pack : undefined,
+          source: 'wx_saved',
+          description: description || '微信收藏表情',
+          mood,
+          tags,
+          previewFile,
+        });
+        if (!existing) imported += 1;
+      }
+
+      res.json({
+        ok: true,
+        totalWx: saved.length,
+        imported,
+        tagged,
+        items: store.list(),
+      });
+    } catch (err) {
+      res.status(500).json({ ok: false, error: (err as Error).message });
+    }
+  });
+
+  app.post(
+    '/api/stickers/upload',
+    express.json({ limit: '15mb' }),
+    async (req: Request, res: Response) => {
+      const store = engine.getStickerStore();
+      let tmpFile: string | null = null;
+      try {
+        const body = req.body || {};
+        const filename = String(body.filename || 'sticker.png').trim();
+        const rawB64 = String(body.dataBase64 || '').replace(/^data:[^;]+;base64,/i, '').trim();
+        if (!rawB64) {
+          res.status(400).json({ ok: false, error: '缺少图片数据' });
+          return;
+        }
+        const buf = Buffer.from(rawB64, 'base64');
+        if (buf.length === 0 || buf.length > 10 * 1024 * 1024) {
+          res.status(400).json({ ok: false, error: '图片大小需在 1B 到 10MB 之间' });
+          return;
+        }
+        const detected = detectImageMimeFromMagic(buf);
+        if (!detected) {
+          res.status(400).json({ ok: false, error: '仅支持真实 PNG / JPG / GIF / WEBP 图片' });
+          return;
+        }
+
+        fs.mkdirSync(store.cacheDir, { recursive: true });
+        tmpFile = path.join(store.cacheDir, `upload_${Date.now()}_${Math.random().toString(36).slice(2, 8)}${detected.ext}`);
+        fs.writeFileSync(tmpFile, buf);
+
+        const execReason = detectExecutableFile(tmpFile, filename, detected.mime);
+        if (execReason) {
+          res.status(400).json({ ok: false, error: `已拦截高风险文件: ${execReason}` });
+          return;
+        }
+
+        const addRes = await wx.addStickerFromFile(tmpFile);
+        const rawSticker = (addRes?.sticker || addRes?.item || addRes) as Record<string, unknown>;
+        const stickerId = String(rawSticker?.id || rawSticker?.md5 || rawSticker?.contentId || '').trim();
+        if (!stickerId) {
+          throw new Error('wx stickers add 未返回有效的表情包 ID');
+        }
+
+        const previewFile = store.savePreviewFile(stickerId, buf, detected.ext);
+        let description = typeof body.description === 'string' ? body.description.trim() : '';
+        let mood = typeof body.mood === 'string' ? body.mood.trim() : '';
+        let tags: string[] = Array.isArray(body.tags)
+          ? body.tags.map((t: unknown) => String(t).trim()).filter(Boolean)
+          : typeof body.tags === 'string'
+            ? body.tags.split(/[,，\s]+/).map((t: string) => t.trim()).filter(Boolean)
+            : [];
+
+        const shouldAutoTag =
+          (typeof body.autoTag === 'boolean' ? body.autoTag : getStickerSettings().autoTagOnImport) &&
+          !description;
+        if (shouldAutoTag) {
+          const auto = await autoTagStickerImage(tmpFile, detected.mime, aiStudio);
+          if (auto) {
+            description = auto.description;
+            if (!mood) mood = auto.mood;
+            if (tags.length === 0) tags = auto.tags;
+          }
+        }
+
+        const item = store.upsert({
+          id: stickerId,
+          source: 'uploaded',
+          description: description || path.basename(filename, path.extname(filename)) || '上传表情包',
+          mood: mood || undefined,
+          tags,
+          previewFile,
+          enabled: true,
+        });
+
+        res.json({ ok: true, item, items: store.list() });
+      } catch (err) {
+        res.status(400).json({ ok: false, error: (err as Error).message });
+      } finally {
+        if (tmpFile) {
+          try { if (fs.existsSync(tmpFile)) fs.unlinkSync(tmpFile); } catch {}
+        }
+      }
+    },
+  );
+
+  app.patch('/api/stickers/:id', (req: Request, res: Response) => {
+    try {
+      const id = decodeURIComponent(String(req.params.id || ''));
+      const body = req.body || {};
+      const item = engine.getStickerStore().updateMeta(id, {
+        description: typeof body.description === 'string' ? body.description : undefined,
+        mood: typeof body.mood === 'string' ? body.mood : undefined,
+        tags: Array.isArray(body.tags)
+          ? body.tags
+          : typeof body.tags === 'string'
+            ? body.tags.split(/[,，\s]+/).filter(Boolean)
+            : undefined,
+        enabled: typeof body.enabled === 'boolean' ? body.enabled : undefined,
+      });
+      res.json({ ok: true, item, items: engine.getStickerStore().list() });
+    } catch (err) {
+      res.status(400).json({ ok: false, error: (err as Error).message });
+    }
+  });
+
+  app.delete('/api/stickers/:id', async (req: Request, res: Response) => {
+    try {
+      const id = decodeURIComponent(String(req.params.id || ''));
+      const removeFromWx = req.query.removeFromWx === '1' || req.body?.removeFromWx === true;
+      const store = engine.getStickerStore();
+      const existing = store.get(id);
+      if (!existing) {
+        res.status(404).json({ ok: false, error: '未找到该表情包' });
+        return;
+      }
+      if (removeFromWx) {
+        await wx.removeSavedSticker(id).catch(() => undefined);
+      }
+      store.remove(id);
+      res.json({ ok: true, items: store.list() });
+    } catch (err) {
+      res.status(400).json({ ok: false, error: (err as Error).message });
+    }
+  });
+
+  app.get('/api/stickers/:id/preview', (req: Request, res: Response) => {
+    const id = decodeURIComponent(String(req.params.id || ''));
+    const store = engine.getStickerStore();
+    const item = store.get(id);
+    if (!item || !item.previewFile) {
+      res.status(404).end();
+      return;
+    }
+    const full = store.resolvePreviewPath(item.previewFile);
+    if (!full) {
+      res.status(404).end();
+      return;
+    }
+    res.sendFile(full);
+  });
+
+  app.post('/api/stickers/:id/test-send', async (req: Request, res: Response) => {
+    try {
+      const id = decodeURIComponent(String(req.params.id || ''));
+      const chatId = String(req.body?.chatId || '').trim();
+      if (!chatId) {
+        res.status(400).json({ ok: false, error: '请选择目标会话' });
+        return;
+      }
+      const store = engine.getStickerStore();
+      const item = store.get(id);
+      if (!item) {
+        res.status(404).json({ ok: false, error: '未找到该表情包' });
+        return;
+      }
+      await wx.sendSticker(chatId, item.id, { pack: item.pack });
+      store.incrementUsed(item.id);
+      res.json({ ok: true, items: store.list() });
     } catch (err) {
       res.status(400).json({ ok: false, error: (err as Error).message });
     }

@@ -23,6 +23,7 @@ import { BotLogger } from './logger.js';
 import { IdentityStore } from './identityStore.js';
 import { sanitizeOutboundGroundingLinks } from './linkSafety.js';
 import { DiaryMemoryStore, evaluateAutoMemoryPolicy, isConfiguredAdmin } from './memoryStore.js';
+import { extractStickerTokens, StickerStore } from './stickerStore.js';
 import {
   assertRegularFileInSandbox,
   detectInstructionLikeMemory,
@@ -280,6 +281,8 @@ class ChatWorkerRunner {
   private readonly decision: GeminiDecisionClient;
   private readonly memoryStore: DiaryMemoryStore;
   private readonly identityStore: IdentityStore;
+  private readonly stickerStore: StickerStore;
+  private lastStickerSentAt = 0;
 
   private decisionWorker: Worker | null = null;
   private decisionThreadId: number | null = null;
@@ -345,6 +348,7 @@ class ChatWorkerRunner {
     this.decision = new GeminiDecisionClient(this.config);
     this.memoryStore = new DiaryMemoryStore(this.rootDir);
     this.identityStore = new IdentityStore(this.rootDir);
+    this.stickerStore = new StickerStore(this.rootDir);
 
     if (this.session.activeUntil && this.session.activeUntil <= Date.now()) {
       this.session.activeUntil = null;
@@ -2835,6 +2839,16 @@ class ChatWorkerRunner {
     } else if (needWebSearch === false) {
       blocks.push('【联网搜索指令】本条无需联网搜索，请直接结合上下文与人设自然回复。');
     }
+    const stickerCfg = this.config.getSettings().stickers;
+    const stickersEnabled =
+      stickerCfg?.enabled !== false && this.chatCfg.stickersEnabled !== false;
+    const stickerCooldownMs = Math.max(0, Number(stickerCfg?.cooldownSeconds ?? 60)) * 1000;
+    if (stickersEnabled && Date.now() - this.lastStickerSentAt >= stickerCooldownMs) {
+      const stickerBlock = this.stickerStore.buildPromptBlock(40);
+      if (stickerBlock) {
+        blocks.push(stickerBlock);
+      }
+    }
     blocks.push('请严格保持人设，直接输出要发送给微信的回复正文（不要带前缀、引号或额外解释）：');
     return { prompt: blocks.join('\n'), contextImages };
   }
@@ -3135,8 +3149,20 @@ class ChatWorkerRunner {
         { detail: `原始跳转: ${a.originalUrl}` },
       );
     }
-    if (!replyText) {
-      this.emitLog('warn', `${activeBackend} 外链清洗后回复为空，已跳过发送`);
+    const stickerCfg = this.config.getSettings().stickers;
+    const allowStickersNow =
+      stickerCfg?.enabled !== false && this.chatCfg.stickersEnabled !== false;
+    const validStickerIds = allowStickersNow ? this.stickerStore.getEnabledIds() : new Set<string>();
+    const extracted = extractStickerTokens(
+      replyText,
+      validStickerIds,
+      stickerCfg?.maxPerReply ?? 1,
+    );
+    replyText = extracted.cleanedText;
+    const stickerIdsToSend = extracted.stickerIds;
+
+    if (!replyText && stickerIdsToSend.length === 0) {
+      this.emitLog('warn', `${activeBackend} 外链/表情包清洗后回复为空，已跳过发送`);
       return false;
     }
 
@@ -3154,21 +3180,50 @@ class ChatWorkerRunner {
     this.emitState();
 
     try {
-      await this.callHost('send_wx_text', {
-        threadId: this.chatCfg.chatId,
-        text: replyText,
-        quoteMessageId: options.quoteMessageId,
-      });
+      if (replyText) {
+        await this.callHost('send_wx_text', {
+          threadId: this.chatCfg.chatId,
+          text: replyText,
+          quoteMessageId: options.quoteMessageId,
+        });
 
-      this.appendHistory({
-        id: `out-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
-        chatId: this.chatCfg.chatId,
-        senderId: this.me?.username || 'self',
-        senderName: this.me?.nickname || '猫猫',
-        direction: 'outgoing',
-        text: replyText,
-        timestamp: Date.now(),
-      });
+        this.appendHistory({
+          id: `out-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+          chatId: this.chatCfg.chatId,
+          senderId: this.me?.username || 'self',
+          senderName: this.me?.nickname || '猫猫',
+          direction: 'outgoing',
+          text: replyText,
+          timestamp: Date.now(),
+        });
+      }
+
+      if (stickerIdsToSend.length > 0) {
+        for (let i = 0; i < stickerIdsToSend.length; i++) {
+          const sid = stickerIdsToSend[i];
+          const meta = this.stickerStore.get(sid);
+          try {
+            await this.callHost('send_wx_sticker', {
+              threadId: this.chatCfg.chatId,
+              stickerId: sid,
+              quoteMessageId: !replyText && i === 0 ? options.quoteMessageId : undefined,
+            });
+            this.lastStickerSentAt = Date.now();
+            this.appendHistory({
+              id: `out-stk-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+              chatId: this.chatCfg.chatId,
+              senderId: this.me?.username || 'self',
+              senderName: this.me?.nickname || '猫猫',
+              direction: 'outgoing',
+              text: `[发送表情包: ${meta?.description || sid}]`,
+              timestamp: Date.now(),
+            });
+            this.emitLog('message', `[发表情包] ${meta?.description || sid} (${sid})`);
+          } catch (stkErr) {
+            this.emitLog('warn', `发送表情包 ${sid} 失败: ${(stkErr as Error).message}`);
+          }
+        }
+      }
 
       const totalReplyMs = Date.now() - replyStartedAt;
       this.recordSessionReplyDuration(activeBackend, totalReplyMs);

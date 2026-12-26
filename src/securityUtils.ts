@@ -1854,5 +1854,28 @@ export function mergeClientSettingsUpdate(current: Settings, incomingRaw: unknow
     };
   }
 
+  if (incoming.stickers && typeof incoming.stickers === 'object') {
+    const sk = incoming.stickers as Record<string, unknown>;
+    const curSk = next.stickers || {
+      enabled: true,
+      cooldownSeconds: 60,
+      maxPerReply: 1,
+      autoTagOnImport: true,
+    };
+    next.stickers = {
+      enabled: typeof sk.enabled === 'boolean' ? sk.enabled : curSk.enabled,
+      cooldownSeconds:
+        typeof sk.cooldownSeconds === 'number' && Number.isFinite(sk.cooldownSeconds)
+          ? Math.max(0, Math.min(3600, Math.floor(sk.cooldownSeconds)))
+          : curSk.cooldownSeconds,
+      maxPerReply:
+        typeof sk.maxPerReply === 'number' && Number.isFinite(sk.maxPerReply)
+          ? Math.max(1, Math.min(3, Math.floor(sk.maxPerReply)))
+          : curSk.maxPerReply,
+      autoTagOnImport:
+        typeof sk.autoTagOnImport === 'boolean' ? sk.autoTagOnImport : curSk.autoTagOnImport,
+    };
+  }
+
   return next;
 }

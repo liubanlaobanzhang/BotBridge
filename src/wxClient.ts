@@ -477,6 +477,52 @@ export class WxClient {
     return this.execWxJson<unknown>(args, (waitSec + 30) * 1000);
   }
 
+  async listSavedStickers(): Promise<Array<Record<string, unknown>>> {
+    const res = await this.execWxJson<{ items?: Array<Record<string, unknown>> }>(
+      ['stickers', 'list'],
+      20000,
+    );
+    return Array.isArray(res?.items) ? res.items : [];
+  }
+
+  async syncSavedStickers(): Promise<Record<string, unknown>> {
+    return this.execWxJson<Record<string, unknown>>(['stickers', 'sync'], 30000);
+  }
+
+  async addStickerFromFile(filePath: string): Promise<Record<string, unknown>> {
+    return this.execWxJson<Record<string, unknown>>(
+      ['stickers', 'add', '--fit', filePath, '--wait', '60'],
+      75000,
+    );
+  }
+
+  async downloadSavedSticker(stickerId: string, outputPath: string): Promise<Record<string, unknown>> {
+    return this.execWxJson<Record<string, unknown>>(
+      ['stickers', 'download', '--output', outputPath, stickerId, '--wait', '45'],
+      60000,
+    );
+  }
+
+  async removeSavedSticker(stickerId: string): Promise<Record<string, unknown>> {
+    return this.execWxJson<Record<string, unknown>>(
+      ['stickers', 'remove', stickerId, '--wait', '30'],
+      45000,
+    );
+  }
+
+  async sendSticker(
+    threadId: string,
+    stickerId: string,
+    options?: { pack?: string; quoteMessageId?: string },
+  ): Promise<unknown> {
+    const wx = this.config.getSettings().wx;
+    const waitSec = Math.max(30, wx.sendWaitSeconds || 30);
+    const args = ['stickers', 'send', '--to', threadId, stickerId, '--wait', String(waitSec)];
+    if (options?.pack) args.push('--pack', options.pack);
+    if (options?.quoteMessageId) args.push('--quote-message-id', options.quoteMessageId);
+    return this.execWxJson<unknown>(args, (waitSec + 20) * 1000);
+  }
+
   private runFfmpeg(args: string[], timeoutMs = 20000): Promise<void> {
     const ffmpegPath =
       this.config.getSettings().media?.ffmpegPath || 'D:\\Program Files\\AgentWechat\\ffmpeg.exe';

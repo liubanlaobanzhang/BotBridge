@@ -160,6 +160,9 @@ window.activateAnchorSection = function(sectionId, btnEl) {
   if (sectionId === 'sec-th-chats' && typeof window.renderChatThresholdEditor === 'function') {
     window.renderChatThresholdEditor();
   }
+  if (sectionId === 'sec-sys-stickers' && typeof window.loadStickers === 'function') {
+    void window.loadStickers();
+  }
 };
 window.scrollToAnchor = window.activateAnchorSection;
 
@@ -5786,6 +5789,278 @@ if (metaSchemeEl && typeof MutationObserver !== 'undefined') {
     }
   }).observe(metaSchemeEl, { attributes: true, attributeFilter: ['content'] });
 }
+
+// --- 表情包库管理 ---
+let stickerItems = [];
+
+function populateStickerTestChats() {
+  const sel = document.getElementById('stk-test-chat');
+  if (!sel) return;
+  const chats = (currentSettings?.watchChats || []).filter((c) => c.enabled !== false);
+  const prev = sel.value;
+  sel.textContent = '';
+  for (const c of chats) {
+    const opt = document.createElement('option');
+    opt.value = c.chatId;
+    opt.textContent = `${c.name} (${c.type === 'group' ? '群聊' : '私聊'})`;
+    sel.appendChild(opt);
+  }
+  if (prev && chats.some((c) => c.chatId === prev)) sel.value = prev;
+}
+
+function renderStickersGrid() {
+  const grid = document.getElementById('stk-grid');
+  if (!grid) return;
+  grid.textContent = '';
+  if (!stickerItems.length) {
+    const empty = document.createElement('div');
+    empty.className = 'subtext';
+    empty.textContent = '表情包库为空：可点击「同步微信收藏」或上传本地图片/GIF 入库。';
+    grid.appendChild(empty);
+    return;
+  }
+  for (const item of stickerItems) {
+    const card = document.createElement('div');
+    card.className = 'quota-box';
+    card.style.display = 'flex';
+    card.style.flexDirection = 'column';
+    card.style.gap = '8px';
+
+    const top = document.createElement('div');
+    top.style.display = 'flex';
+    top.style.gap = '10px';
+    top.style.alignItems = 'center';
+
+    const imgWrap = document.createElement('div');
+    imgWrap.style.cssText = 'width:56px;height:56px;border-radius:8px;overflow:hidden;border:1px solid var(--border);flex-shrink:0;background:var(--panel-2);display:flex;align-items:center;justify-content:center;';
+    if (item.previewFile) {
+      const img = document.createElement('img');
+      img.src = `/api/stickers/${encodeURIComponent(item.id)}/preview`;
+      img.alt = item.description || '';
+      img.style.cssText = 'width:100%;height:100%;object-fit:contain;';
+      imgWrap.appendChild(img);
+    } else {
+      const ph = document.createElement('span');
+      ph.className = 'subtext';
+      ph.textContent = '无预览';
+      imgWrap.appendChild(ph);
+    }
+
+    const meta = document.createElement('div');
+    meta.style.minWidth = '0';
+    meta.style.flex = '1';
+    const title = document.createElement('div');
+    title.style.cssText = 'font-size:12px;font-weight:600;word-break:break-all;';
+    title.textContent = `${item.source === 'uploaded' ? '上传' : '微信收藏'} | 已用 ${item.usedCount || 0} 次`;
+    const idEl = document.createElement('div');
+    idEl.className = 'subtext mono';
+    idEl.style.cssText = 'font-size:11px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;';
+    idEl.textContent = item.id;
+    meta.append(title, idEl);
+    top.append(imgWrap, meta);
+
+    const descInput = document.createElement('input');
+    descInput.type = 'text';
+    descInput.value = item.description || '';
+    descInput.placeholder = '表情包描述';
+
+    const moodInput = document.createElement('input');
+    moodInput.type = 'text';
+    moodInput.value = item.mood || '';
+    moodInput.placeholder = '情绪（如 开心/吃瓜/无语）';
+
+    const tagsInput = document.createElement('input');
+    tagsInput.type = 'text';
+    tagsInput.value = (item.tags || []).join(', ');
+    tagsInput.placeholder = '标签，逗号分隔';
+
+    const enableLabel = document.createElement('label');
+    enableLabel.className = 'check-row';
+    enableLabel.style.minHeight = '28px';
+    const enableCb = document.createElement('input');
+    enableCb.type = 'checkbox';
+    enableCb.checked = item.enabled !== false;
+    const enableTxt = document.createElement('span');
+    enableTxt.textContent = '启用给模型使用';
+    enableLabel.append(enableCb, enableTxt);
+
+    const btnRow = document.createElement('div');
+    btnRow.style.cssText = 'display:flex;gap:6px;flex-wrap:wrap;';
+
+    const saveBtn = document.createElement('button');
+    saveBtn.type = 'button';
+    saveBtn.className = 'compact primary';
+    saveBtn.textContent = '保存';
+    saveBtn.addEventListener('click', async () => {
+      try {
+        const res = await fetch(`/api/stickers/${encodeURIComponent(item.id)}`, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            description: descInput.value.trim(),
+            mood: moodInput.value.trim(),
+            tags: tagsInput.value,
+            enabled: enableCb.checked,
+          }),
+        });
+        const data = await res.json();
+        if (!data.ok) throw new Error(data.error);
+        stickerItems = data.items || [];
+        renderStickersGrid();
+        toast('已保存表情包标签');
+      } catch (err) {
+        toast('保存失败: ' + err.message);
+      }
+    });
+
+    const testBtn = document.createElement('button');
+    testBtn.type = 'button';
+    testBtn.className = 'compact';
+    testBtn.textContent = '测试发送';
+    testBtn.addEventListener('click', async () => {
+      const chatId = document.getElementById('stk-test-chat')?.value || '';
+      if (!chatId) { toast('请先选择目标会话'); return; }
+      try {
+        const res = await fetch(`/api/stickers/${encodeURIComponent(item.id)}/test-send`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ chatId }),
+        });
+        const data = await res.json();
+        if (!data.ok) throw new Error(data.error);
+        stickerItems = data.items || [];
+        renderStickersGrid();
+        toast('测试表情包已发送');
+      } catch (err) {
+        toast('发送失败: ' + err.message);
+      }
+    });
+
+    const delBtn = document.createElement('button');
+    delBtn.type = 'button';
+    delBtn.className = 'compact danger';
+    delBtn.textContent = '删除';
+    delBtn.addEventListener('click', async () => {
+      if (!window.confirm('确认从本地表情包库删除此条目？')) return;
+      try {
+        const res = await fetch(`/api/stickers/${encodeURIComponent(item.id)}`, { method: 'DELETE' });
+        const data = await res.json();
+        if (!data.ok) throw new Error(data.error);
+        stickerItems = data.items || [];
+        renderStickersGrid();
+        toast('已删除表情包');
+      } catch (err) {
+        toast('删除失败: ' + err.message);
+      }
+    });
+
+    btnRow.append(saveBtn, testBtn, delBtn);
+    card.append(top, descInput, moodInput, tagsInput, enableLabel, btnRow);
+    grid.appendChild(card);
+  }
+}
+
+window.loadStickers = async function () {
+  populateStickerTestChats();
+  try {
+    const res = await fetch('/api/stickers', { cache: 'no-store' });
+    const data = await res.json();
+    if (!data.ok) throw new Error(data.error || '读取失败');
+    const cfg = data.settings || {};
+    const elEn = document.getElementById('stk-enabled');
+    const elAt = document.getElementById('stk-autotag');
+    const elCd = document.getElementById('stk-cooldown');
+    const elMx = document.getElementById('stk-max-reply');
+    if (elEn) elEn.checked = cfg.enabled !== false;
+    if (elAt) elAt.checked = cfg.autoTagOnImport !== false;
+    if (elCd) elCd.value = String(cfg.cooldownSeconds ?? 60);
+    if (elMx) elMx.value = String(cfg.maxPerReply ?? 1);
+    stickerItems = data.items || [];
+    renderStickersGrid();
+  } catch (err) {
+    toast('加载表情包库失败: ' + err.message);
+  }
+};
+
+document.getElementById('btn-stk-save-cfg')?.addEventListener('click', async () => {
+  try {
+    const payload = {
+      stickers: {
+        enabled: Boolean(document.getElementById('stk-enabled')?.checked),
+        autoTagOnImport: Boolean(document.getElementById('stk-autotag')?.checked),
+        cooldownSeconds: Number(document.getElementById('stk-cooldown')?.value) || 0,
+        maxPerReply: Number(document.getElementById('stk-max-reply')?.value) || 1,
+      },
+    };
+    const res = await fetch('/api/settings', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const data = await res.json();
+    if (!data.ok) throw new Error(data.error);
+    currentSettings = data.settings;
+    toast('表情包策略已保存并热重载');
+  } catch (err) {
+    toast('保存失败: ' + err.message);
+  }
+});
+
+document.getElementById('btn-stk-sync')?.addEventListener('click', async (ev) => {
+  const btn = ev.currentTarget;
+  btn.disabled = true;
+  try {
+    const res = await fetch('/api/stickers/sync', { method: 'POST' });
+    const data = await res.json();
+    if (!data.ok) throw new Error(data.error);
+    stickerItems = data.items || [];
+    renderStickersGrid();
+    toast(`同步完成：微信共 ${data.totalWx} 个，新增 ${data.imported} 个，自动打标 ${data.tagged} 个`);
+  } catch (err) {
+    toast('同步失败: ' + err.message);
+  } finally {
+    btn.disabled = false;
+  }
+});
+
+document.getElementById('btn-stk-upload')?.addEventListener('click', async (ev) => {
+  const btn = ev.currentTarget;
+  const fileInput = document.getElementById('stk-upload-file');
+  const file = fileInput?.files?.[0];
+  if (!file) { toast('请先选择一张本地图片或 GIF'); return; }
+  btn.disabled = true;
+  try {
+    const dataBase64 = await new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.addEventListener('load', () => resolve(String(reader.result || '')));
+      reader.addEventListener('error', () => reject(new Error('读取文件失败')));
+      reader.readAsDataURL(file);
+    });
+    const res = await fetch('/api/stickers/upload', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        filename: file.name,
+        mimeType: file.type,
+        dataBase64,
+        description: document.getElementById('stk-upload-desc')?.value || '',
+        tags: document.getElementById('stk-upload-tags')?.value || '',
+      }),
+    });
+    const data = await res.json();
+    if (!data.ok) throw new Error(data.error);
+    stickerItems = data.items || [];
+    renderStickersGrid();
+    fileInput.value = '';
+    document.getElementById('stk-upload-desc').value = '';
+    document.getElementById('stk-upload-tags').value = '';
+    toast('上传并入库成功');
+  } catch (err) {
+    toast('上传失败: ' + err.message);
+  } finally {
+    btn.disabled = false;
+  }
+});
 
 bootstrap();
 
