@@ -39,7 +39,7 @@
 ### 2.2 模型与外部客户端
 | 文件 | 职责 |
 | --- | --- |
-| `src/agyClient.ts` | `agy` CLI 封装：支持热挂载 `stream-json`、模型与思考强度规范化（`normalizeAgyModelAndEffort`，遵循 `baseModel-effort` 后缀规则防冲突）、Linux `unshare -U -r -m` 挂载隔离、聊天工具白名单、权限自动拒绝（<2s）、以及工作台专用 `runWorkbenchPrompt`（`--mode auto` + `mcp(workbench/workbench_exec)` + 宿主强杀原生 `run_command`/浏览器/其他 MCP）与独立系统提示词限长组装（`composeWorkbenchPrompt`，系统提示词独立 24,000 字符上限，不挤压任务正文） |
+| `src/agyClient.ts` | `agy` CLI 封装：支持热挂载 `stream-json`、模型与思考强度规范化（`normalizeAgyModelAndEffort`，遵循 `baseModel-effort` 后缀规则防冲突）、Linux `unshare -U -r -m` 挂载隔离、聊天工具白名单、权限自动拒绝（<2s）、快反副槽位池 `AgyFastReplyPool` 常驻保活（20s 巡检 `startKeepAlive`、全新私有 HOME 槽位 180s 冷启动超时、失败指数退避重试、异步递归清理槽目录），以及工作台专用 `runWorkbenchPrompt`（`--mode auto` + `mcp(workbench/workbench_exec)` + 宿主强杀原生 `run_command`/浏览器/其他 MCP）与独立系统提示词限长组装（`composeWorkbenchPrompt`，系统提示词独立 24,000 字符上限，不挤压任务正文） |
 | `src/decisionClient.ts` | Gemini Decision 客户端（线上配置为 `gemini-decision-2`）：插话、联网、记忆/二级记忆 TTL、工作台需求及外网建议概率评估 |
 | `src/aiStudioClient.ts` | AI Studio API（Interactions）替班/辅助客户端 |
 | `src/dshClient.ts` | `dsh-tui`（DeepSeek）替班客户端 |
@@ -187,6 +187,7 @@ curl -sf http://127.0.0.1:3721/api/auth/status
 
 - 最近已提交：`f160164`（工作台初版上线）、`3b46d5c`（模型-思考强度规范化、Passkey 审批二次验证、CSS 与告警修复）。
 - 当前工作区与 `qwenpaw` 线上保持 SHA-256 一致（含本轮复审修复，尚未 `git commit`）：
+  - **快反常驻预热修复（2026-12-27，已同步 `qwenpaw` 并重启生效，已提交 `fix(agy): 快反副槽位常驻保活与冷启动超时修复`）**：修复 `WARN 预热一次性隔离快反副槽位失败: agy 热进程已关闭`（线上 `10:07:44` 建槽、`10:08:27` 失败）。根因：快反槽位使用全新私有 HOME，首次冷启动（OAuth/插件目录迁移）在 4 个主会话并发预热时超过 `AgyHotSession.start()` 原 30s 默认初始化超时；超时 `dispose()` 先触发 `failAll('agy 热进程已关闭')` 掩盖了真实超时原因，且 `destroySlot` 同步 `rmSync` 在 NFS 上失败并遗留孤儿槽目录。修复：`AgyFastReplyPool` 槽位 `start(180_000)`；`AgyHotSession.start()` 默认超时提至 120s，超时先摘走 `initReject` 再 `dispose()` 并拒绝为 `agy 热挂载初始化超时 (Ns)`；池新增 20s 常驻巡检（`startKeepAlive`，`unref`）自动 `pruneDead` + 补槽、启动失败按 15s 起指数退避（上限 120s）后自动重试、就绪日志 `快反副槽位 AGY 热挂载子进程已预热就绪，保持常驻待命`；`destroySlot` 改为异步 `fs.rm` + 延迟重试（最多 4 次）；`runFastPrompt` 先 `await slot.session.start(180_000)` 再派发。验证：本地/远端 `npm run build` 与 46/46 回归通过；重启后 `10:15:59` 快反槽就绪，`agy.real` 进程 5 个（4 主会话 + 1 快反槽）；`10:18` 强杀快反 agy 后 `10:19:20` 自动补位就绪并清理旧槽目录，无新增 WARN；本地与远端 `src/agyClient.ts`、`dist/agyClient.js` SHA-256 一致。
   - **MiniMax M4 审计修复（2026-12-27，基于 `sim/TEST_REPORT_2026-12-26.md`，已部署 `qwenpaw` 并重启生效、待 `git commit`）**：
     - **已修复**：
       - P0 记忆分层阈值：`src/decisionClient.ts` 将 `askMemorize` 拆分为正交的 `should_memorize_long_term` 与 `should_memorize`（新增 `classifyMemoryDecisionTier` 与 `longTermMemorizeProb`），并将 `askSecondaryTtl` 接入 `memoryWorker.ts`/`chatWorker.ts` 实时计算二级记忆动态 TTL（`computeSecondaryTtlHours(prob, maxHours)`）。

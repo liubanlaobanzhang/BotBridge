@@ -1021,7 +1021,7 @@ export class AgyHotSession {
     return this.pendingTurn !== null;
   }
 
-  start(initTimeoutMs = 30000): Promise<string> {
+  start(initTimeoutMs = 120_000): Promise<string> {
     if (this.initPromise) return this.initPromise;
     if (this._disposed) {
       return Promise.reject(new Error('AgyHotSession 已销毁'));
@@ -1066,8 +1066,12 @@ export class AgyHotSession {
     this.initPromise = new Promise<string>((resolve, reject) => {
       const initTimer = setTimeout(() => {
         if (!this._ready) {
+          // 先摘走 initReject 再由 dispose() 终止进程，避免超时原因被 dispose 的 "agy 热进程已关闭" 掩盖
+          const rj = this.initReject;
+          this.initReject = null;
+          this.initResolve = null;
           this.dispose();
-          reject(new Error(`agy 热挂载初始化超时 (${Math.round(initTimeoutMs / 1000)}s)`));
+          rj?.(new Error(`agy 热挂载初始化超时 (${Math.round(initTimeoutMs / 1000)}s)`));
         }
       }, initTimeoutMs);
 
@@ -2514,6 +2518,12 @@ interface PrewarmedFastSlot {
   slotDir: string;
 }
 
+// 快反槽位是常驻后台的 agy 热进程：全新私有 HOME 首次冷启动（拷贝/迁移 OAuth 与插件目录）在 4 个主会话并发预热时可超过 30s
+const FAST_SLOT_INIT_TIMEOUT_MS = 180_000;
+const FAST_SLOT_KEEPALIVE_MS = 20_000;
+const FAST_SLOT_RETRY_BASE_MS = 15_000;
+const FAST_SLOT_RETRY_MAX_MS = 120_000;
+
 /**
  * 方案 3：全局预热「每槽一次性空沙箱」快反副槽位池（F-01 / F-02 严格隔离 + 0ms 预热）：
  * - 每个预热槽位独立运行在专属空目录 `data/agent-sandboxes/_fast_slots/slot_<随机ID>/` 与独立 unshare 挂载命名空间内；
@@ -2529,6 +2539,9 @@ export class AgyFastReplyPool {
   private idleSlots: PrewarmedFastSlot[] = [];
   private busyCount = 0;
   private disposed = false;
+  private keepAliveTimer: NodeJS.Timeout | null = null;
+  private warmFailStreak = 0;
+  private nextWarmAttemptAt = 0;
 
   constructor(
     agy: AgyClient,
@@ -2576,11 +2589,17 @@ export class AgyFastReplyPool {
     } catch {
       // ignore
     }
-    try {
-      fs.rmSync(slot.slotDir, { recursive: true, force: true });
-    } catch {
-      // ignore
-    }
+    // 异步删除槽目录：NFS 上同步 rmSync 可能阻塞主线程，且刚被终止的 agy 进程可能仍在写目录导致首删失败；失败后延迟重试
+    const tryRemove = (attempt: number): void => {
+      fs.rm(slot.slotDir, { recursive: true, force: true }, (err) => {
+        if (!err) return;
+        if (attempt < 4) {
+          const t = setTimeout(() => tryRemove(attempt + 1), 1500 * (attempt + 1));
+          t.unref?.();
+        }
+      });
+    };
+    tryRemove(0);
   }
 
   getTargetSize(): number {
@@ -2611,8 +2630,22 @@ export class AgyFastReplyPool {
     this.idleSlots = alive;
   }
 
+  private startKeepAlive(): void {
+    if (this.keepAliveTimer) return;
+    this.keepAliveTimer = setInterval(() => {
+      if (this.disposed) return;
+      try {
+        this.ensureWarmed();
+      } catch {
+        // ignore
+      }
+    }, FAST_SLOT_KEEPALIVE_MS);
+    this.keepAliveTimer.unref?.();
+  }
+
   ensureWarmed(): void {
     if (this.disposed) return;
+    this.startKeepAlive();
     this.pruneDead();
     const target = this.getTargetSize();
     const agy = this.config.getSettings().agy;
@@ -2635,6 +2668,9 @@ export class AgyFastReplyPool {
       if (extra) this.destroySlot(extra);
     }
 
+    // 失败退避：agy 不可用时不反复刷屏重试；成功就绪后立即清零
+    if (this.idleSlots.length >= target || Date.now() < this.nextWarmAttemptAt) return;
+
     while (this.idleSlots.length < target) {
       const slotDir = this.createFreshSlotDir();
       const session = this.agy.createHotSession({
@@ -2646,20 +2682,33 @@ export class AgyFastReplyPool {
       });
       const slot: PrewarmedFastSlot = { session, slotDir };
       this.idleSlots.push(slot);
+      // 常驻 agy 热进程：拉长冷启动超时，避免全新私有 HOME 首次初始化尚在进行时就被超时杀掉
       void session
-        .start()
+        .start(FAST_SLOT_INIT_TIMEOUT_MS)
         .then(() => {
-          if (!this.disposed) {
-            this.onStatusChange?.();
+          if (this.disposed) return;
+          this.warmFailStreak = 0;
+          this.nextWarmAttemptAt = 0;
+          if (this.idleSlots.includes(slot)) {
+            this.logger.info('快反副槽位 AGY 热挂载子进程已预热就绪，保持常驻待命');
           }
+          this.onStatusChange?.();
         })
         .catch((err) => {
+          const wasTracked = this.idleSlots.includes(slot);
           this.idleSlots = this.idleSlots.filter((x) => x !== slot);
           this.destroySlot(slot);
-          if (!this.disposed) {
-            this.logger.warn(`预热一次性隔离快反副槽位失败: ${(err as Error).message}`);
-            this.onStatusChange?.();
-          }
+          if (!wasTracked || this.disposed) return;
+          this.warmFailStreak += 1;
+          const backoff = Math.min(
+            FAST_SLOT_RETRY_MAX_MS,
+            FAST_SLOT_RETRY_BASE_MS * 2 ** Math.min(4, this.warmFailStreak - 1),
+          );
+          this.nextWarmAttemptAt = Date.now() + backoff;
+          this.logger.warn(
+            `预热一次性隔离快反副槽位失败: ${(err as Error).message}（${Math.round(backoff / 1000)}s 后自动重试）`,
+          );
+          this.onStatusChange?.();
         });
     }
   }
@@ -2714,6 +2763,8 @@ export class AgyFastReplyPool {
     this.onStatusChange?.();
 
     try {
+      // 领到尚在初始化中的预热槽（或现场新建的槽）时，用足够长的冷启动超时等待 agy 就绪
+      await slot.session.start(FAST_SLOT_INIT_TIMEOUT_MS);
       sanitizeSandboxTree(slot.slotDir, { removeUnsafe: true });
 
       // 仅将当前会话本轮涉及的普通文件复制到该槽目录（bind-mount 内立即可见，绝不创建符号链接）
@@ -2765,6 +2816,10 @@ export class AgyFastReplyPool {
 
   dispose(): void {
     this.disposed = true;
+    if (this.keepAliveTimer) {
+      clearInterval(this.keepAliveTimer);
+      this.keepAliveTimer = null;
+    }
     for (const s of this.idleSlots) {
       this.destroySlot(s);
     }
