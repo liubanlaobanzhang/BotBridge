@@ -831,6 +831,8 @@ export class BotEngine extends EventEmitter {
             result = this.workbench.getActiveValidGrant(handle.chatId);
           } else if (method === 'check_workbench_for_direct') {
             result = await this.checkWorkbenchForDirectChat(handle.chatId, payload);
+          } else if (method === 'report_workbench_detection') {
+            result = this.applyDirectWorkbenchDetection(handle.chatId, payload);
           } else if (method === 'execute_workbench_turn') {
             result = await this.executeWorkbenchTurnForChat(handle.chatId, payload);
           } else if (method === 'download_media') {
@@ -1783,15 +1785,15 @@ export class BotEngine extends EventEmitter {
     }
   }
 
-  private async checkWorkbenchForDirectChat(
+  private applyDirectWorkbenchDetection(
     chatId: string,
-    payload: Record<string, unknown>,
-  ): Promise<{
+    p: Record<string, unknown>,
+  ): {
     needWorkbench: boolean;
     autoApproved?: boolean;
     grant?: WorkbenchGrant | null;
     activeGrant?: WorkbenchGrant | null;
-  }> {
+  } {
     const activeGrant = this.workbench.getActiveValidGrant(chatId);
     if (activeGrant) {
       return { needWorkbench: false, activeGrant };
@@ -1803,43 +1805,9 @@ export class BotEngine extends EventEmitter {
       return { needWorkbench: false };
     }
 
-    if (!this.memoryWorker) {
-      this.spawnMemoryWorker();
-    }
-    if (!this.memoryWorker) {
-      return { needWorkbench: false };
-    }
-
-    const reqId = `wbc_${Date.now()}_${++this.wbCheckSeq}`;
-    const verdict = await new Promise<{ needWorkbench: boolean; payload?: Record<string, unknown> }>(
-      (resolve) => {
-        const timer = setTimeout(() => {
-          this.pendingWbChecks.delete(reqId);
-          resolve({ needWorkbench: false });
-        }, 14000);
-        this.pendingWbChecks.set(reqId, { resolve, timer });
-        this.memoryWorker!.postMessage({
-          type: 'check_workbench',
-          reqId,
-          chatId,
-          chatName: watchCfg.name || chatId,
-          senderId: String(payload.senderId || ''),
-          senderName: String(payload.senderName || watchCfg.name || chatId),
-          latestText: String(payload.latestText || ''),
-          attachmentNames: Array.isArray(payload.attachmentNames) ? payload.attachmentNames : [],
-          hasOfficeAttachment: Boolean(payload.hasOfficeAttachment),
-        });
-      },
-    );
-
-    if (!verdict.needWorkbench || !verdict.payload) {
-      return { needWorkbench: false };
-    }
-
-    const p = verdict.payload;
     const chatName = String(p.chatName || watchCfg.name || chatId);
-    const senderId = String(p.senderId || payload.senderId || '');
-    const senderName = String(p.senderName || payload.senderName || chatName);
+    const senderId = String(p.senderId || '');
+    const senderName = String(p.senderName || chatName);
     const triggerSummary = String(p.triggerSummary || '').trim();
     const recentMessages = Array.isArray(p.recentMessages) ? p.recentMessages.map(String) : [];
     const attachmentNames = Array.isArray(p.attachmentNames) ? p.attachmentNames.map(String) : [];
@@ -1906,6 +1874,67 @@ export class BotEngine extends EventEmitter {
     }
 
     return { needWorkbench: true, autoApproved: false };
+  }
+
+  private async checkWorkbenchForDirectChat(
+    chatId: string,
+    payload: Record<string, unknown>,
+  ): Promise<{
+    needWorkbench: boolean;
+    autoApproved?: boolean;
+    grant?: WorkbenchGrant | null;
+    activeGrant?: WorkbenchGrant | null;
+  }> {
+    const activeGrant = this.workbench.getActiveValidGrant(chatId);
+    if (activeGrant) {
+      return { needWorkbench: false, activeGrant };
+    }
+    const wbCfg = this.config.getWorkbenchSettings();
+    if (!wbCfg.enabled) return { needWorkbench: false };
+    const watchCfg = this.resolvedChats.get(chatId);
+    if (!watchCfg || watchCfg.type !== 'direct' || !watchCfg.enabled || watchCfg.workbenchEnabled === false) {
+      return { needWorkbench: false };
+    }
+
+    if (!this.memoryWorker) {
+      this.spawnMemoryWorker();
+    }
+    if (!this.memoryWorker) {
+      return { needWorkbench: false };
+    }
+
+    const reqId = `wbc_${Date.now()}_${++this.wbCheckSeq}`;
+    const verdict = await new Promise<{ needWorkbench: boolean; payload?: Record<string, unknown> }>(
+      (resolve) => {
+        const timer = setTimeout(() => {
+          this.pendingWbChecks.delete(reqId);
+          resolve({ needWorkbench: false });
+        }, 14000);
+        this.pendingWbChecks.set(reqId, { resolve, timer });
+        this.memoryWorker!.postMessage({
+          type: 'check_workbench',
+          reqId,
+          chatId,
+          chatName: watchCfg.name || chatId,
+          senderId: String(payload.senderId || ''),
+          senderName: String(payload.senderName || watchCfg.name || chatId),
+          latestText: String(payload.latestText || ''),
+          attachmentNames: Array.isArray(payload.attachmentNames) ? payload.attachmentNames : [],
+          hasOfficeAttachment: Boolean(payload.hasOfficeAttachment),
+        });
+      },
+    );
+
+    if (!verdict.needWorkbench || !verdict.payload) {
+      return { needWorkbench: false };
+    }
+
+    const p = verdict.payload;
+    return this.applyDirectWorkbenchDetection(chatId, {
+      ...p,
+      senderId: p.senderId ?? payload.senderId,
+      senderName: p.senderName ?? payload.senderName,
+    });
   }
 
   private async executeWorkbenchTurnForChat(

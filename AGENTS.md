@@ -21,7 +21,7 @@
   - `npm run build`：编译 TypeScript 到 `dist/`
   - `npm run start:prod`：`node dist/index.js`（线上 `supervisord` 托管）
   - `npm run test:security`：`node --test tests/security.regression.test.mjs`（15 项安全、R-01~R-08、密钥轮换同步与 Gemini Live 回归测试）
-- `node --test tests/workbench.security.test.mjs`（9 项工作台模型规范化、工具白名单、外网拦截、cwd 防穿越、交付文件 diff、系统提示词限长隔离、UDS token 鉴权、轨迹去重/上限与 V-01 禁止内置 `search_web` 测试）
+- `node --test tests/workbench.security.test.mjs`（10 项工作台模型规范化、工具白名单、外网拦截、cwd 防穿越、交付文件 diff、系统提示词限长隔离、UDS token 鉴权、轨迹去重/上限、V-01 禁止内置 `search_web` 及私聊联网+工作台单次合并 Decision 测试）
 - `node --test tests/audit_2026_12_26.regression.test.mjs`（8 项 MiniMax M4 审计修复回归测试：记忆分层与动态 TTL、办公附件判定、Punycode 同形字、DNS fail-closed、外链大小写/尾点与裸 URL、可执行文件扩展/魔数与 AMR 放行、免审直通强制断网、登录 CSRF/Origin、改密校验旧密码、账户锁定 DoS 豁免、待审记忆审批作用域限制）
 - `node --test tests/memory.v2.test.mjs`（6 项记忆模块 V2 回归测试：旧版 `diary.md` 无损迁移、分层 Wiki 晋升与 Mem0 UPDATE/DELETE 待审 Diff、混合检索/1-Hop 关系/私聊单向穿透/降级/召回零写盘、Dreaming 快照巩固/指令拦截/一键回滚、`msgId` 水位去重与 HTTP Wiki/Dreaming 路由防穿越、Mem0 ADD→UPDATE 在线流程）
 - `node --test tests/mention.utils.test.mjs` / `tests/wx.file_upload.test.mjs`：@ 提及与文件上传相关测试（合计 45 项）
@@ -32,10 +32,10 @@
 | 文件 | 职责 |
 | --- | --- |
 | `src/index.ts` | 进程入口，初始化配置、日志、鉴权、微信/模型客户端、`BotEngine` 与 Express 服务 |
-| `src/botEngine.ts` | 主引擎：管理 `wx watch` 事件流、按会话 `worker_threads`（`chatWorker`）、独立记忆巡检线程（`memoryWorker`）、`AgyFastReplyPool` 快反副槽位、额度轮询、每日 `00:20` 沙箱缓存清理，以及工作台审批补跑与执行编排 |
-| `src/chatWorker.ts` | 单会话独立工作线程：防抖合并、私聊附件合并等待（默认 3s，可配）、私聊繁忙严格追加（`queuedDirectBatch` / `directEvalInFlight`，**默认不进入备用快反线程**）、工作台门控（命中待审批时本轮不回复）、上下文压缩/换新、媒体预处理、安全附件回传与工作台结果摘要回写 |
-| `src/decisionWorker.ts` | 独立 `Decision` 子线程：不阻塞主生成线程完成群聊插话、联网与记忆判定 |
-| `src/memoryWorker.ts` | 独立记忆与工作台识别线程：接管全部在线记忆提取（群聊被 `@` 实时触发、私聊短静默聚合触发、群聊定时巡检补漏）、离线 Dreaming 定时（默认 `04:00`）与手动触发 RPC，并保留私聊即时唤醒工作台识别（`check_workbench`） |
+| `src/botEngine.ts` | 主引擎：管理 `wx watch` 事件流、按会话 `worker_threads`（`chatWorker`）、独立记忆巡检线程（`memoryWorker`）、`AgyFastReplyPool` 快反副槽位、额度轮询、每日 `00:20` 沙箱缓存清理，以及工作台审批补跑、检测上报落库（`report_workbench_detection` / `applyDirectWorkbenchDetection`）与执行编排 |
+| `src/chatWorker.ts` | 单会话独立工作线程：防抖合并、私聊附件合并等待（默认 3s，可配）、私聊繁忙严格追加（`queuedDirectBatch` / `directEvalInFlight`，**默认不进入备用快反线程**）、私聊单次合并 `gemini-decision` 判定（`evaluateDirectBatchAndWorkbench` 同次请求评估联网搜索 + 工作台需求 + 外网建议，已有授权窗口直接跳过 Decision）、工作台门控（命中待审批时本轮不回复）、上下文压缩/换新、媒体预处理、安全附件回传与工作台结果摘要回写 |
+| `src/decisionWorker.ts` | 独立 `Decision` 子线程：不阻塞主生成线程完成群聊插话、联网、工作台需求及外网建议判定 |
+| `src/memoryWorker.ts` | 独立记忆与工作台识别线程：接管全部在线记忆提取（群聊被 `@` 实时触发、私聊短静默聚合触发、群聊定时巡检补漏）、离线 Dreaming 定时（默认 `04:00`）与手动触发 RPC（保留 `check_workbench` 兼容入口，私聊主链路已合并至 `chatWorker`） |
 
 ### 2.2 模型与外部客户端
 | 文件 | 职责 |
@@ -72,7 +72,7 @@
 ### 2.5 前端与提示词
 - `public/index.html`、`public/app.js`、`public/theme-init.js`、`public/logo.jpg`：
   - 主导航标签整合为 7 项：`总览`、`监听会话`、`工作台`、`统计`、`实时日志`、`记忆与人设`、`设置`（保留旧 tab 名称兼容跳转映射）；已移除被 CSP 阻断的 Google Fonts 外链 `<link>`，并修复 `<= 920px` 窄屏顶栏标题截断与零 `·` (`U+00B7`) 规范。
-  - **统一设置中心（`#tab-settings`）**：左侧带 `<search>` 即时搜索与 4 组目录导航（`模型与引擎`：`Antigravity CLI` / `Gemini Decision` / `AI Studio API` / `语音回复与 Live` / `DeepSeek Harness`；`对话与智能`；`微信与内容`；`安全与运维`），内部统一采用 `.toggle-list`（桌面端自适应 2 列独立开关卡片、宽度不足自动回落单栏 + 胶囊拨动开关）、`.field-grid`（2 列纯输入网格）、`.range-field`（概率滑块与数字/百分比双向同步）、`.codex-setting-row`（左侧标题 + 右侧高对比胶囊按钮 `[ 模型名  强度 ⌄ ]`，点击后经 Top Layer `popover="manual"` + 视口自适应定位弹出 `.codex-card`：`⚡` 最低 / `↺` 恢复默认 / 可点击 `模型名 ›` 进入列表并内嵌 `自定义模型 ID（可选）` 输入框 / 粗胶囊圆点滑块拖拽吸附 / 右侧 `∞` 最高按钮，双向同步原生 `<select>`）、`.settings-disclosure`（折叠收起 `安全锁定项`、高级微调参数与测试工具）；取消各卡片重复的绿色保存按钮，改为底部粘性脏状态保存栏 `#settings-save-bar`（有未保存更改时出现 `放弃更改` / `保存并热重载`，并将 `voiceReply` 纳入统一保存；独立操作页标 `data-standalone-settings="true"`）。「会话与成员微调」合并为分段切换，`群聊单成员` 默认勾选 `仅显示已自定义` 并展示统计计数与紧凑行布局。
+  - **统一设置中心（`#tab-settings`）**：左侧带 `<search>` 即时搜索与 4 组目录导航（`模型与引擎`：`Antigravity CLI` / `Gemini Decision` / `AI Studio API` / `微信语音回复` / `DeepSeek Harness`；`对话与智能`；`微信与内容`；`安全与运维`），内部统一采用 `.toggle-list`（桌面端自适应 2 列独立开关卡片、宽度不足自动回落单栏 + 胶囊拨动开关）、`.field-grid`（2 列纯输入网格）、`.range-field`（概率滑块与数字/百分比双向同步）、`.codex-setting-row`（左侧标题 + 右侧高对比胶囊按钮 `[ 模型名  强度 ⌄ ]`，点击后经 Top Layer `popover="manual"` + 视口自适应定位弹出 `.codex-card`：`⚡` 最低 / `↺` 恢复默认 / 可点击 `模型名 ›` 进入列表并内嵌 `自定义模型 ID（可选）` 输入框 / 粗胶囊圆点滑块拖拽吸附 / 右侧 `∞` 最高按钮，双向同步原生 `<select>`）、`.settings-disclosure`（折叠收起 `安全锁定项`、高级微调参数与测试工具）；`微信语音回复` 已将原 `微信语音条回复` 与 `Gemini Live 实时模型` 整合为单张卡片，内置 `.voice-engine-picker` 卡片切换 `Gemini Live 实时语音` 与 `Gemini 3.8 TTS` 并动态展开对应参数区；取消各卡片重复的绿色保存按钮，改为底部粘性脏状态保存栏 `#settings-save-bar`（有未保存更改时出现 `放弃更改` / `保存并热重载`，并将 `voiceReply` 纳入统一保存；独立操作页标 `data-standalone-settings="true"`）。「会话与成员微调」合并为分段切换，`群聊单成员` 默认勾选 `仅显示已自定义` 并展示统计计数与紧凑行布局。
   - 工作台页面采用统一顶部标题栏 + 左右两栏布局（`<980px` 自动单栏）：左栏为「生效中授权窗口 & 运行中任务」（修复状态圆点换行问题，任务横条格式 `[状态] HH:MM:SS | 会话名 | 模型 (N 思维链 / M 命令)`，点击弹出原生 `<dialog id="wb-trace-dialog">` 查看实时轨迹）与「实时命令与外网安检审计流」；右栏为「待审批工作台授权队列」与「6 小时独立隔离沙箱文件管理」。「工作台设置」弹窗（`<dialog id="wb-settings-dialog">`，高度上限 `70dvh`）拆分为 3 个分段 Tab（`基础与触发`、`资源护栏与外网`、`私聊开关与推送`）并配备底部固定操作栏。
   - 「记忆与人设」页面精简为 `记忆 Wiki` 与 `人设提示词`（侧边栏提供 `记忆策略与阈值 ↗` 快捷跳转）；修复 `switch-mem-wiki-tab` 点击报 `ReferenceError: el is not defined` 的 bug，修正 `btn-mem-toggle` 启用态按钮样式，并新增 `formatDisplayName()` 处理空白填充字符昵称。
 - `prompts/`：`persona.md`（主班 `agy`，线上较新）、`persona-dsh.md`（替班 `dsh-tui`）、`workbench-system.md`（工作台 `agy` 专用系统提示词，Antigravity 风格工程与沙箱协作规范）。
@@ -89,7 +89,7 @@
   - **注**：`agy 1.6.4` 的 `init.tools` 固定广播 60 个内置工具名，代码默认 `enforceStrictToolAllowlist !== false`（fail-closed），线上 `settings.json` 因版本限制显式置 `false` 并由 `permissions.deny` + 宿主拦截 + 降权隔离兜底。
 - **审批与配置强保护**：工作台「批准并执行」「主动授权」「续期授权」「续期沙箱」全部强制通过服务端 Passkey 二次验证（用途单次绑定消费）；`allowAdminAutoApprove` 开启时强制断网 `allowNetwork=false`；`/api/settings` 锁定 `agy` 安全开关、`webUi.auth.*` 与 `security.adminIds`；`verifySessionToken` 拒绝无 `jti` / `v !== 2` 的旧 Token。
 - **记忆归因与出站附件**：V2 在线提取私聊与群聊统一跟随面板 `requireApprovalForAutoExtract` 开关，但**命中指令注入风险（`detectInstructionLikeMemory`）与写入 `global` 永远由宿主硬拦截**；`authorIsAdmin` 仍严格按 `senderId` 判定并防止混合群批借模型选管理员 `sourceMessageIds` 提权；跨会话边界为**单向穿透**（私聊可只读参考好友在各群的已批准人物档案，群聊绝对禁止穿透读取私聊或他群）。自动回传附件移除 `.rtf`，文本全文件扫描、PDF 全文件 + FlateDecode 解压扫描、OOXML ZIP 中央目录与外部关系校验。
-- **私聊并发语义**：私聊生成或判定期间收到新消息，严格追加到当前主会话队列（`queuedDirectBatch` / `directEvalInFlight`），默认不进入备用快反槽位；识别到需工作台且待审批时，主动通知私聊用户并跳过本轮普通回复；工作台异常不扣减授权轮数且后台弹出异常报告。
+- **私聊并发语义**：私聊生成或判定期间收到新消息，严格追加到当前主会话队列（`queuedDirectBatch` / `directEvalInFlight`），默认不进入备用快反槽位；非工作台授权窗口内的私聊消息通过 `evaluateDirectBatchAndWorkbench` 在同一次 `gemini-decision` 调用中合并评估联网搜索、工作台需求与外网建议（消除原 `[工作台识别:...]` 与联网判定的双次串行请求，办公附件提示语与异常回退策略保持不变）；识别到需工作台且待审批时，通过 `report_workbench_detection` 上报宿主并主动通知私聊用户，跳过本轮普通回复；工作台异常不扣减授权轮数且后台弹出异常报告。
 - **模型后缀规则**：`agy` 模型 ID 最后一个 `-` 后即思考强度（如 `gemini-helium-low`、`gemini-4-neon-medium`），不得出现 `--model xxx-low --effort medium` 冲突。
 
 ---
@@ -214,7 +214,7 @@ curl -sf http://127.0.0.1:3721/api/auth/status
   - **面板服务重启与维护（2026-12-27）**：新增 `AuthManager.hasPasskeys()`、`POST /api/system/passkey/options`（用途限定 `system_restart:bot` / `system_restart:wx`）、`POST /api/system/restart`（已绑定 Passkey 时强制单次消费二次验证；`bot` 优雅停机退出由 `supervisord` 自动拉起并支持前端自动重连刷新；`wx` 调用 `supervisorctl` 重启 `wx-serve`）；入口位于「系统与安全 → 服务重启与维护」与顶栏「运行详情」弹窗底部快捷按钮。
   - **全新「统计」选项卡与时间序列持久化（2026-12-27）**：新增 `src/metricsStore.ts`（`data/metrics-timeseries.json`，5 分钟基础桶，保留 8 天并自动裁剪，支持 `4h`/48 点×5m、`1d`/48 点×30m、`7d`/56 点×3h）、`GET /api/metrics/timeseries?range=4h|1d|7d` 与本地静态 `public/vendor/echarts.min.js`（ECharts v5.6.0，零外部 CDN）；前端新增「统计」标签页，含 4 项 KPI 汇总与 3 张支持缩放及浅/深色主题联动的图表（平均回复用时分引擎拆线、Decision 平均耗时、机器人调用量堆叠柱状图）。
   - **允许发表情包（混合模式 + 自动识图打标，2026-12-27）**：`WxClient` 封装 `listSavedStickers`/`syncSavedStickers`/`addStickerFromFile`/`downloadSavedSticker`/`removeSavedSticker`/`sendSticker`；新增 `src/stickerStore.ts`（`data/stickers.json` `0600` + `data/stickers-cache/`，`autoTagStickerImage` 自动识图打标、`extractStickerTokens` 剥离并过滤未知 ID、`detectImageMimeFromMagic` 真实图像魔数校验）；接入 `BotEngine`（`send_wx_sticker` RPC 防跨会话）与 `chatWorker`（冷却控制、提示词目录注入、纯表情包回复支持）；新增 `/api/stickers*` 路由与「系统与安全 → 表情包库管理」面板。
-  - **允许语音接入（Gemini Live 文本转音频流 + 可选 Gemini 3.8 TTS → `wx --voice`，2026-12-27）**：`WxClient` 新增 `sendVoice`；新增 `src/voiceTtsClient.ts`（`buildWavFromPcm24kMono` 24kHz PCM 封 WAV、`detectExplicitVoiceRequest` 含否定词排除、`sanitizeTextForSpeech`、`shouldReplyWithVoice` 严格限定仅入站语音或用户显式请求时触发；默认 `gemini_live` 保活复用 `gemini-live-1` WebSocket 省 RPD，支持切换 `gemini_tts` `gemini-3.8-flash-lite-tts`/`gemini-3.8-flash-tts`）；接入 `BotEngine`（`send_wx_voice` RPC，沙箱 `_voice/` 临时 WAV 即发即删）、`chatWorker`（失败自动降级回退文字）、`POST /api/voice/test-send` 及「引擎与策略 → Gemini Live 与语音」配置与测试面板。全量 **46/46** 回归测试通过。
+  - **允许语音接入（Gemini Live 文本转音频流 + 可选 Gemini 3.8 TTS → `wx --voice`，2026-12-27）**：`WxClient` 新增 `sendVoice`；新增 `src/voiceTtsClient.ts`（`buildWavFromPcm24kMono` 24kHz PCM 封 WAV、`detectExplicitVoiceRequest` 含否定词排除、`sanitizeTextForSpeech`、`shouldReplyWithVoice` 严格限定仅入站语音或用户显式请求时触发；默认 `gemini_live` 保活复用 `gemini-live-1` WebSocket 省 RPD，支持切换 `gemini_tts` `gemini-3.8-flash-lite-tts`/`gemini-3.8-flash-tts`）；接入 `BotEngine`（`send_wx_voice` RPC，沙箱 `_voice/` 临时 WAV 即发即删）、`chatWorker`（失败自动降级回退文字）、`POST /api/voice/test-send` 及「设置 → 微信语音回复」统一配置与测试面板。已修复 Live WS 建连超时（握手字段 `interaction_id` → `id`、设置 `binaryType = 'arraybuffer'` 并兼容 `Blob`/`ArrayBuffer`/批次帧解码、补齐握手阶段 `close` 快速失败监听）并补充回归测试。
   - **Decision 判定文案全量优化与阈值调优（2026-12-27）**：基于 `qwenpaw` 线上日志（2026-12-25 13:50 ~ 12-27 10:43，1,512 条 `[DECISION]`）复盘，优化 `src/decisionClient.ts` 全部 7 项判定问题文案（强化 `should_reply` 防机器人循环接话与安慰豁免、收敛 `should_memorize` 降低低收益空跑、明晰 `secondary_ttl` 时间刻度、强化 `need_workbench` 宁缺毋滥与只读查询拦截并保留未明确要求生成文件时的保守判定），同步更新 `src/memoryWorker.ts` 办公附件只读提示文案；远程 `qwenpaw` `settings.json` 原地调整：`periodicChimeIn.threshold` `0.772 → 0.790`、`memory.secondaryMemorizeThreshold` `0.43 → 0.50`，并在 `学海墨香分享阁` 为「大肥鱼」（`wxid_9ulb3qi52vvl22`）配置单成员覆写（`chimeInThreshold: 0.85`、`periodicChimeInThreshold: 0.92`、`lateNightChimeInThreshold: 0.90`）。
   - **聊天沙箱媒体权限修复（2026-12-26）**：修复 `setpriv(uid=1000)` 降权后热挂载 `agy` 无法读取新下载图片/表情包/附件（`stat /tmp/.agy-ns-jail/workspace/media/...: permission denied`）的问题——`wxClient.downloadMedia` 创建 `media/` 与落盘最终媒体文件后立即调用 `chownForSandboxUser`；`AgyHotSession.sendTurn` 每轮发送前与 `AgyFastReplyPool.runFastPrompt` 拷贝 `stageFiles` 后递归同步属主；`chownForSandboxUser` 增加属主比对避免重复 `chown` 系统调用；已同步 `qwenpaw`、远端 `npm run build` + 31/31 回归测试通过并重启生效。
   - **密钥轮换同步修复（2026-12-26）**：修复通过 Web UI `PUT /api/settings` 更新密钥时新 Key 仅写入 `settings.json` 而被 `data/.env.secrets` 旧 Key 覆盖导致 401 的问题（新增 `extractIncomingSecretUpdates` + `upsertExternalSecrets` 原子写入 `data/.env.secrets` `0600` 并清空 `settings.json` 明文字段；`TRACE_SECRET_RE` 增加 `AQ.` 前缀脱敏）；已同步 `qwenpaw` 并通过 30/30 回归测试，实测 `gemini-decision-2` 恢复 HTTP 200（`295ms`）。
@@ -299,3 +299,59 @@ node sim/run/dist/index.js
 | P3 | 语音**发送**能力不存在（全库仅 `sendText`/`sendFile`；入站语音识别正常） | — |
 
 **阈值评估结论（35 条真实样本）**：`periodicChimeIn.threshold=0.772`、`decision.chimeInThreshold=0.65`、`webSearchThreshold=0.48`、`networkRecommendThreshold=0.6` 均合理（提问 84~91% / 负面情绪 96~98% / 闲聊 <16% / 群友对话 <9% / 需联网 97.9~98.7%，区分度干净）；**仅记忆分层阈值（0.78/0.43）失效**。
+
+---
+
+## 7. 记忆 V2 生产只读跟踪（2026-12-27 新增）
+
+针对 `sim/MEMORY_V2_SLOWDOWN_REPORT_2026-12-27.md` 的慢回复问题，新增零第三方依赖的生产只读采集器与离线分析器，**不修改线上业务代码、`settings.json`、`data/` 或 `prompts/`**。
+
+### 7.1 脚本与用法
+
+| 文件 | 说明 |
+| --- | --- |
+| `scripts/memory-v2-trace.mjs` | 采集器（v1.0.0）：日志尾部跟踪 + 系统/进程/记忆目录扫描与单文件读延迟采样 + embedding 主动探测（复用应用 `node_modules` 的 `@google/genai` + `undici`，与生产同样走 ProxyAgent）+ metrics 5 分钟桶采集 |
+| `scripts/memory-v2-analyze.mjs` | 离线分析器：读 trace 目录 / `.jsonl` / `.jsonl.gz` / `.tar.gz`，输出中文 Markdown 报告与可选 `--json summary.json` |
+
+- 采集器命令：`once`（一轮试采后退出，不写 pid）、`run`（常驻前台，写 pid）、`start`/`stop`/`status`（本机独立常驻模式）。常用参数：`--app-dir`、`--out-dir`、`--log-dir`、`--sample-interval-ms`（默认 60000）、`--probe-interval-ms`（300000）、`--batch-interval-ms`（1800000）、`--query-timeout-ms`（默认 8000，线上托管用 15000）、`--batch-timeout-ms`（默认 16000，线上托管用 20000）、`--batch-size`（8）、`--backfill-window-min`（默认 30）、`--retention-days`（14）、`--no-probe`、`--no-batch`。
+- 输出事件（`trace-YYYY-MM-DD.jsonl`，旧于 2 天自动 gzip，保留 14 天）：`meta`（配置摘要不含明文 key，仅 `keySha8`/`keySource`；dist 四文件 sha256 前 12 位）、`sample`（load、MemAvailable、agy.real 数量/RSS/CPU、主进程 RSS/启动时长、记忆目录扫描耗时与 20 类计数、向量缓存 items/字节、代理端口 TCP 探测）、`probe`（`mode=query|batch`，`ok/ms/timedOut/errCode/errMsg/embeddingCount/vecLen`，并标注 `underGoLimit`=是否 <2500ms、`underBatchLimit`=是否 <15000ms）、`metrics`（5 分钟桶，首次全量后仅变更即新桶）、`msg`（仅元数据：chat/sender/dir/backend/chars，**不存消息正文与回复正文**）、`decision`（含耗时 ms 与原始判定摘要）、`info/warn/error`（经脱敏与截断）、`compaction`、`cont`（续行）。
+- 日志跟踪支持轮转/截断与 `tracker-state.json` 断点续读（首次或状态丢失时仅回填最近 30 分钟 / 末尾 256KB，避免无日期历史续行错判）。`redact()` 屏蔽 `AIza*`、`AQ.*`、`sk-*`、Bearer、`api_key/token/password/secret` 赋值及 URL 凭据；`[记忆 Wiki:*]` INFO 行剥离记忆正文。
+- 本地验证：分析器用法 `node scripts/memory-v2-analyze.mjs <trace目录|trace-*.tar.gz|文件...> [--json summary.json]`。
+
+### 7.2 远端部署位置（`qwenpaw`）
+
+| 路径 | 说明 |
+| --- | --- |
+| `$NAS/persist/memory-trace/memory-v2-trace.mjs` | 采集器（0755）；SHA-256 `879f44e96e9a198b0d49050695f292b64d9b5512188c45e028ec0668e16c1246`（本地/远端一致） |
+| `$NAS/persist/memory-trace/data/` | `trace-YYYY-MM-DD.jsonl`、`tracker-state.json`、`tracker.pid`、`daemon.log`（仅本机 `start` 模式用） |
+| `/var/log/memory-v2-trace.out.log` / `.err.log` | `supervisord` 托管时的 stdout/stderr 日志（容器本地） |
+| `$NAS/persist/memory-trace/qwenpaw-restore.sh.bak.20261227` | 修改前的恢复脚本备份 |
+
+- 采集器已以 `[program:memory-v2-trace]` 写入 `$NAS/qwenpaw-restore.sh` 的 `blocks` 字典并注册进 `supervisord`（`autostart=true`、`autorestart=true`、`priority=55`、`run` 子命令、`--query-timeout-ms 15000 --batch-timeout-ms 20000`）。Pod 重启后执行 `qwenpaw-restore.sh` 会永久拉起；**不要**用 `node ... stop`（会被 supervisord 自动重启），改用 `supervisorctl -c /etc/supervisor/conf.d/supervisord.conf stop|start|restart memory-v2-trace`。采集器 `run` 自行写 `tracker.pid`，`status` 仍可用。
+
+```bash
+# 远端状态与启停
+NAS=/run/csi/mount-root/nas/4079184d856ecc166ed19d4887083405/workspaces/default
+TR="$NAS/persist/memory-trace"
+supervisorctl -c /etc/supervisor/conf.d/supervisord.conf status memory-v2-trace
+node "$TR/memory-v2-trace.mjs" status --out-dir "$TR/data"
+supervisorctl -c /etc/supervisor/conf.d/supervisord.conf restart memory-v2-trace
+# 一次性试采（不写 pid）
+node "$TR/memory-v2-trace.mjs" once --app-dir "$NAS/gemini-wechat" --out-dir "$TR/data" --log-dir /var/log
+# 打包最近 trace 回本地分析
+cd "$TR/data" && tar -czf /tmp/memory-trace-$(date +%F).tar.gz trace-*.jsonl* tracker-state.json
+```
+
+```powershell
+# 本地取回并分析（Windows 必须具备 tar 命令）
+scp qwenpaw:/tmp/memory-trace-YYYY-MM-DD.tar.gz .
+node scripts/memory-v2-analyze.mjs .\memory-trace-YYYY-MM-DD.tar.gz --json summary.json
+```
+
+### 7.3 首次线上验证结果（2026-12-27 15:25–15:38 SGT）
+
+- 远端 `once` 试采：119 事件 / 0 解析失败；真实 trace 回本地经分析器完整出报告（配对 7 次“末条入站→出站回复” p50=16000ms；metrics 32 桶/35 次回复加权均值 15.69s，Decision 139 次均值 462ms）。
+- **线上 embedding key 有效**（`file:GEMINI_AISTUDIO_API_KEY`，sha8 `d9dde422`，proxy `http://127.0.0.1:7890`）；**query 单条探测耗时剧烈抖动**：1.08s、8.34s、10.61s、13.92s 成功，另一次 8.0s 截断超时；**batch 8 条稳定 0.72~0.80s** → 生产 `embedQuery` 的 2500ms 上限极易命中，印证报告根因。
+- 环境快照：load1 0.4~0.98、MemAvailable ≈1.45GB、5 个 `agy.real` 合计 RSS ≈1.77GB、主进程 RSS 302~309MB、记忆目录扫描 386~712ms（20 文件 / 28,096 字节，单文件最长 33~63ms）、向量缓存 93 items / 390,652B。
+- 服务状态：注册进 supervisord 时恢复脚本 `update` 把 `gemini-wechat`、`wx-backup` 识别为 changed 重启了一次；随后全部 RUNNING，`gemini-wechat` PID 76069、`/api/auth/status` HTTP 200、四个会话与快反槽均预热就绪；`memory-v2-trace` PID 76070 RUNNING 并由 supervisord 托管。
+- **本地环境清理**：已验证本地 `settings.json` 中失效的旧 key（`decision.apiKey` sha8 `87b230c1`、`aiStudio.apiKey` sha8 `9c906382`）已原地替换为有效新 Key（sha8 `d9dde422`，与线上一致的 key），无本地 `data/.env.secrets`；本地 `once` 探测 query 1.25s / batch 8 条 0.61s 成功，trace 中无明文 key。文档不记录明文 key。

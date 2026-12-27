@@ -351,3 +351,32 @@ test('R-09: chatWorker sanitizes workbench errors, trace caps & baselineStepInde
     fs.rmSync(base, { recursive: true, force: true });
   }
 });
+
+test('Direct chat merges web search and workbench gemini-decision evaluation into a single call', () => {
+  const cwSrc = fs.readFileSync(path.resolve('src/chatWorker.ts'), 'utf8');
+  const beSrc = fs.readFileSync(path.resolve('src/botEngine.ts'), 'utf8');
+
+  // Direct chat paths must route through evaluateDirectBatchAndWorkbench and never invoke check_workbench_for_direct
+  assert.equal(cwSrc.includes('check_workbench_for_direct'), false);
+  assert.equal(cwSrc.includes('checkWorkbenchBeforeDirectReply'), false);
+  assert.equal(cwSrc.includes("evaluateDirectBatchAndWorkbench(batch"), true);
+  assert.equal(cwSrc.includes("'report_workbench_detection'"), true);
+
+  // evaluateTurnDecisions must include askWorkbench + askWorkbenchNetwork in the same callDecisionEvaluate request
+  const evalFnIdx = cwSrc.indexOf('private async evaluateTurnDecisions(');
+  assert.ok(evalFnIdx > -1);
+  const evalFnBody = cwSrc.slice(evalFnIdx, cwSrc.indexOf('private async evaluateShouldChimeInWithAgy('));
+  assert.ok(evalFnBody.includes('askWebSearch,'));
+  assert.ok(evalFnBody.includes('askWorkbench,'));
+  assert.ok(evalFnBody.includes('askWorkbenchNetwork,'));
+  assert.ok(evalFnBody.includes('overrideWorkbenchThreshold:'));
+  assert.ok(evalFnBody.includes('overrideWorkbenchNetworkThreshold:'));
+  assert.ok(evalFnBody.includes('工作台概率'));
+
+  // Host RPC must handle report_workbench_detection via applyDirectWorkbenchDetection with forced allowNetwork=false on admin auto-approve
+  assert.ok(beSrc.includes("method === 'report_workbench_detection'"));
+  const applyIdx = beSrc.indexOf('private applyDirectWorkbenchDetection(');
+  assert.ok(applyIdx > -1);
+  const applyBody = beSrc.slice(applyIdx, beSrc.indexOf('private async checkWorkbenchForDirectChat('));
+  assert.ok(applyBody.includes('allowNetwork: false'));
+});

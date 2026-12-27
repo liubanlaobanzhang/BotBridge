@@ -1129,26 +1129,25 @@ class ChatWorkerRunner {
         this.emitState();
         if (!this.running || batch.length === 0) return;
 
-        // 若处于生效的工作台授权窗口或识别到需要工作台，统一在此闭环处理
-        const wbCheck = await this.checkWorkbenchBeforeDirectReply(batch);
-        const wbGrant = wbCheck.activeGrant || (wbCheck.autoApproved ? wbCheck.grant : null);
-        if (wbGrant) {
-          await this.runWorkbenchBatchInDirectChat(batch, wbGrant, { isAutoRerun: false });
+        // 单次合并判定：联网搜索 + 工作台需求与外网建议（如已有生效授权则直接跳过 Decision）
+        const evalOutcome = await this.evaluateDirectBatchAndWorkbench(batch, {
+          notifyMemoryIfNoWorkbench: false,
+        });
+        if (evalOutcome.workbenchGrant) {
+          await this.runWorkbenchBatchInDirectChat(batch, evalOutcome.workbenchGrant, { isAutoRerun: false });
           return;
         }
-        if (wbCheck.needWorkbench) {
-          this.emitLog('decision', '[工作台门控] 已识别到工作台需求并通知用户等待审批，本轮聊天线程跳过普通回复');
+        if (evalOutcome.handledByWorkbench) {
           return;
         }
 
-        const { needWebSearch } = await this.evaluateTurnDecisions(batch, false, 'normal');
         const quoteId = this.getConcurrencySettings().quoteWhenBusy
           ? batch[batch.length - 1]?.message.id
           : undefined;
         await this.generateAndSendReply(batch, {
           mode: 'direct',
           quoteMessageId: quoteId,
-          needWebSearch,
+          needWebSearch: evalOutcome.needWebSearch,
           appendedWhileGenerating: true,
         });
       });
@@ -1887,31 +1886,26 @@ class ChatWorkerRunner {
           }
           this.directEvalInFlight = true;
           try {
-            // 同步向记忆理顺线程确认是否需要工作台（或已有生效授权）：
+            // 单次合并判定：联网搜索 + 工作台需求与外网建议
             // - 已有授权/免审直通：直接进工作台执行
             // - 识别到需要工作台且待审批：已向用户发等待提示，聊天线程本轮不回复
-            const wbCheck = await this.checkWorkbenchBeforeDirectReply(batch);
-            const wbGrant = wbCheck.activeGrant || (wbCheck.autoApproved ? wbCheck.grant : null);
-            if (wbGrant) {
+            // - 无需工作台：直接复用同一次 Decision 的联网判定结果进入回复
+            const evalOutcome = await this.evaluateDirectBatchAndWorkbench(batch, {
+              notifyMemoryIfNoWorkbench: true,
+            });
+            if (evalOutcome.workbenchGrant) {
               void this.enqueueTask(async () => {
-                await this.runWorkbenchBatchInDirectChat(batch, wbGrant, { isAutoRerun: false });
+                await this.runWorkbenchBatchInDirectChat(batch, evalOutcome.workbenchGrant!, {
+                  isAutoRerun: false,
+                });
               });
               return;
             }
-            if (wbCheck.needWorkbench) {
-              this.emitLog('decision', '[工作台门控] 已识别到工作台需求并通知用户等待审批，本轮聊天线程不回复');
+            if (evalOutcome.handledByWorkbench) {
               return;
             }
 
-            if (this.isMemoryEnabled()) {
-              port.postMessage({
-                type: 'memory_notify_direct_activity',
-                chatId: this.chatCfg.chatId,
-                messageIds: batch.map((b) => b.message.id).filter(Boolean),
-              });
-            }
-            const { needWebSearch } = await this.evaluateTurnDecisions(batch, false, 'normal', false);
-            this.dispatchHighPriorityReply(batch, 'direct', needWebSearch);
+            this.dispatchHighPriorityReply(batch, 'direct', evalOutcome.needWebSearch);
             return;
           } finally {
             this.directEvalInFlight = false;
@@ -1937,7 +1931,18 @@ class ChatWorkerRunner {
     askChimeIn: boolean,
     decisionMode: 'normal' | 'late_night_patrol' | 'periodic',
     allowInlineMemorize = false,
-  ): Promise<{ shouldReply: boolean; needWebSearch?: boolean }> {
+    workbenchOpts?: {
+      attachmentNames: string[];
+      hasOfficeAttachment: boolean;
+    },
+  ): Promise<{
+    shouldReply: boolean;
+    needWebSearch?: boolean;
+    needWorkbench?: boolean;
+    workbenchProb?: number;
+    workbenchNeedNetwork?: boolean;
+    workbenchNetworkProb?: number;
+  }> {
     const settings = this.config.getSettings();
     const dCfg = settings.decision;
     const askWebSearch = dCfg?.enableWebSearchDecision !== false;
@@ -1945,6 +1950,21 @@ class ChatWorkerRunner {
     void allowInlineMemorize;
     const includeImagesInChimeDecision = dCfg?.includeImages === true;
     const askMemorize = false;
+    const askWorkbench = Boolean(workbenchOpts);
+    const askWorkbenchNetwork = askWorkbench;
+    const hasOfficeAttachment = workbenchOpts?.hasOfficeAttachment === true;
+    const wbAttachmentNames = workbenchOpts?.attachmentNames ?? [];
+    const wbCfg = this.config.getWorkbenchSettings();
+    const wbDetectThreshold = Math.max(0, Math.min(1, Number(wbCfg.detectThreshold ?? 0.65)));
+    const wbNetworkThreshold = Math.max(0, Math.min(1, Number(wbCfg.networkRecommendThreshold ?? 0.6)));
+    const wbFallback = askWorkbench
+      ? {
+          needWorkbench: hasOfficeAttachment,
+          workbenchProb: hasOfficeAttachment ? 0.8 : 0,
+          workbenchNeedNetwork: false,
+          workbenchNetworkProb: 0,
+        }
+      : {};
     const isStrictDecisionOnly = decisionMode === 'late_night_patrol' || decisionMode === 'periodic';
 
     const senderIds = newItems.map((i) => i.message.senderId);
@@ -1982,10 +2002,10 @@ class ChatWorkerRunner {
       this.me?.username,
     );
 
-    if (this.decision.isReady() && (askChimeIn || askWebSearch || askMemorize)) {
+    if (this.decision.isReady() && (askChimeIn || askWebSearch || askMemorize || askWorkbench)) {
       const isEmptyMention = newItems.length > 0 && newItems.every((i) => i.isEmptyMention === true);
       const emptyCount = isEmptyMention ? this.getEmptyMentionContextCount() : 0;
-      if (isEmptyMention && !askChimeIn && !askMemorize && emptyCount <= 0) {
+      if (isEmptyMention && !askChimeIn && !askMemorize && !askWorkbench && emptyCount <= 0) {
         return { shouldReply: true, needWebSearch: false };
       }
       const batchIds = new Set(newItems.map((i) => i.message.id));
@@ -1997,7 +2017,10 @@ class ChatWorkerRunner {
           : []
         : this.getRecentHistory(this.chatCfg.recentContextMessages ?? 10);
       const recentLines = recent
-        .map((r) => `${r.direction === 'outgoing' ? '我(猫猫)' : r.senderName}: ${r.text}`)
+        .map((r) => {
+          const attNote = askWorkbench && r.mediaFilename ? ` [附件:${r.mediaFilename}]` : '';
+          return `${r.direction === 'outgoing' ? '我(猫猫)' : r.senderName}: ${r.text}${attNote}`;
+        })
         .join('\n');
       const newLines = newItems
         .map((i) => {
@@ -2005,6 +2028,9 @@ class ChatWorkerRunner {
             return `${i.senderName}: ${i.formattedText}（无实质正文，仅指向触发前最近 ${emptyCount} 条消息）`;
           }
           let line = `${i.senderName}: ${i.formattedText}`;
+          if (askWorkbench && i.mediaFilename && !line.includes(i.mediaFilename)) {
+            line += ` [附件:${i.mediaFilename}]`;
+          }
           if (i.quotedMediaTranscript) {
             line += `（引用语音识别: ${i.quotedMediaTranscript}）`;
           } else if (i.quotedMediaBlockedExecutable) {
@@ -2027,8 +2053,14 @@ class ChatWorkerRunner {
                 : `微信群「${this.chatCfg.name}」（被 @ 后的 1 分钟活跃窗口，本轮已插话 ${this.session.chimeInCount} 次）`
           : `私聊「${this.chatCfg.name}」`;
 
+      const officeAttachmentNote =
+        askWorkbench && hasOfficeAttachment
+          ? `上下文附带办公文档附件（${wbAttachmentNames.join('、') || '文档附件'}）。注意：若用户仅询问附件内容、查找/核对里面是否包含某项信息、要求阅读理解或口头摘要，则无需工作台；仅当明确要求编辑/排版/转换/生成新文档文件交付时才需要。`
+          : '';
+
       const contextText = [
         `会话类型：${sceneHeader}`,
+        ...(officeAttachmentNote ? [officeAttachmentNote] : []),
         '',
         '【近期聊天记录】',
         recentLines || '（暂无）',
@@ -2052,6 +2084,8 @@ class ChatWorkerRunner {
           askWebSearch,
           askMemorize,
           askSecondaryTtl: askMemorize,
+          askWorkbench,
+          askWorkbenchNetwork,
           overrideChimeInThreshold,
           overrideWebSearchThreshold,
           overrideMemorizeThreshold: askMemorize ? effMemTh.memorizeThreshold : undefined,
@@ -2059,6 +2093,8 @@ class ChatWorkerRunner {
           overrideSecondaryMaxTtlHours: askMemorize
             ? this.config.getSettings().memory?.secondaryTtlHours ?? 72
             : undefined,
+          overrideWorkbenchThreshold: askWorkbench ? wbDetectThreshold : undefined,
+          overrideWorkbenchNetworkThreshold: askWorkbench ? wbNetworkThreshold : undefined,
         });
         this.emitUsage('decision', {
           inputTokens: res.inputTokens ?? 0,
@@ -2074,6 +2110,15 @@ class ChatWorkerRunner {
         if (askWebSearch && res.webSearchProb !== undefined) {
           parts.push(
             `联网概率 ${(res.webSearchProb * 100).toFixed(1)}% → ${res.needWebSearch ? '开启联网搜索' : '无需联网'}`,
+          );
+        }
+        if (askWorkbench && res.workbenchProb !== undefined) {
+          const netNote =
+            askWorkbenchNetwork && res.workbenchNetworkProb !== undefined
+              ? `, 建议外网=${res.workbenchNeedNetwork ? '开' : '关'} ${(res.workbenchNetworkProb * 100).toFixed(0)}%`
+              : '';
+          parts.push(
+            `工作台概率 ${(res.workbenchProb * 100).toFixed(1)}% (阈值=${(wbDetectThreshold * 100).toFixed(0)}%, 办公附件=${hasOfficeAttachment ? '是' : '否'}${netNote}) → ${res.needWorkbench ? '需要工作台' : '无需工作台'}`,
           );
         }
         if (askMemorize && (res.memorizeProb !== undefined || res.longTermMemorizeProb !== undefined)) {
@@ -2106,23 +2151,27 @@ class ChatWorkerRunner {
         return {
           shouldReply: askChimeIn ? Boolean(res.shouldReply) : true,
           needWebSearch: askWebSearch ? Boolean(res.needWebSearch) : undefined,
+          needWorkbench: askWorkbench ? Boolean(res.needWorkbench) : undefined,
+          workbenchProb: askWorkbench ? (res.workbenchProb ?? 0) : undefined,
+          workbenchNeedNetwork: askWorkbench ? Boolean(res.workbenchNeedNetwork) : undefined,
+          workbenchNetworkProb: askWorkbench ? (res.workbenchNetworkProb ?? 0) : undefined,
         };
       } catch (err) {
         this.emitLog('warn', `Gemini Decision 调用失败: ${(err as Error).message}`);
-        if (!askChimeIn) return { shouldReply: true, needWebSearch: undefined };
+        if (!askChimeIn) return { shouldReply: true, needWebSearch: undefined, ...wbFallback };
         if (isStrictDecisionOnly || dCfg?.fallbackToAgy === false) {
-          return { shouldReply: false, needWebSearch: undefined };
+          return { shouldReply: false, needWebSearch: undefined, ...wbFallback };
         }
       }
     }
 
-    if (!askChimeIn) return { shouldReply: true, needWebSearch: undefined };
+    if (!askChimeIn) return { shouldReply: true, needWebSearch: undefined, ...wbFallback };
     if (isStrictDecisionOnly) {
       this.emitLog(
         'warn',
         `${decisionMode === 'late_night_patrol' ? '深夜巡检' : '定时接话巡检'}需要 Gemini Decision API Key，当前未配置故保持沉默`,
       );
-      return { shouldReply: false, needWebSearch: undefined };
+      return { shouldReply: false, needWebSearch: undefined, ...wbFallback };
     }
 
     const agyDecision = await this.evaluateShouldChimeInWithAgy(newItems);
@@ -2131,7 +2180,7 @@ class ChatWorkerRunner {
       `[agy 兜底] ${agyDecision.should_reply ? '决定插话' : '保持沉默'} — ${agyDecision.reason}`,
       agyDecision,
     );
-    return { shouldReply: agyDecision.should_reply, needWebSearch: undefined };
+    return { shouldReply: agyDecision.should_reply, needWebSearch: undefined, ...wbFallback };
   }
 
   private async evaluateShouldChimeInWithAgy(
@@ -3204,10 +3253,12 @@ class ChatWorkerRunner {
 
   // --- 工作台私聊检测、批准自动补跑与窗口期执行 ---
 
-  private async checkWorkbenchBeforeDirectReply(batch: PendingBatchItem[]): Promise<{
-    needWorkbench: boolean;
-    autoApproved?: boolean;
-    grant?: {
+  private async evaluateDirectBatchAndWorkbench(
+    batch: PendingBatchItem[],
+    opts: { notifyMemoryIfNoWorkbench: boolean },
+  ): Promise<{
+    handledByWorkbench: boolean;
+    workbenchGrant: {
       id: string;
       model: string;
       effort: string;
@@ -3215,64 +3266,133 @@ class ChatWorkerRunner {
       maxTurns: number;
       usedTurns: number;
     } | null;
-    activeGrant?: {
-      id: string;
-      model: string;
-      effort: string;
-      allowNetwork: boolean;
-      maxTurns: number;
-      usedTurns: number;
-    } | null;
+    needWebSearch?: boolean;
   }> {
-    if (this.chatCfg.type !== 'direct') return { needWorkbench: false };
-    const latest = batch[batch.length - 1];
-    if (!latest) return { needWorkbench: false };
+    if (this.chatCfg.type !== 'direct' || batch.length === 0) {
+      return { handledByWorkbench: false, workbenchGrant: null };
+    }
 
+    // 1. 已有生效工作台授权窗口时直接走工作台，跳过 Decision
+    const activeGrant = await this.getActiveWorkbenchGrant();
+    if (activeGrant) {
+      return { handledByWorkbench: true, workbenchGrant: activeGrant };
+    }
+
+    // 2. 收集本批附件信息；若工作台功能开启则与联网判定合并到同一次 gemini-decision 请求
+    const wbCfg = this.config.getWorkbenchSettings();
+    const shouldCheckWorkbench = wbCfg.enabled && this.chatCfg.workbenchEnabled !== false;
     const attachmentNames: string[] = [];
     let hasOfficeAttachment = false;
-    for (const item of batch) {
-      if (item.mediaFilename) {
-        attachmentNames.push(item.mediaFilename);
-        if (isOfficeAttachmentName(item.mediaFilename)) hasOfficeAttachment = true;
+    if (shouldCheckWorkbench) {
+      for (const item of batch) {
+        if (item.mediaFilename) {
+          attachmentNames.push(item.mediaFilename);
+          if (isOfficeAttachmentName(item.mediaFilename)) hasOfficeAttachment = true;
+        }
+        if (item.quotedMediaFilename) {
+          attachmentNames.push(item.quotedMediaFilename);
+          if (isOfficeAttachmentName(item.quotedMediaFilename)) hasOfficeAttachment = true;
+        }
       }
-      if (item.quotedMediaFilename) {
-        attachmentNames.push(item.quotedMediaFilename);
-        if (isOfficeAttachmentName(item.quotedMediaFilename)) hasOfficeAttachment = true;
+    }
+    const dedupedAttachmentNames = Array.from(new Set(attachmentNames));
+
+    const evalRes = await this.evaluateTurnDecisions(
+      batch,
+      false,
+      'normal',
+      false,
+      shouldCheckWorkbench
+        ? {
+            attachmentNames: dedupedAttachmentNames,
+            hasOfficeAttachment,
+          }
+        : undefined,
+    );
+
+    // 3. 命中工作台需求时回传宿主（统一执行免审直通 / 待审入队 / 通知私聊用户等待）
+    if (shouldCheckWorkbench && evalRes.needWorkbench) {
+      const latest = batch[batch.length - 1]!;
+      const latestText = batch.map((b) => b.formattedText).filter(Boolean).join('\n').trim();
+      const summaryRaw =
+        latestText ||
+        (dedupedAttachmentNames.length > 0
+          ? `发送附件：${dedupedAttachmentNames.join('、')}`
+          : '请求工作台处理文档或写稿');
+      const triggerSummary = summaryRaw.length > 180 ? `${summaryRaw.slice(0, 180)}…` : summaryRaw;
+
+      const myNick = this.me?.nickname || '哈基米猫猫';
+      const recentMessages = this.getRecentHistory(8).map((r) => {
+        const who = r.direction === 'outgoing' ? `我(${myNick})` : r.senderName;
+        const d = new Date(r.timestamp);
+        const hms = `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}:${String(d.getSeconds()).padStart(2, '0')}`;
+        const fileNote = r.mediaFilename ? ` [附件:${r.mediaFilename}]` : '';
+        return `[${hms}] ${who}: ${r.text}${fileNote}`;
+      });
+      if (latestText && !recentMessages.some((l) => l.includes(latestText.slice(0, 32)))) {
+        recentMessages.push(
+          `[最新] ${latest.senderName}: ${latestText}${dedupedAttachmentNames.length > 0 ? ` [附件:${dedupedAttachmentNames.join(', ')}]` : ''}`,
+        );
+      }
+
+      try {
+        const reportRes = await this.callHost<{
+          needWorkbench: boolean;
+          autoApproved?: boolean;
+          grant?: {
+            id: string;
+            model: string;
+            effort: string;
+            allowNetwork: boolean;
+            maxTurns: number;
+            usedTurns: number;
+          } | null;
+          activeGrant?: {
+            id: string;
+            model: string;
+            effort: string;
+            allowNetwork: boolean;
+            maxTurns: number;
+            usedTurns: number;
+          } | null;
+        }>('report_workbench_detection', {
+          senderId: latest.message.senderId,
+          senderName: latest.senderName,
+          triggerSummary,
+          recentMessages: recentMessages.slice(-8),
+          attachmentNames: dedupedAttachmentNames,
+          hasOfficeAttachment,
+          decisionProb: evalRes.workbenchProb ?? 0,
+          networkRecommended: Boolean(evalRes.workbenchNeedNetwork),
+          networkProb: evalRes.workbenchNetworkProb ?? 0,
+        });
+        const wbGrant =
+          reportRes?.activeGrant || (reportRes?.autoApproved ? reportRes?.grant : null) || null;
+        if (wbGrant) {
+          return { handledByWorkbench: true, workbenchGrant: wbGrant };
+        }
+        if (reportRes?.needWorkbench) {
+          this.emitLog('decision', '[工作台门控] 已识别到工作台需求并通知用户等待审批，本轮聊天线程不回复');
+          return { handledByWorkbench: true, workbenchGrant: null };
+        }
+      } catch (err) {
+        this.emitLog('warn', `[工作台门控] 上报工作台识别结果失败: ${(err as Error).message}`);
       }
     }
 
-    const latestText = batch.map((b) => b.formattedText).filter(Boolean).join('\n').trim();
-    try {
-      const res = await this.callHost<{
-        needWorkbench: boolean;
-        autoApproved?: boolean;
-        grant?: {
-          id: string;
-          model: string;
-          effort: string;
-          allowNetwork: boolean;
-          maxTurns: number;
-          usedTurns: number;
-        } | null;
-        activeGrant?: {
-          id: string;
-          model: string;
-          effort: string;
-          allowNetwork: boolean;
-          maxTurns: number;
-          usedTurns: number;
-        } | null;
-      }>('check_workbench_for_direct', {
-        senderId: latest.message.senderId,
-        senderName: latest.senderName,
-        latestText,
-        attachmentNames: Array.from(new Set(attachmentNames)),
-        hasOfficeAttachment,
+    if (opts.notifyMemoryIfNoWorkbench && this.isMemoryEnabled()) {
+      port.postMessage({
+        type: 'memory_notify_direct_activity',
+        chatId: this.chatCfg.chatId,
+        messageIds: batch.map((b) => b.message.id).filter(Boolean),
       });
-      return res || { needWorkbench: false };
-    } catch {
-      return { needWorkbench: false };
     }
+
+    return {
+      handledByWorkbench: false,
+      workbenchGrant: null,
+      needWebSearch: evalRes.needWebSearch,
+    };
   }
 
   private async getActiveWorkbenchGrant(): Promise<{
