@@ -29,6 +29,7 @@ export interface DecisionEvalRequest {
   overrideSecondaryMaxTtlHours?: number;
   overrideWorkbenchThreshold?: number;
   overrideWorkbenchNetworkThreshold?: number;
+  disableLongTermMemory?: boolean;
   disableRetries?: boolean;
 }
 
@@ -58,7 +59,15 @@ export function classifyMemoryDecisionTier(opts: {
   memorizeProb?: number;
   longTermThreshold: number;
   secondaryThreshold: number;
+  disableLongTermMemory?: boolean;
 }): { shouldMemorize: boolean; memoryTier: 'none' | 'secondary' | 'long_term' } {
+  if (opts.disableLongTermMemory) {
+    const score = opts.memorizeProb ?? opts.longTermProb;
+    if (score !== undefined && score >= opts.secondaryThreshold) {
+      return { shouldMemorize: true, memoryTier: 'secondary' };
+    }
+    return { shouldMemorize: false, memoryTier: 'none' };
+  }
   if (opts.longTermProb !== undefined && opts.longTermProb >= opts.longTermThreshold) {
     return { shouldMemorize: true, memoryTier: 'long_term' };
   }
@@ -174,6 +183,8 @@ export class GeminiDecisionClient {
       ),
     );
     const wbCfg = this.config.getWorkbenchSettings();
+    const disableLongTerm =
+      req.disableLongTermMemory ?? this.config.getSettings().memory?.disableLongTermMemory === true;
     const workbenchThreshold = Math.max(
       0,
       Math.min(1, Number(req.overrideWorkbenchThreshold ?? wbCfg.detectThreshold ?? 0.65)),
@@ -237,17 +248,19 @@ export class GeminiDecisionClient {
     }
 
     if (req.askMemorize) {
-      questions.should_memorize_long_term = {
-        type: 'noul',
-        instructions:
-          '判断这段微信聊天记录中，是否包含值得永久保存的「长期记忆」（跨月甚至长期稳定不变的人物属性、偏好、关系、称呼约定或明确要求永久记住的客观事实），而非仅在几天内有效的近期计划或临时状态。',
-        criteria: {
-          true_description:
-            '明确包含某人长期稳定的身份/学校专业/职业/昵称与称呼偏好或禁忌/长期饮食或生活偏好/固定习惯/技能/宠物/家庭或人际关系/长期项目或目标/长期约定，或用户认真明确要求永久记住的稳定事实。',
-          false_description:
-            '仅是一次性近期计划、几天内的行程/出行/考试/复习/聚餐/加班、临时身体或情绪状态、单次消费或工具积分消耗、随口玩笑/互相起哄的恶搞标签、单条热点讨论，或无实质信息量的日常闲聊与表情包斗图。',
-        },
-      };
+      if (!disableLongTerm) {
+        questions.should_memorize_long_term = {
+          type: 'noul',
+          instructions:
+            '判断这段微信聊天记录中，是否包含值得永久保存的「长期记忆」（跨月甚至长期稳定不变的人物属性、偏好、关系、称呼约定或明确要求永久记住的客观事实），而非仅在几天内有效的近期计划或临时状态。',
+          criteria: {
+            true_description:
+              '明确包含某人长期稳定的身份/学校专业/职业/昵称与称呼偏好或禁忌/长期饮食或生活偏好/固定习惯/技能/宠物/家庭或人际关系/长期项目或目标/长期约定，或用户认真明确要求永久记住的稳定事实。',
+            false_description:
+              '仅是一次性近期计划、几天内的行程/出行/考试/复习/聚餐/加班、临时身体或情绪状态、单次消费或工具积分消耗、随口玩笑/互相起哄的恶搞标签、单条热点讨论，或无实质信息量的日常闲聊与表情包斗图。',
+          },
+        };
+      }
       questions.should_memorize = {
         type: 'noul',
         instructions:
@@ -375,6 +388,7 @@ export class GeminiDecisionClient {
         memorizeProb: generalProb,
         longTermThreshold,
         secondaryThreshold,
+        disableLongTermMemory: disableLongTerm,
       });
       result.memoryTier = classified.memoryTier;
       result.shouldMemorize = classified.shouldMemorize;

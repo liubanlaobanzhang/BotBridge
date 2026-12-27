@@ -215,9 +215,14 @@ export class MemoryExtractor {
     similar: MemoryEntry[];
     runLlm: LlmRunnerFn;
     defaultTier: MemoryTier;
+    disableLongTermMemory?: boolean;
   }): Promise<ConflictDecisionItem> {
     if (params.similar.length === 0) {
-      return { op: 'ADD', content: params.fact.text, tier: params.defaultTier };
+      return {
+        op: 'ADD',
+        content: params.fact.text,
+        tier: params.disableLongTermMemory ? 'secondary' : params.defaultTier,
+      };
     }
     const existingLines = params.similar
       .map(
@@ -235,7 +240,12 @@ export class MemoryExtractor {
       existingLines,
       '',
       '严格只输出一行合法 JSON（不要 markdown 代码块或多余文字）：',
-      '{"op":"ADD|UPDATE|DELETE|NOOP","targetEntryId":"若为UPDATE/DELETE填写对应id，否则留空","content":"若为ADD/UPDATE填写最终一句话记忆","tier":"long_term|secondary","reason":"简短原因"}',
+      params.disableLongTermMemory
+        ? '{"op":"ADD|UPDATE|DELETE|NOOP","targetEntryId":"若为UPDATE/DELETE填写对应id，否则留空","content":"若为ADD/UPDATE填写最终一句话记忆","tier":"secondary","reason":"简短原因"}'
+        : '{"op":"ADD|UPDATE|DELETE|NOOP","targetEntryId":"若为UPDATE/DELETE填写对应id，否则留空","content":"若为ADD/UPDATE填写最终一句话记忆","tier":"long_term|secondary","reason":"简短原因"}',
+      ...(params.disableLongTermMemory
+        ? ['重要约束：当前已暂时停用长期记忆，tier 字段必须严格为 "secondary"。']
+        : []),
       '裁决原则：',
       '- NOOP：语义重复或已被已有记忆完整覆盖。',
       '- UPDATE：同一事实发生状态变迁（如换工作/搬家/新设备）时，原地更新并保留一句简短演进脉络（如“2026-12 从北京搬至上海”）；若是纠错，直接写为正确内容。',
@@ -245,24 +255,32 @@ export class MemoryExtractor {
 
     const raw = await params.runLlm({ prompt, timeoutSeconds: 25 });
     const parsed = parseJsonObject<ConflictDecisionItem>(raw);
+    const clampTier = (t?: MemoryTier): MemoryTier =>
+      params.disableLongTermMemory
+        ? 'secondary'
+        : t === 'long_term'
+          ? 'long_term'
+          : t === 'secondary'
+            ? 'secondary'
+            : params.defaultTier;
     if (!parsed || !parsed.op) {
-      return { op: 'ADD', content: params.fact.text, tier: params.defaultTier };
+      return { op: 'ADD', content: params.fact.text, tier: clampTier(params.defaultTier) };
     }
     const op = String(parsed.op).toUpperCase() as MemoryActionKind;
     if (op !== 'ADD' && op !== 'UPDATE' && op !== 'DELETE' && op !== 'NOOP') {
-      return { op: 'ADD', content: params.fact.text, tier: params.defaultTier };
+      return { op: 'ADD', content: params.fact.text, tier: clampTier(params.defaultTier) };
     }
     if ((op === 'UPDATE' || op === 'DELETE') && !parsed.targetEntryId) {
-      return { op: 'ADD', content: params.fact.text, tier: params.defaultTier };
+      return { op: 'ADD', content: params.fact.text, tier: clampTier(params.defaultTier) };
     }
     if ((op === 'UPDATE' || op === 'DELETE') && !params.similar.some((s) => s.id === parsed.targetEntryId)) {
-      return { op: 'ADD', content: params.fact.text, tier: params.defaultTier };
+      return { op: 'ADD', content: params.fact.text, tier: clampTier(params.defaultTier) };
     }
     return {
       op,
       targetEntryId: parsed.targetEntryId,
       content: (parsed.content || params.fact.text).trim(),
-      tier: parsed.tier === 'long_term' ? 'long_term' : parsed.tier === 'secondary' ? 'secondary' : params.defaultTier,
+      tier: clampTier(parsed.tier),
       reason: parsed.reason,
     };
   }
@@ -349,6 +367,7 @@ export class MemoryExtractor {
       const adminIds = this.config.getSettings().security?.adminIds;
       const requireApproval = memCfg.requireApprovalForAutoExtract !== false;
       const allowGroupAuto = memCfg.allowGroupAutoMemory === true;
+      const disableLongTerm = memCfg.disableLongTermMemory === true;
       const defaultTtlHours = Math.max(1, Number(params.ttlHours ?? memCfg.secondaryTtlHours ?? 72));
       const maxEntries = memCfg.maxEntriesPerChat ?? 100;
       const incomingRecords = batch.filter((r) => r.direction === 'incoming');
@@ -379,6 +398,7 @@ export class MemoryExtractor {
           defaultTtlHours,
           requireApproval,
           allowGroupAuto,
+          disableLongTermMemory: disableLongTerm,
           adminIds,
           batchMessages: batchMsgsForPolicy,
           claimedSourceMessageIds: rawItem.sourceMessageIds,
@@ -398,6 +418,7 @@ export class MemoryExtractor {
           similar,
           runLlm: params.runLlm,
           defaultTier: policy.effectiveTier,
+          disableLongTermMemory: disableLongTerm,
         });
 
         if (decision.op === 'NOOP') {
@@ -405,12 +426,16 @@ export class MemoryExtractor {
           continue;
         }
 
+        const effectiveWriteTier: MemoryTier = disableLongTerm
+          ? 'secondary'
+          : (decision.tier || policy.effectiveTier);
+        const effectiveWriteTtlHours = policy.effectiveTtlHours ?? defaultTtlHours;
         const targetEntry = decision.targetEntryId
           ? existingAll.find((e) => e.id === decision.targetEntryId)
           : undefined;
         const finalContent = decision.op === 'DELETE' ? (targetEntry?.content || text) : (decision.content || text);
         const pageKind =
-          policy.effectiveTier === 'secondary'
+          effectiveWriteTier === 'secondary'
             ? 'recent'
             : params.chat.type !== 'direct' || subject || subjectId
               ? subject || subjectId
@@ -428,8 +453,8 @@ export class MemoryExtractor {
           const queued = this.memoryStore.enqueuePendingCandidate({
             scope: params.chat.chatId,
             scopeLabel: params.chat.name,
-            tier: decision.tier || policy.effectiveTier,
-            ttlHours: policy.effectiveTtlHours,
+            tier: effectiveWriteTier,
+            ttlHours: effectiveWriteTier === 'secondary' ? effectiveWriteTtlHours : undefined,
             content: finalContent,
             kind,
             subject,
@@ -462,13 +487,13 @@ export class MemoryExtractor {
         const applied = this.memoryStore.applyMemoryOperation(params.chat.chatId, params.chat.name, {
           op: decision.op,
           targetEntryId: decision.targetEntryId,
-          tier: decision.tier || policy.effectiveTier,
-          ttlHours: policy.effectiveTtlHours ?? defaultTtlHours,
+          tier: effectiveWriteTier,
+          ttlHours: effectiveWriteTtlHours,
           content: finalContent,
           subject,
           subjectId,
           tags,
-          weight: (decision.tier || policy.effectiveTier) === 'secondary' ? 2 : 3,
+          weight: effectiveWriteTier === 'secondary' ? 2 : 3,
           kind,
           sourceChatId: params.chat.chatId,
           sourceMessageIds: policy.sourceMessageIds,

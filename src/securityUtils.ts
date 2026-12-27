@@ -92,6 +92,28 @@ export function getSandboxesBaseDir(rootDir: string): string {
 export function ensureTraverseOnlyDir(dirPath: string): void {
   const ident = detectNonRootSandboxIdentity();
   if (ident && process.platform === 'linux') {
+    try {
+      const st = fs.lstatSync(dirPath);
+      if (st.isDirectory()) {
+        if (st.uid !== 0 || st.gid !== ident.gid) {
+          try {
+            fs.chownSync(dirPath, 0, ident.gid);
+          } catch {
+            // ignore
+          }
+        }
+        if ((st.mode & 0o777) !== 0o710) {
+          try {
+            fs.chmodSync(dirPath, 0o710);
+          } catch {
+            // ignore
+          }
+        }
+        return;
+      }
+    } catch {
+      // directory does not exist yet
+    }
     fs.mkdirSync(dirPath, { recursive: true, mode: 0o710 });
     try {
       fs.chownSync(dirPath, 0, ident.gid);
@@ -108,6 +130,21 @@ export function ensureTraverseOnlyDir(dirPath: string): void {
  * 以最小权限创建目录（POSIX 上设为 0o700）。
  */
 export function ensureSecureDir(dirPath: string, mode = 0o700): void {
+  try {
+    const st = fs.lstatSync(dirPath);
+    if (st.isDirectory()) {
+      if (process.platform !== 'win32' && (st.mode & 0o777) !== (mode & 0o777)) {
+        try {
+          fs.chmodSync(dirPath, mode);
+        } catch {
+          // ignore chmod failures on filesystems that disallow chmod
+        }
+      }
+      return;
+    }
+  } catch {
+    // directory does not exist yet
+  }
   fs.mkdirSync(dirPath, { recursive: true, mode });
   if (process.platform !== 'win32') {
     try {
@@ -236,9 +273,16 @@ export function assertPathInsideRoot(
  */
 export function sanitizeSandboxTree(
   sandboxRoot: string,
-  opts?: { removeUnsafe?: boolean },
+  opts?: {
+    removeUnsafe?: boolean;
+    chownToSandboxUser?: boolean;
+    collectSnapshot?: Map<string, { mtimeMs: number; size: number }>;
+    skipSnapshotEntry?: (name: string) => boolean;
+  },
 ): { removed: string[]; rejected: string[] } {
   const removeUnsafe = opts?.removeUnsafe !== false;
+  const collectSnapshot = opts?.collectSnapshot;
+  const skipSnapshotEntry = opts?.skipSnapshotEntry;
   const removed: string[] = [];
   const rejected: string[] = [];
 
@@ -251,7 +295,19 @@ export function sanitizeSandboxTree(
     throw new Error(`沙箱根目录非法（非普通目录或为符号链接）: ${sandboxRoot}`);
   }
 
-  const walk = (dir: string): void => {
+  const ident =
+    opts?.chownToSandboxUser && process.platform === 'linux'
+      ? detectNonRootSandboxIdentity()
+      : null;
+  if (ident && (rootStat.uid !== ident.uid || rootStat.gid !== ident.gid)) {
+    try {
+      fs.chownSync(sandboxRoot, ident.uid, ident.gid);
+    } catch {
+      // ignore
+    }
+  }
+
+  const walk = (dir: string, inSkippedSnapshotDir: boolean): void => {
     let names: string[];
     try {
       names = fs.readdirSync(dir);
@@ -279,13 +335,23 @@ export function sanitizeSandboxTree(
         }
         continue;
       }
+      if (ident && (st.uid !== ident.uid || st.gid !== ident.gid)) {
+        try {
+          fs.chownSync(full, ident.uid, ident.gid);
+        } catch {
+          // ignore
+        }
+      }
+      const skipSnapshot = inSkippedSnapshotDir || Boolean(skipSnapshotEntry?.(name));
       if (st.isDirectory()) {
-        walk(full);
+        walk(full, skipSnapshot);
+      } else if (collectSnapshot && !skipSnapshot && st.isFile()) {
+        collectSnapshot.set(path.resolve(full), { mtimeMs: st.mtimeMs, size: st.size });
       }
     }
   };
 
-  walk(sandboxRoot);
+  walk(sandboxRoot, false);
   return { removed, rejected };
 }
 
@@ -1788,6 +1854,10 @@ export function mergeClientSettingsUpdate(current: Settings, incomingRaw: unknow
         typeof inMem.allowDirectCrossGroupRead === 'boolean'
           ? inMem.allowDirectCrossGroupRead
           : curMem.allowDirectCrossGroupRead !== false,
+      disableLongTermMemory:
+        typeof inMem.disableLongTermMemory === 'boolean'
+          ? inMem.disableLongTermMemory
+          : curMem.disableLongTermMemory === true,
     } as Settings['memory'];
   }
   // security.adminIds 与 webUi.auth.* 已在上方锁定为只读安全字段（禁止 Web API 修改）

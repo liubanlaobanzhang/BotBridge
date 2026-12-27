@@ -181,6 +181,36 @@ test('3.3: memory tier classification separates long-term vs secondary and compu
     { shouldMemorize: false, memoryTier: 'none' },
   );
 
+  // When disableLongTermMemory=true: any score >= secondaryThreshold MUST go to secondary (never long_term)
+  assert.deepEqual(
+    classifyMemoryDecisionTier({
+      longTermProb: 0.95,
+      memorizeProb: 0.95,
+      longTermThreshold: 0.78,
+      secondaryThreshold: 0.50,
+      disableLongTermMemory: true,
+    }),
+    { shouldMemorize: true, memoryTier: 'secondary' },
+  );
+  assert.deepEqual(
+    classifyMemoryDecisionTier({
+      memorizeProb: 0.51,
+      longTermThreshold: 0.78,
+      secondaryThreshold: 0.50,
+      disableLongTermMemory: true,
+    }),
+    { shouldMemorize: true, memoryTier: 'secondary' },
+  );
+  assert.deepEqual(
+    classifyMemoryDecisionTier({
+      memorizeProb: 0.49,
+      longTermThreshold: 0.78,
+      secondaryThreshold: 0.50,
+      disableLongTermMemory: true,
+    }),
+    { shouldMemorize: false, memoryTier: 'none' },
+  );
+
   // Dynamic TTL varies with prob and honors maxHours cap
   const shortTtl = computeSecondaryTtlHours(0.1, 144);
   const midTtl = computeSecondaryTtlHours(0.5, 144);

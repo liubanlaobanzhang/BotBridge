@@ -307,6 +307,8 @@ export interface MemorySettings {
   maxIndexLines?: number;
   /** 私聊回复时是否单向只读穿透参考该好友在各群的已批准人物档案（默认 true；群聊永远禁止穿透） */
   allowDirectCrossGroupRead?: boolean;
+  /** 暂时停用长期记忆：大于第一个阈值（secondaryMemorizeThreshold）全部进短期记忆，且禁止 Dreaming 晋升/新增长期记忆 */
+  disableLongTermMemory?: boolean;
 }
 
 export interface MemoryEntry {

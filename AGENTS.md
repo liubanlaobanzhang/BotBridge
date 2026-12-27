@@ -22,8 +22,8 @@
   - `npm run start:prod`：`node dist/index.js`（线上 `supervisord` 托管）
   - `npm run test:security`：`node --test tests/security.regression.test.mjs`（15 项安全、R-01~R-08、密钥轮换同步与 Gemini Live 回归测试）
 - `node --test tests/workbench.security.test.mjs`（10 项工作台模型规范化、工具白名单、外网拦截、cwd 防穿越、交付文件 diff、系统提示词限长隔离、UDS token 鉴权、轨迹去重/上限、V-01 禁止内置 `search_web` 及私聊联网+工作台单次合并 Decision 测试）
-- `node --test tests/audit_2026_12_26.regression.test.mjs`（8 项 MiniMax M4 审计修复回归测试：记忆分层与动态 TTL、办公附件判定、Punycode 同形字、DNS fail-closed、外链大小写/尾点与裸 URL、可执行文件扩展/魔数与 AMR 放行、免审直通强制断网、登录 CSRF/Origin、改密校验旧密码、账户锁定 DoS 豁免、待审记忆审批作用域限制）
-- `node --test tests/memory.v2.test.mjs`（6 项记忆模块 V2 回归测试：旧版 `diary.md` 无损迁移、分层 Wiki 晋升与 Mem0 UPDATE/DELETE 待审 Diff、混合检索/1-Hop 关系/私聊单向穿透/降级/召回零写盘、Dreaming 快照巩固/指令拦截/一键回滚、`msgId` 水位去重与 HTTP Wiki/Dreaming 路由防穿越、Mem0 ADD→UPDATE 在线流程）
+- `node --test tests/audit_2026_12_26.regression.test.mjs`（8 项 MiniMax M4 审计修复回归测试：记忆分层与动态 TTL 及停用长期记忆降级、办公附件判定、Punycode 同形字、DNS fail-closed、外链大小写/尾点与裸 URL、可执行文件扩展/魔数与 AMR 放行、免审直通强制断网、登录 CSRF/Origin、改密校验旧密码、账户锁定 DoS 豁免、待审记忆审批作用域限制）
+- `node --test tests/memory.v2.test.mjs`（9 项记忆模块 V2 回归测试：旧版 `diary.md` 无损迁移、分层 Wiki 晋升与 Mem0 UPDATE/DELETE 待审 Diff、混合检索/1-Hop 关系/私聊单向穿透/降级/召回零写盘、Dreaming 快照巩固/指令拦截/一键回滚、`msgId` 水位去重与 HTTP Wiki/Dreaming 路由防穿越、Mem0 ADD→UPDATE 在线流程、per-scope 内存缓存与 mtime/版本失效/深拷贝隔离、prefetched 单次扫描与跨群按需只读单文件及条件跳过、停用长期记忆全链路降级与 `long_term` 按期失效）
 - `node --test tests/mention.utils.test.mjs` / `tests/wx.file_upload.test.mjs`：@ 提及与文件上传相关测试（合计 45 项）
 
 ## 2. 模块结构（`src/`）
@@ -33,7 +33,7 @@
 | --- | --- |
 | `src/index.ts` | 进程入口，初始化配置、日志、鉴权、微信/模型客户端、`BotEngine` 与 Express 服务 |
 | `src/botEngine.ts` | 主引擎：管理 `wx watch` 事件流、按会话 `worker_threads`（`chatWorker`）、独立记忆巡检线程（`memoryWorker`）、`AgyFastReplyPool` 快反副槽位、额度轮询、每日 `00:20` 沙箱缓存清理，以及工作台审批补跑、检测上报落库（`report_workbench_detection` / `applyDirectWorkbenchDetection`）与执行编排 |
-| `src/chatWorker.ts` | 单会话独立工作线程：防抖合并、私聊附件合并等待（默认 3s，可配）、私聊繁忙严格追加（`queuedDirectBatch` / `directEvalInFlight`，**默认不进入备用快反线程**）、私聊单次合并 `gemini-decision` 判定（`evaluateDirectBatchAndWorkbench` 同次请求评估联网搜索 + 工作台需求 + 外网建议，已有授权窗口直接跳过 Decision）、工作台门控（命中待审批时本轮不回复）、上下文压缩/换新、媒体预处理、安全附件回传与工作台结果摘要回写 |
+| `src/chatWorker.ts` | 单会话独立工作线程：防抖合并、私聊附件合并等待（默认 3s，可配）、私聊繁忙严格追加（`queuedDirectBatch` / `directEvalInFlight`，**默认不进入备用快反线程**）、私聊单次合并 `gemini-decision` 判定（`evaluateDirectBatchAndWorkbench` 同次请求评估联网搜索 + 工作台需求 + 外网建议，已有授权窗口直接跳过 Decision）、工作台门控（命中待审批时本轮不回复）、上下文压缩/换新、媒体预处理、安全附件回传与工作台结果摘要回写；**记忆首轮与本轮召回同轮单次 `prefetched` 预取，并输出 `[耗时剖析]` 分阶段耗时日志（召回/读盘/向量补算与查询/跨群/模型/入出站附件/外链/发送/Decision/压缩）** |
 | `src/decisionWorker.ts` | 独立 `Decision` 子线程：不阻塞主生成线程完成群聊插话、联网、工作台需求及外网建议判定 |
 | `src/memoryWorker.ts` | 独立记忆与工作台识别线程：接管全部在线记忆提取（群聊被 `@` 实时触发、私聊短静默聚合触发、群聊定时巡检补漏）、离线 Dreaming 定时（默认 `04:00`）与手动触发 RPC（保留 `check_workbench` 兼容入口，私聊主链路已合并至 `chatWorker`） |
 
@@ -62,8 +62,8 @@
 | `src/config.ts` | `ConfigManager`：`settings.json` 加载校验、`prompts/` 边界检查（含 `workbenchSystemPromptFile` -> `prompts/workbench-system.md`）、外部密钥合并、`resolveEffectiveWorkbenchSettings()`、`getWorkbenchSystemPrompt()` |
 | `src/authManager.ts` | 控制面鉴权：scrypt 密码、Passkey WebAuthn 登录 2FA、账户级指数退避锁定、Host 白名单与同源 Origin/Referer 校验、CSRF 双提交 Cookie、`jti` 登出撤销，以及**工作台审批专用单次消费 Passkey 二次验证（`createStepUpPasskeyOptions` / `verifyStepUpPasskey`）** |
 | `src/securityUtils.ts` | 路径防穿越、递归 `lstat` 清洗符号链接/FIFO/设备节点、按会话隔离沙箱目录、被动出站附件白名单 + Magic Bytes 校验、前端配置脱敏与只读路径锁定、`data/.env.secrets` 加载 |
-| `src/memoryStore.ts` | **V2 分层 Wiki 记忆存储**（Markdown 唯一真相源：`index.md`、`people/<uid>.md` 含关系行、`topics/<slug>.md`、`recent.md`），启动自动备份并无损迁移旧版 `diary.md`；支持待审队列 `ADD/UPDATE/DELETE` Diff、Dreaming 快照与一键回滚、私聊单向穿透群档案，召回过程零写盘 |
-| `src/memoryEmbedding.ts` | Gemini Embedding（`gemini-embedding-001`、768 维 L2 归一化、复用 AI Studio API Key 与 `undici` 代理）+ 本地临时目录可重建向量缓存（避开 NAS NFSv3 锁）+ 混合检索器（语义 + 词法 + `senderId` 直查 + 1-Hop 关系联想 + 失败平滑降级） |
+| `src/memoryStore.ts` | **V2 分层 Wiki 记忆存储**（Markdown 唯一真相源：`index.md`、`people/<uid>.md` 含关系行、`topics/<slug>.md`、`recent.md`），启动自动备份并无损迁移旧版 `diary.md`；**内置 per-scope + per-file 内存缓存与 mtime/ctime/size/ino + 版本号失效（返回深拷贝防外部污染）、`getCrossGroupPersonMemories` 按需直读目标 `people/<uid>.md` 单文件、`buildInitMemoryBlock`/`buildTurnRecallBlockAsync` 支持 `prefetched` 同轮单次扫描与缓存命中统计**；支持待审队列 `ADD/UPDATE/DELETE` Diff、Dreaming 快照与一键回滚、私聊单向穿透群档案，召回过程零写盘 |
+| `src/memoryEmbedding.ts` | Gemini Embedding（`gemini-embedding-001`、768 维 L2 归一化、复用 AI Studio API Key 与 `undici` 代理）+ 本地临时目录可重建向量缓存（避开 NAS NFSv3 锁）+ 混合检索器（语义 + 词法 + `senderId` 直查 + 1-Hop 关系联想 + 失败平滑降级）；**支持 `onMetrics` 输出 `HybridRecallMetrics` 各子阶段耗时，私聊跨群穿透在本地强命中且无群聊线索时自动跳过** |
 | `src/memoryExtractor.ts` | 统一在线 Mem0 提取与冲突裁决引擎：持久化 `msgId` 水位去重表（`extract-watermarks.json`），Stage 1 抽取客观事实/关系，Stage 2 写前混合检索 Top-8 比对并裁决 `ADD/UPDATE/DELETE/NOOP` |
 | `src/memoryDreamer.ts` | 离线 Dreaming 睡眠巩固引擎：先打快照、清理过期 `recent.md`、回看 `history/*.json` 核验纠错/去重/状态演进/晋升长期并重建精简 `index.md`；支持 AI Studio 或 AGY 引擎切换，命中指令注入风险的变更一律拦截转 `pending.json` |
 | `src/identityStore.ts` / `src/stateStore.ts` / `src/thresholdResolver.ts` / `src/linkSafety.ts` / `src/mentionUtils.ts` / `src/cacheCleaner.ts` / `src/logger.ts` / `src/types.ts` | 成员改名追踪、会话状态与用量持久化、成员级阈值覆写、出站 grounding 链接安全校验、@ 判定、过期缓存清理、日志事件总线与全局类型定义 |
@@ -88,6 +88,8 @@
   - **V-01 工作台联网约束**：工作台策略（`isToolAllowedInWorkbench`）与 `buildWorkbenchPermissionsInlineJson` 均禁止内置 `search_web`（并写入 `permissions.deny`），因为 agy 主进程共享宿主网络、内置搜索不会经过 `allowNetwork` 开关与 `WorkbenchEgressProxy` 审计；工作台联网调研必须通过 `workbench_exec` 子沙箱和受控外网代理。聊天模式仍保留 `search_web`。
   - **注**：`agy 1.6.4` 的 `init.tools` 固定广播 60 个内置工具名，代码默认 `enforceStrictToolAllowlist !== false`（fail-closed），线上 `settings.json` 因版本限制显式置 `false` 并由 `permissions.deny` + 宿主拦截 + 降权隔离兜底。
 - **审批与配置强保护**：工作台「批准并执行」「主动授权」「续期授权」「续期沙箱」全部强制通过服务端 Passkey 二次验证（用途单次绑定消费）；`allowAdminAutoApprove` 开启时强制断网 `allowNetwork=false`；`/api/settings` 锁定 `agy` 安全开关、`webUi.auth.*` 与 `security.adminIds`；`verifySessionToken` 拒绝无 `jti` / `v !== 2` 的旧 Token。
+- **记忆 V2 短期化策略与性能剖析（2026-12-27）**：新增 `memory.disableLongTermMemory` 开关（Web UI「设置 → 记忆策略 → 暂时停用长期记忆（全部进短期记忆）」）；开启后 `Decision` 仅评估 `should_memorize`（达到 `secondaryMemorizeThreshold` 即进短期记忆）、`memoryWorker`/`memoryExtractor`/`memoryDreamer` 硬钳制所有新增/更新为 `secondary` 并禁止 `PROMOTE`；`DiaryMemoryStore` 支持任意层级按 `expiresAt` 到期过滤与清理，并提供 `applyExpiryToLongTermEntries(scope, label, 168)` 批量为现有长期记忆设置 7 天有效期（TTL 上限由 72h 放宽至 720h）。
+- **沙箱单次遍历与按文件缓存失效（2026-12-27）**：基于 `[耗时剖析]` 实测定位群聊沙箱准备耗时 ~2.0–2.3s（100 文件/19M 在 NFSv3 上被重复全量遍历 + 冗余 `chown`/`chmod`）。已优化 `ensureTraverseOnlyDir`/`ensureSecureDir` 先 `lstatSync` 校验仅在权限/属主不一致时写入；扩展 `sanitizeSandboxTree` 单次遍历同步完成安全清洗、属主同步与快照采集（跳过快照收集的 `turns`/隐藏目录仍递归清洗）；`chatWorker` 与 `agyClient` 合并为每轮单次遍历（`skipSanitize` / `skipPreTurnSanitize`）；`memoryStore.invalidateScopeCache` 改为按变动文件精准失效 `parsedFileCache`。
 - **记忆归因与出站附件**：V2 在线提取私聊与群聊统一跟随面板 `requireApprovalForAutoExtract` 开关，但**命中指令注入风险（`detectInstructionLikeMemory`）与写入 `global` 永远由宿主硬拦截**；`authorIsAdmin` 仍严格按 `senderId` 判定并防止混合群批借模型选管理员 `sourceMessageIds` 提权；跨会话边界为**单向穿透**（私聊可只读参考好友在各群的已批准人物档案，群聊绝对禁止穿透读取私聊或他群）。自动回传附件移除 `.rtf`，文本全文件扫描、PDF 全文件 + FlateDecode 解压扫描、OOXML ZIP 中央目录与外部关系校验。
 - **私聊并发语义**：私聊生成或判定期间收到新消息，严格追加到当前主会话队列（`queuedDirectBatch` / `directEvalInFlight`），默认不进入备用快反槽位；非工作台授权窗口内的私聊消息通过 `evaluateDirectBatchAndWorkbench` 在同一次 `gemini-decision` 调用中合并评估联网搜索、工作台需求与外网建议（消除原 `[工作台识别:...]` 与联网判定的双次串行请求，办公附件提示语与异常回退策略保持不变）；识别到需工作台且待审批时，通过 `report_workbench_detection` 上报宿主并主动通知私聊用户，跳过本轮普通回复；工作台异常不扣减授权轮数且后台弹出异常报告。
 - **模型后缀规则**：`agy` 模型 ID 最后一个 `-` 后即思考强度（如 `gemini-helium-low`、`gemini-4-neon-medium`），不得出现 `--model xxx-low --effort medium` 冲突。
@@ -310,19 +312,19 @@ node sim/run/dist/index.js
 
 | 文件 | 说明 |
 | --- | --- |
-| `scripts/memory-v2-trace.mjs` | 采集器（v1.0.0）：日志尾部跟踪 + 系统/进程/记忆目录扫描与单文件读延迟采样 + embedding 主动探测（复用应用 `node_modules` 的 `@google/genai` + `undici`，与生产同样走 ProxyAgent）+ metrics 5 分钟桶采集 |
+| `scripts/memory-v2-trace.mjs` | 采集器（v1.0.1）：日志尾部跟踪 + 系统/进程/记忆目录扫描与单文件读延迟采样 + embedding 主动探测（复用应用 `node_modules` 的 `@google/genai` + `undici`，与生产同样走 ProxyAgent）+ metrics 5 分钟桶采集 |
 | `scripts/memory-v2-analyze.mjs` | 离线分析器：读 trace 目录 / `.jsonl` / `.jsonl.gz` / `.tar.gz`，输出中文 Markdown 报告与可选 `--json summary.json` |
 
 - 采集器命令：`once`（一轮试采后退出，不写 pid）、`run`（常驻前台，写 pid）、`start`/`stop`/`status`（本机独立常驻模式）。常用参数：`--app-dir`、`--out-dir`、`--log-dir`、`--sample-interval-ms`（默认 60000）、`--probe-interval-ms`（300000）、`--batch-interval-ms`（1800000）、`--query-timeout-ms`（默认 8000，线上托管用 15000）、`--batch-timeout-ms`（默认 16000，线上托管用 20000）、`--batch-size`（8）、`--backfill-window-min`（默认 30）、`--retention-days`（14）、`--no-probe`、`--no-batch`。
 - 输出事件（`trace-YYYY-MM-DD.jsonl`，旧于 2 天自动 gzip，保留 14 天）：`meta`（配置摘要不含明文 key，仅 `keySha8`/`keySource`；dist 四文件 sha256 前 12 位）、`sample`（load、MemAvailable、agy.real 数量/RSS/CPU、主进程 RSS/启动时长、记忆目录扫描耗时与 20 类计数、向量缓存 items/字节、代理端口 TCP 探测）、`probe`（`mode=query|batch`，`ok/ms/timedOut/errCode/errMsg/embeddingCount/vecLen`，并标注 `underGoLimit`=是否 <2500ms、`underBatchLimit`=是否 <15000ms）、`metrics`（5 分钟桶，首次全量后仅变更即新桶）、`msg`（仅元数据：chat/sender/dir/backend/chars，**不存消息正文与回复正文**）、`decision`（含耗时 ms 与原始判定摘要）、`info/warn/error`（经脱敏与截断）、`compaction`、`cont`（续行）。
-- 日志跟踪支持轮转/截断与 `tracker-state.json` 断点续读（首次或状态丢失时仅回填最近 30 分钟 / 末尾 256KB，避免无日期历史续行错判）。`redact()` 屏蔽 `AIza*`、`AQ.*`、`sk-*`、Bearer、`api_key/token/password/secret` 赋值及 URL 凭据；`[记忆 Wiki:*]` INFO 行剥离记忆正文。
+- 日志跟踪支持轮转/截断与 `tracker-state.json` 断点续读（首次或状态丢失时仅回填最近 30 分钟 / 末尾 256KB，避免无日期历史续行错判）。`redact()` 屏蔽 `AIza*`、`AQ.*`、`sk-*`、Bearer、`api_key/token/password/secret` 赋值及 URL 凭据；`[记忆 Wiki:*]` INFO 行剥离记忆正文。**v1.0.1 隐私修复**：`[MESSAGE]` 多行长回复续行不再作为 `cont` 落盘（直接跳过）；`INFO_KEEP_RE` 增补 `热重载|配置|退出信号|优雅关闭|监听流|已连接|暂停` 以保留热重载/优雅退出诊断行。
 - 本地验证：分析器用法 `node scripts/memory-v2-analyze.mjs <trace目录|trace-*.tar.gz|文件...> [--json summary.json]`。
 
 ### 7.2 远端部署位置（`qwenpaw`）
 
 | 路径 | 说明 |
 | --- | --- |
-| `$NAS/persist/memory-trace/memory-v2-trace.mjs` | 采集器（0755）；SHA-256 `879f44e96e9a198b0d49050695f292b64d9b5512188c45e028ec0668e16c1246`（本地/远端一致） |
+| `$NAS/persist/memory-trace/memory-v2-trace.mjs` | 采集器 v1.0.1（0755）；SHA-256 `6d0035282467f74f25e0df09fe6f7e60d5bec3c6e1e2d9061070458ba9527126`（本地/远端一致） |
 | `$NAS/persist/memory-trace/data/` | `trace-YYYY-MM-DD.jsonl`、`tracker-state.json`、`tracker.pid`、`daemon.log`（仅本机 `start` 模式用） |
 | `/var/log/memory-v2-trace.out.log` / `.err.log` | `supervisord` 托管时的 stdout/stderr 日志（容器本地） |
 | `$NAS/persist/memory-trace/qwenpaw-restore.sh.bak.20261227` | 修改前的恢复脚本备份 |
@@ -355,3 +357,12 @@ node scripts/memory-v2-analyze.mjs .\memory-trace-YYYY-MM-DD.tar.gz --json summa
 - 环境快照：load1 0.4~0.98、MemAvailable ≈1.45GB、5 个 `agy.real` 合计 RSS ≈1.77GB、主进程 RSS 302~309MB、记忆目录扫描 386~712ms（20 文件 / 28,096 字节，单文件最长 33~63ms）、向量缓存 93 items / 390,652B。
 - 服务状态：注册进 supervisord 时恢复脚本 `update` 把 `gemini-wechat`、`wx-backup` 识别为 changed 重启了一次；随后全部 RUNNING，`gemini-wechat` PID 76069、`/api/auth/status` HTTP 200、四个会话与快反槽均预热就绪；`memory-v2-trace` PID 76070 RUNNING 并由 supervisord 托管。
 - **本地环境清理**：已验证本地 `settings.json` 中失效的旧 key（`decision.apiKey` sha8 `87b230c1`、`aiStudio.apiKey` sha8 `9c906382`）已原地替换为有效新 Key（sha8 `d9dde422`，与线上一致的 key），无本地 `data/.env.secrets`；本地 `once` 探测 query 1.25s / batch 8 条 0.61s 成功，trace 中无明文 key。文档不记录明文 key。
+
+### 7.4 首份跟踪报告诊断要点（2026-12-27 18:15 采样，报告 `result.md`）
+
+- 总体：741 事件（sample 167 / probe 45 / metrics 159 原始快照→去重后 53 桶 / decision 104 / msg 109 / info 140 / warn 3 / cont 10）；回复 49 次加权平均 16.23s；Decision 211 次均值 467ms；query 36 次探测 p50 1052ms，32/36 正常（≤1.45s），4 次慢（8336ms、8006ms 截断超时、13922ms、10613ms）全部集中在开始采集的 15:26–15:36；15:42 后所有 query 探测 736–1442ms、无超时，batch 9/9 成功 720–1408ms。→ **本轮回复慢不是 embedding 服务整体不可用/持续慢导致**；query 慢与小时回复时长的 r=-0.562 反向，属早期冷启动噪声。
+- 最慢桶：18:00 桶 29.09s = 老班长私聊 17:59:12 发文本 + 17:59:15 发 DOCX 修改稿 → 17:59:41 回复；Decision 334ms，无需工作台/联网，Decision 后 agy 读附件生成约 23s，与记忆召回无关；10:05（32.99s）/13:30（32.43s）在采集开始前，无法归因。17:30（19.62s）/17:55（19.58s）/16:20（18.55s）附近 query 探测均正常（736–1003ms），日志显示 Decision 后 agy 生成 8–14s，主要耗时在模型生成。
+- **记忆侧最可疑模块（报告 P2-1）**：`memoryStore.getEntries` 每次调用同步全量读该 scope 记忆文件，单次扫描 20 文件/28.7KB 实测 p50 488.61ms / p90 778.84ms / p99 1073.5ms / max 1282.86ms；每轮正常回复 `buildTurnRecallBlockAsync` 同步调用 `getEntries(chatId)` + `getEntries(global)`（私聊跨群再逐群 `getEntries`，≥3 次）；`memoryExtractor` 每次提炼还有 2 次 `getEntries` + Stage2 recall（再次 embedQuery），`recall` 在缺向量≤12 时会同步补算 `embedDocuments`。小时级 r=0.973 但仅 4 个小时点，无统计显著性，仅作线索；需在 chatWorker 内加分阶段耗时或给 `getEntries` 做内存缓存+版本失效后再定量。
+- 干扰项：日志 `配置与人设提示词已热重载` 会触发 4 个主会话 + 快反槽重预热（16:19 两轮、16:34/16:35/16:38、17:29/17:31），造成 agy 数 6、RSS 最高 2.17GB、load1 最高 5.52、MemAvailable 低至 ~1.21GB 等抖动；4 次应用重启（15:36 恢复脚本、15:53 与 16:38 管理员 passkey、17:13:50 `收到退出信号，正在优雅关闭` 无管理员日志，疑似外部 supervisor/平台重启，非崩溃）重置热会话并污染趋势，分析时应剔除重启窗口。
+- 报告口径注意：metrics 事件是同一 bucket 的重复快照，分析器按 `bucket.ts` 去重，报告数字正确；第 7 节小时相关性仅 4 个点不具统计显著性；第 5 节群聊“首条入站→回复”p90 95.9s/max 172s 是因为群聊多数消息机器人不回复而被算法累积配对，不代表单条回复延迟，有意义的指标是“末条入站→回复”p50 18s / p90 27.3s / max 30s。
+- **v1.0.1 已部署**：修复 `[MESSAGE]` 多行回复续行落入 `cont` 导致正文落盘的隐私缺陷；远端已停止→替换→清理 `trace-2026-12-27.jsonl` 中 10 条 `cont` 事件（剩 751 条）→重启为 `memory-v2-trace` PID 82688 RUNNING（`gemini-wechat` PID 80335 未受影响）。用户本地 `memory-trace-2026-12-27.tar.gz` 为修复前打包，仍含 10 条 `cont` 原文，勿公开传播，需重新导出请从远端 `$NAS/persist/memory-trace/data/` 取。

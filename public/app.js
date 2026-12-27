@@ -2523,6 +2523,8 @@ function syncDecisionFormFromSettings(settings) {
   if (memEmbEl) memEmbEl.checked = mem.embeddingEnabled !== false;
   const memCrossEl = document.getElementById('mem-allow-cross-group');
   if (memCrossEl) memCrossEl.checked = mem.allowDirectCrossGroupRead !== false;
+  const memDisableLtEl = document.getElementById('mem-disable-long-term');
+  if (memDisableLtEl) memDisableLtEl.checked = mem.disableLongTermMemory === true;
   const memDreamHourEl = document.getElementById('mem-dream-hour');
   if (memDreamHourEl) memDreamHourEl.value = String(mem.dreamingHour ?? 4);
   const memDreamMinEl = document.getElementById('mem-dream-minute');
@@ -2818,6 +2820,9 @@ window.saveVisualSettings = async function(successMsg) {
       allowDirectCrossGroupRead: document.getElementById('mem-allow-cross-group')
         ? document.getElementById('mem-allow-cross-group').checked
         : base.memory?.allowDirectCrossGroupRead !== false,
+      disableLongTermMemory: document.getElementById('mem-disable-long-term')
+        ? document.getElementById('mem-disable-long-term').checked
+        : base.memory?.disableLongTermMemory === true,
       dreamingHour: Math.max(0, Math.min(23, Math.floor(numOr('mem-dream-hour', 4)))),
       dreamingMinute: Math.max(0, Math.min(59, Math.floor(numOr('mem-dream-minute', 0)))),
       dreamingProvider: (document.getElementById('mem-dream-provider')?.value === 'agy' ? 'agy' : 'aistudio'),

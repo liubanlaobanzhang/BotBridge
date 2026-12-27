@@ -516,3 +516,284 @@ test('MemoryExtractor runs Mem0 ADD then UPDATE flow with approval disabled', as
     fs.rmSync(base, { recursive: true, force: true });
   }
 });
+
+test('memoryStore per-scope cache hits, invalidates on write/external mtime, clones entries & filters expired', () => {
+  const { base, rootDir } = makeTempProject();
+  try {
+    const store = new DiaryMemoryStore(rootDir);
+    const scope = 'grp_1@chatroom';
+    store.upsertEntry(scope, '测试群', {
+      tier: 'long_term',
+      content: '老王喜欢喝乌龙茶',
+      subject: '老王',
+      subjectId: 'wxid_wang',
+    });
+    store.upsertEntry(scope, '测试群', {
+      tier: 'secondary',
+      ttlHours: 72,
+      content: '今晚约了去爬山',
+    });
+
+    // Populate fixtures, then test against a fresh store instance (since upsertEntry itself populates cache via regenerateIndexDeterministic)
+    const fresh = new DiaryMemoryStore(rootDir);
+    const s0 = fresh.getCacheStats();
+    const first = fresh.getEntries(scope);
+    const s1 = fresh.getCacheStats();
+    assert.equal(first.length, 2);
+    assert.equal(s1.misses, s0.misses + 1);
+    assert.ok(s1.fileReads > s0.fileReads);
+
+    // Mutating returned object must NOT pollute cache
+    first[0].content = '被篡改的内容';
+    first[0].tags.push('污染');
+
+    // Second read hits cache with zero extra file reads
+    const second = fresh.getEntries(scope);
+    const s2 = fresh.getCacheStats();
+    assert.equal(s2.hits, s1.hits + 1);
+    assert.equal(s2.fileReads, s1.fileReads);
+    assert.ok(second.every((e) => e.content !== '被篡改的内容' && !e.tags.includes('污染')));
+
+    // In-process write invalidates cache immediately
+    fresh.upsertEntry(scope, '测试群', {
+      tier: 'long_term',
+      content: '小李买了一辆自行车',
+      subject: '小李',
+      subjectId: 'wxid_li',
+    });
+    const afterWrite = fresh.getEntries(scope);
+    const s3 = fresh.getCacheStats();
+    assert.equal(afterWrite.length, 3);
+    assert.ok(s3.misses > s2.misses);
+
+    // External modification (overwrite + bump mtime) invalidates cache
+    const wangFile = fresh.getPageFilePath(scope, 'person', 'wxid_wang');
+    const updatedRaw = fs.readFileSync(wangFile, 'utf8').replace('乌龙茶', '普洱茶');
+    fs.writeFileSync(wangFile, updatedRaw, 'utf8');
+    const future = new Date(Date.now() + 5000);
+    fs.utimesSync(wangFile, future, future);
+
+    const afterExt = fresh.getEntries(scope);
+    assert.ok(afterExt.some((e) => e.content.includes('普洱茶')));
+
+    // Expired secondary entry is filtered even on cache hit
+    const recentFile = fresh.getPageFilePath(scope, 'recent', 'recent');
+    const expiredRaw = fs.readFileSync(recentFile, 'utf8').replace(/exp=\d{4}-\d{2}-\d{2} \d{2}:\d{2}/, 'exp=2020-01-01 00:00');
+    fs.writeFileSync(recentFile, expiredRaw, 'utf8');
+    const future2 = new Date(Date.now() + 10000);
+    fs.utimesSync(recentFile, future2, future2);
+
+    const active = fresh.getEntries(scope);
+    assert.ok(active.every((e) => !e.content.includes('爬山')));
+    const withExpired = fresh.getEntries(scope, { includeExpired: true });
+    assert.ok(withExpired.some((e) => e.content.includes('爬山')));
+    // Subsequent active call still hits cache and still filters expired
+    const s4 = fresh.getCacheStats();
+    const activeAgain = fresh.getEntries(scope);
+    const s5 = fresh.getCacheStats();
+    assert.equal(s5.hits, s4.hits + 1);
+    assert.equal(s5.fileReads, s4.fileReads);
+    assert.ok(activeAgain.every((e) => !e.content.includes('爬山')));
+
+    // Per-file cache invalidation: modifying only 1 file re-reads just that 1 file
+    const wangRaw2 = fs.readFileSync(wangFile, 'utf8').replace('普洱茶', '龙井茶');
+    fs.writeFileSync(wangFile, wangRaw2, 'utf8');
+    const future3 = new Date(Date.now() + 15000);
+    fs.utimesSync(wangFile, future3, future3);
+    const s6 = fresh.getCacheStats();
+    const afterOneFileEdit = fresh.getEntries(scope);
+    const s7 = fresh.getCacheStats();
+    assert.equal(s7.fileReads - s6.fileReads, 1);
+    assert.ok(afterOneFileEdit.some((e) => e.content.includes('龙井茶')));
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test('prefetched single scan, on-demand cross-group person read & conditional cross-group skip', async () => {
+  const { base, rootDir } = makeTempProject();
+  try {
+    const config = new ConfigManager(rootDir);
+    const store = new DiaryMemoryStore(rootDir);
+    const grp = 'grp_1@chatroom';
+    const grp2 = 'grp_2@chatroom';
+    const dm = 'wxid_alice';
+
+    // Populate target person + unrelated people/topics in multiple groups
+    store.upsertEntry(grp, '测试群1', { tier: 'long_term', content: '爱丽丝喜欢黑胶唱片', subject: '爱丽丝', subjectId: dm, weight: 4 });
+    store.upsertEntry(grp, '测试群1', { tier: 'long_term', content: '陌生人A喜欢滑雪', subject: '陌生人A', subjectId: 'wxid_other_a' });
+    store.upsertEntry(grp, '测试群1', { tier: 'long_term', content: '群内每周二读书会', topicTitle: '读书会' });
+    store.upsertEntry(grp2, '测试群2', { tier: 'long_term', content: '陌生人B喜欢摄影', subject: '陌生人B', subjectId: 'wxid_other_b' });
+
+    // 1. On-demand cross-group read only touches target person file in grp (grp2 has no wxid_alice.md)
+    const freshStore = new DiaryMemoryStore(rootDir);
+    const c0 = freshStore.getCacheStats();
+    const cross1 = freshStore.getCrossGroupPersonMemories(dm, new Map([[grp, '测试群1'], [grp2, '测试群2']]));
+    const c1 = freshStore.getCacheStats();
+    assert.equal(cross1.length, 1);
+    assert.match(cross1[0].entry.content, /黑胶唱片/);
+    assert.equal(c1.fileReads - c0.fileReads, 1);
+    assert.equal(c1.crossGroupFileReads - c0.crossGroupFileReads, 1);
+
+    // Second cross-group read hits parsedFileCache -> 0 fileReads
+    const cross2 = freshStore.getCrossGroupPersonMemories(dm, new Map([[grp, '测试群1'], [grp2, '测试群2']]));
+    const c2 = freshStore.getCacheStats();
+    assert.equal(cross2.length, 1);
+    assert.equal(c2.fileReads, c1.fileReads);
+
+    // 2. Prefetched single scan across buildInitMemoryBlock + buildTurnRecallBlockAsync
+    store.upsertEntry(dm, '爱丽丝', { tier: 'long_term', content: '爱丽丝常用 TypeScript 开发后端', subject: '爱丽丝', subjectId: dm, weight: 5, tags: ['TS'] });
+    store.upsertEntry(dm, '爱丽丝', { tier: 'long_term', content: '爱丽丝养了一只叫咪咪的白猫', subject: '爱丽丝', subjectId: dm, weight: 5, tags: ['猫'] });
+
+    const retriever = new HybridMemoryRetriever(rootDir, config, {
+      dim: 3,
+      customEmbedFn: async (texts) => texts.map(() => [1, 0, 0]),
+      customCachePath: path.join(base, 'perf-vec.json'),
+    });
+
+    const scanStore = new DiaryMemoryStore(rootDir);
+    const p0 = scanStore.getCacheStats();
+    const prefetched = {
+      chatEntries: scanStore.getEntries(dm),
+      globalEntries: scanStore.getEntries('global'),
+    };
+    const p1 = scanStore.getCacheStats();
+    const initBlock = scanStore.buildInitMemoryBlock(dm, 5, undefined, 120, prefetched);
+    assert.ok(initBlock);
+    let strongMetrics = null;
+    await scanStore.buildTurnRecallBlockAsync(retriever, dm, 'direct', '爱丽丝 TS 白猫', '爱丽丝', 2, {
+      senderId: dm,
+      groupScopes: new Map([[grp, '测试群1']]),
+      allowCrossGroupRead: true,
+      prefetched,
+      onMetrics: (m) => { strongMetrics = m; },
+    });
+    const p2 = scanStore.getCacheStats();
+    // Reusing prefetched means zero extra getEntries calls or misses/hits
+    assert.equal(p2.hits, p1.hits);
+    assert.equal(p2.misses, p1.misses);
+    assert.equal(strongMetrics.cacheHits, 0);
+    assert.equal(strongMetrics.cacheMisses, 0);
+    // Strong local hit without group cue skips cross-group read
+    assert.equal(strongMetrics.hybrid.crossGroupCalled, false);
+    assert.equal(strongMetrics.hybrid.crossGroupSkippedReason, 'local_sufficient');
+    assert.ok(p1.fileReads > p0.fileReads);
+
+    // 3. Explicit group cue triggers cross-group read even when local memories are strong
+    let cueMetrics = null;
+    const cueBlock = await scanStore.buildTurnRecallBlockAsync(retriever, dm, 'direct', '上次在群里说的爱丽丝 TS 白猫', '爱丽丝', 2, {
+      senderId: dm,
+      groupScopes: new Map([[grp, '测试群1']]),
+      allowCrossGroupRead: true,
+      prefetched,
+      onMetrics: (m) => { cueMetrics = m; },
+    });
+    assert.ok(cueBlock && cueBlock.includes('黑胶唱片'));
+    assert.equal(cueMetrics.hybrid.crossGroupCalled, true);
+    assert.equal(cueMetrics.hybrid.crossGroupHits, 1);
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test('disableLongTermMemory routes extractor/dreamer strictly to secondary and applyExpiryToLongTermEntries expires long-term entries', async () => {
+  const { base, rootDir, settings } = makeTempProject();
+  settings.memory.requireApprovalForAutoExtract = false;
+  settings.memory.disableLongTermMemory = true;
+  settings.memory.secondaryTtlHours = 144;
+  fs.writeFileSync(path.join(rootDir, 'settings.json'), JSON.stringify(settings, null, 2) + '\n', 'utf8');
+  try {
+    const config = new ConfigManager(rootDir);
+    const store = new DiaryMemoryStore(rootDir);
+    const identity = new IdentityStore(rootDir);
+    const grp = 'grp_1@chatroom';
+    const dm = 'wxid_alice';
+
+    // 1. Seed existing long_term entry and apply 7-day (168h) expiry
+    store.upsertEntry(grp, '测试群', {
+      tier: 'long_term',
+      content: '爱丽丝喜欢爵士乐',
+      subject: '爱丽丝',
+      subjectId: dm,
+      weight: 4,
+    });
+    const expRes = store.applyExpiryToLongTermEntries(grp, '测试群', 168);
+    assert.equal(expRes.updated, 1);
+    assert.ok(expRes.expiresAt);
+
+    // Persisted in people/<uid>.md with exp= tag while still tier=long_term
+    const aliceFile = store.getPageFilePath(grp, 'person', dm);
+    const rawAlice = fs.readFileSync(aliceFile, 'utf8');
+    assert.ok(rawAlice.includes(`exp=${expRes.expiresAt}`));
+    assert.equal(store.getEntries(grp).length, 1);
+    assert.equal(store.getCrossGroupPersonMemories(dm, new Map([[grp, '测试群']])).length, 1);
+
+    // Force exp into past -> filtered by getEntries & cross-group, purged by purgeExpiredEntries
+    const pastRaw = rawAlice.replace(/exp=\d{4}-\d{2}-\d{2} \d{2}:\d{2}/, 'exp=2020-01-01 00:00');
+    fs.writeFileSync(aliceFile, pastRaw, 'utf8');
+    const future = new Date(Date.now() + 5000);
+    fs.utimesSync(aliceFile, future, future);
+
+    assert.equal(store.getEntries(grp).length, 0);
+    assert.equal(store.getCrossGroupPersonMemories(dm, new Map([[grp, '测试群']])).length, 0);
+    assert.equal(store.purgeExpiredEntries(grp, '测试群'), 1);
+    assert.equal(store.getEntries(grp, { includeExpired: true }).length, 0);
+
+    // 2. Extractor with disableLongTermMemory clamps LLM tier='long_term' down to 'secondary'
+    const retriever = new HybridMemoryRetriever(rootDir, config, {
+      dim: 3,
+      customEmbedFn: async (texts) => texts.map(() => [1, 0, 0]),
+      customCachePath: path.join(base, 'disable-lt-vec.json'),
+    });
+    const extractor = new MemoryExtractor({
+      rootDir,
+      config,
+      memoryStore: store,
+      retriever,
+      identityStore: identity,
+    });
+    const extRes = await extractor.extractFromRecords({
+      chat: { chatId: dm, name: '爱丽丝', type: 'direct', enabled: true },
+      records: [{ id: 'd1', direction: 'incoming', senderId: dm, senderName: '爱丽丝', text: '我刚换了新键盘', timestamp: Date.now() }],
+      tier: 'long_term',
+      myNick: '猫猫',
+      runLlm: async ({ prompt }) =>
+        prompt.includes('冲突裁决器')
+          ? JSON.stringify({ op: 'ADD', content: '爱丽丝换了新键盘', tier: 'long_term' })
+          : JSON.stringify({ facts: [{ text: '爱丽丝换了新键盘', sourceMessageIds: ['d1'], kind: 'event', subject: '爱丽丝' }] }),
+    });
+    assert.equal(extRes.added, 1);
+    const dmEntries = store.getEntries(dm);
+    assert.equal(dmEntries.length, 1);
+    assert.equal(dmEntries[0].tier, 'secondary');
+    assert.ok(dmEntries[0].expiresAt);
+
+    // 3. Dreamer with disableLongTermMemory blocks PROMOTE and clamps ADD long_term to secondary
+    const dreamer = new MemoryDreamer({
+      rootDir,
+      config,
+      memoryStore: store,
+      retriever,
+      identityStore: identity,
+    });
+    const dreamRes = await dreamer.runDreaming({
+      trigger: 'manual',
+      targetScope: dm,
+      scopes: [{ scope: dm, label: '爱丽丝', chatType: 'direct' }],
+      myNick: '猫猫',
+      runLlm: async () =>
+        JSON.stringify({
+          ops: [
+            { op: 'PROMOTE', targetEntryId: dmEntries[0].id },
+            { op: 'ADD', tier: 'long_term', content: '爱丽丝喜欢机械键盘', subject: '爱丽丝' },
+          ],
+        }),
+    });
+    assert.equal(dreamRes.scopes[0].promoted, 0);
+    const afterDream = store.getEntries(dm);
+    assert.ok(afterDream.length >= 2);
+    assert.ok(afterDream.every((e) => e.tier === 'secondary' && Boolean(e.expiresAt)));
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});

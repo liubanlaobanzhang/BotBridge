@@ -278,6 +278,7 @@ class MemoryWorkerRunner {
     ].join('\n');
 
     try {
+      const disableLongTerm = memCfg.disableLongTermMemory === true;
       const res = await this.decision.evaluate({
         contextText,
         images: windowImages,
@@ -285,6 +286,7 @@ class MemoryWorkerRunner {
         askWebSearch: false,
         askMemorize: true,
         askSecondaryTtl: true,
+        disableLongTermMemory: disableLongTerm,
         overrideMemorizeThreshold: effMemTh.memorizeThreshold,
         overrideSecondaryMemorizeThreshold: effMemTh.secondaryMemorizeThreshold,
         overrideSecondaryMaxTtlHours: memCfg.secondaryTtlHours ?? 72,
@@ -294,12 +296,18 @@ class MemoryWorkerRunner {
         durationMs: res.durationMs,
       });
 
-      const ltPct = res.longTermMemorizeProb !== undefined ? `${(res.longTermMemorizeProb * 100).toFixed(1)}%` : '-';
+      const ltPct = disableLongTerm
+        ? '已停用'
+        : res.longTermMemorizeProb !== undefined
+          ? `${(res.longTermMemorizeProb * 100).toFixed(1)}%`
+          : '-';
       const pct = ((res.memorizeProb ?? 0) * 100).toFixed(1);
+      const effectiveTier =
+        disableLongTerm && res.shouldMemorize ? 'secondary' : res.memoryTier;
       const actionLabel =
-        res.memoryTier === 'long_term'
+        effectiveTier === 'long_term'
           ? 'Mem0 提炼长期记忆'
-          : res.memoryTier === 'secondary'
+          : effectiveTier === 'secondary'
             ? `Mem0 提炼近期动态(TTL=${res.secondaryTtlHours ?? memCfg.secondaryTtlHours ?? 72}h)`
             : '忽略';
       this.emitLog(
@@ -308,12 +316,12 @@ class MemoryWorkerRunner {
         { chatId: chat.chatId, chatName: chat.name, detail: res },
       );
 
-      if (res.shouldMemorize && (res.memoryTier === 'long_term' || res.memoryTier === 'secondary')) {
+      if (res.shouldMemorize && (effectiveTier === 'long_term' || effectiveTier === 'secondary')) {
         const llm = this.buildOnlineLlmRunner(chat.chatId);
         await this.extractor.extractFromRecords({
           chat,
           records: unprocessed,
-          tier: res.memoryTier,
+          tier: effectiveTier,
           ttlHours: res.secondaryTtlHours,
           myNick,
           images: windowImages,

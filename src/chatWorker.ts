@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { performance } from 'node:perf_hooks';
 import { Worker, parentPort, threadId, workerData } from 'node:worker_threads';
 import { fileURLToPath } from 'node:url';
 import {
@@ -23,7 +24,12 @@ import { BotLogger } from './logger.js';
 import { IdentityStore } from './identityStore.js';
 import { sanitizeOutboundGroundingLinks } from './linkSafety.js';
 import { HybridMemoryRetriever } from './memoryEmbedding.js';
-import { DiaryMemoryStore, evaluateAutoMemoryPolicy, isConfiguredAdmin } from './memoryStore.js';
+import {
+  DiaryMemoryStore,
+  evaluateAutoMemoryPolicy,
+  isConfiguredAdmin,
+  type TurnRecallMetrics,
+} from './memoryStore.js';
 import { extractStickerTokens, StickerStore } from './stickerStore.js';
 import { sanitizeTextForSpeech, shouldReplyWithVoice } from './voiceTtsClient.js';
 import {
@@ -74,6 +80,123 @@ interface PendingBatchItem {
   quotedMediaTranscript?: string;
   quotedMediaBlockedExecutable?: boolean;
   isEmptyMention?: boolean;
+  incomingMediaMs?: number;
+}
+
+interface MemoryRecallStageMetrics {
+  enabled: boolean;
+  initMs: number;
+  loadMs: number;
+  cacheHits: number;
+  cacheMisses: number;
+  fileReads: number;
+  indexReads: number;
+  embeddingEnsureMs: number;
+  embeddingMissing: number;
+  embeddingUpdated: number;
+  embeddingAsyncBg: boolean;
+  embeddingQueryMs: number;
+  embeddingQueryHit: boolean;
+  recallScoreMs: number;
+  crossGroupMs: number;
+  crossGroupCalled: boolean;
+  crossGroupSkippedReason?: string;
+  crossGroupFileReads: number;
+  crossGroupHits: number;
+  recalledCount: number;
+  totalMs: number;
+}
+
+interface PromptBuildStageTimings {
+  historyMediaMs: number;
+  memory: MemoryRecallStageMetrics;
+  promptBuildMs: number;
+}
+
+interface ReplyStageTimings {
+  backend: BackendKind | 'agy-fast-slot';
+  mode: 'direct' | 'mention' | 'chime_in';
+  isFirstTurn: boolean;
+  modelRetried?: boolean;
+  totalMs: number;
+  decisionMs?: number;
+  incomingMediaMs: number;
+  batchMediaMs: number;
+  historyMediaMs: number;
+  promptBuildMs: number;
+  sandboxPrepMs: number;
+  modelMs: number;
+  linkSafetyMs: number;
+  sendMs: number;
+  voiceSendMs: number;
+  textSendMs: number;
+  stickerSendMs: number;
+  outboundDiffMs: number;
+  outboundUploadMs: number;
+  outboundFiles: number;
+  compactionMs: number;
+  memory: MemoryRecallStageMetrics;
+}
+
+function emptyMemoryStageMetrics(enabled: boolean): MemoryRecallStageMetrics {
+  return {
+    enabled,
+    initMs: 0,
+    loadMs: 0,
+    cacheHits: 0,
+    cacheMisses: 0,
+    fileReads: 0,
+    indexReads: 0,
+    embeddingEnsureMs: 0,
+    embeddingMissing: 0,
+    embeddingUpdated: 0,
+    embeddingAsyncBg: false,
+    embeddingQueryMs: 0,
+    embeddingQueryHit: false,
+    recallScoreMs: 0,
+    crossGroupMs: 0,
+    crossGroupCalled: false,
+    crossGroupFileReads: 0,
+    crossGroupHits: 0,
+    recalledCount: 0,
+    totalMs: 0,
+  };
+}
+
+function formatStageTimingSummary(t: ReplyStageTimings): string {
+  const m = t.memory;
+  const cacheTag = `${m.cacheHits > 0 ? 'hit' : 'miss'}/r=${m.fileReads}`;
+  const embQueryTag = m.embeddingQueryHit ? 'ok' : m.embeddingMissing > 0 ? 'miss' : 'off';
+  const crossTag = m.crossGroupCalled
+    ? `${m.crossGroupMs}ms[f=${m.crossGroupFileReads}/hit=${m.crossGroupHits}]`
+    : m.crossGroupSkippedReason
+      ? `0ms[skip:${m.crossGroupSkippedReason}]`
+      : '0ms[off]';
+  const memPart = m.enabled
+    ? `${m.totalMs}ms(首轮=${m.initMs}ms 读盘=${m.loadMs}ms[${cacheTag}] 向量补=${m.embeddingEnsureMs}ms 向量查=${m.embeddingQueryMs}ms[${embQueryTag}] 跨群=${crossTag} 命中=${m.recalledCount})`
+    : 'off';
+  const attachTotal =
+    t.incomingMediaMs +
+    t.batchMediaMs +
+    t.historyMediaMs +
+    t.sandboxPrepMs +
+    t.outboundDiffMs +
+    t.outboundUploadMs;
+  const parts = [
+    `[耗时剖析] backend=${t.backend} mode=${t.mode} first=${t.isFirstTurn ? 1 : 0}${t.modelRetried ? ' retry=1' : ''} total=${t.totalMs}ms`,
+    `召回=${memPart}`,
+    `模型=${t.modelMs}ms`,
+    `附件=${attachTotal}ms(入=${t.incomingMediaMs}ms 批图=${t.batchMediaMs}ms 历史图=${t.historyMediaMs}ms 沙箱=${t.sandboxPrepMs}ms 出站diff=${t.outboundDiffMs}ms 发回=${t.outboundUploadMs}ms/${t.outboundFiles}件)`,
+    `外链=${t.linkSafetyMs}ms`,
+    `发送=${t.sendMs}ms`,
+  ];
+  if (typeof t.decisionMs === 'number') {
+    parts.push(`decision=${t.decisionMs}ms`);
+  }
+  if (t.compactionMs > 0) {
+    parts.push(`压缩=${t.compactionMs}ms`);
+  }
+  return parts.join(' | ');
 }
 
 const INCOMING_MEDIA_NAME_RE =
@@ -317,6 +440,7 @@ class ChatWorkerRunner {
     enqueuedAt: number;
     enqueuedIncomingSeq: number;
     needWebSearch?: boolean;
+    decisionMs?: number;
     countForActiveWindow: boolean;
   } | null = null;
   private queuedChimeInScheduled = false;
@@ -1007,7 +1131,7 @@ class ChatWorkerRunner {
       }
       if (!this.running || this.isInActiveWindow()) return;
 
-      this.dispatchChimeInReply(batch, evalRes.needWebSearch, false);
+      this.dispatchChimeInReply(batch, evalRes.needWebSearch, false, evalRes.decisionMs);
     } catch (err) {
       this.emitLog('warn', `巡检判定流程异常: ${(err as Error).message}`);
     }
@@ -1017,6 +1141,7 @@ class ChatWorkerRunner {
     batch: PendingBatchItem[],
     needWebSearch: boolean | undefined,
     countForActiveWindow: boolean,
+    decisionMs?: number,
   ): void {
     const conc = this.getConcurrencySettings();
     const busyNow = this.generationBusy;
@@ -1029,6 +1154,7 @@ class ChatWorkerRunner {
           mode: 'chime_in',
           quoteMessageId: quoteId,
           needWebSearch,
+          decisionMs,
         });
         if (sent && countForActiveWindow) {
           this.session.chimeInCount += 1;
@@ -1047,6 +1173,7 @@ class ChatWorkerRunner {
         enqueuedAt: this.queuedChimeIn.enqueuedAt,
         enqueuedIncomingSeq: this.queuedChimeIn.enqueuedIncomingSeq,
         needWebSearch: this.queuedChimeIn.needWebSearch || needWebSearch,
+        decisionMs: decisionMs ?? this.queuedChimeIn.decisionMs,
         countForActiveWindow: this.queuedChimeIn.countForActiveWindow || countForActiveWindow,
       };
       this.emitLog('decision', `[并发排队] 主 AGY 正在生成，已合并新的普通插话批次（当前共 ${merged.length} 条）`);
@@ -1056,6 +1183,7 @@ class ChatWorkerRunner {
         enqueuedAt: Date.now(),
         enqueuedIncomingSeq: this.incomingSeq,
         needWebSearch,
+        decisionMs,
         countForActiveWindow,
       };
       this.emitLog('decision', `[并发排队] 主 AGY 正在生成，普通插话已入队等待并将在发送时挂载引用`);
@@ -1094,6 +1222,7 @@ class ChatWorkerRunner {
           mode: 'chime_in',
           quoteMessageId: quoteId,
           needWebSearch: queued.needWebSearch,
+          decisionMs: queued.decisionMs,
         });
         if (sent && queued.countForActiveWindow) {
           this.session.chimeInCount += 1;
@@ -1148,6 +1277,7 @@ class ChatWorkerRunner {
           mode: 'direct',
           quoteMessageId: quoteId,
           needWebSearch: evalOutcome.needWebSearch,
+          decisionMs: evalOutcome.decisionMs,
           appendedWhileGenerating: true,
         });
       });
@@ -1159,6 +1289,7 @@ class ChatWorkerRunner {
     mode: 'mention' | 'direct',
     needWebSearch: boolean | undefined,
     preferredQuoteId?: string,
+    decisionMs?: number,
   ): void {
     const conc = this.getConcurrencySettings();
     const busyNow = this.generationBusy;
@@ -1177,6 +1308,7 @@ class ChatWorkerRunner {
         mode,
         quoteMessageId: quoteId,
         needWebSearch,
+        decisionMs,
       });
       return;
     }
@@ -1186,13 +1318,14 @@ class ChatWorkerRunner {
         mode,
         quoteMessageId: quoteId,
         needWebSearch,
+        decisionMs,
       });
     });
   }
 
   private async runFastReplyParallel(
     batch: PendingBatchItem[],
-    options: { mode: 'direct' | 'mention'; quoteMessageId?: string; needWebSearch?: boolean },
+    options: { mode: 'direct' | 'mention'; quoteMessageId?: string; needWebSearch?: boolean; decisionMs?: number },
   ): Promise<void> {
     // 兜底硬保护：私聊绝不进入快反备用线程，统一追加回当前主会话
     if (this.chatCfg.type === 'direct' || options.mode === 'direct') {
@@ -1200,14 +1333,21 @@ class ChatWorkerRunner {
       return;
     }
     const replyStartedAt = Date.now();
+    const tTotal = performance.now();
+    const incomingMediaMs = Math.round(batch.reduce((acc, b) => acc + (b.incomingMediaMs ?? 0), 0));
     const { modelOverride, effortOverride } = this.getEffectiveModelAndEffort();
+    const tBatchMedia = performance.now();
     await this.ensureBatchImages(batch);
+    const batchMediaMs = Math.round(performance.now() - tBatchMedia);
     const built = await this.buildMainPromptWithImages(batch, options.mode, options.needWebSearch, true, false, 'agy');
     const prompt = built.prompt;
 
     // 方案 3: 使用全局一次性空沙箱预热槽；仅将本批附件列表交给宿主安全复制进该槽，修改产物回收到本轮临时目录并在结束后删除
+    const tSandbox = performance.now();
     const turnId = `fast_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
-    const turnOutboxDir = this.agy.ensureSandboxDir(this.chatCfg.chatId, turnId);
+    const turnOutboxDir = this.agy.ensureSandboxDir(this.chatCfg.chatId, turnId, {
+      skipSanitize: true,
+    });
     const stageFiles: Array<{ srcPath: string; relPath: string }> = [];
     for (const item of batch) {
       for (const [abs, rel] of [
@@ -1220,13 +1360,20 @@ class ChatWorkerRunner {
       }
     }
 
-    const sandboxBefore = snapshotSandboxFiles(turnOutboxDir);
+    const sandboxBefore = new Map<string, { mtimeMs: number; size: number }>();
+    sanitizeSandboxTree(turnOutboxDir, {
+      removeUnsafe: true,
+      collectSnapshot: sandboxBefore,
+      skipSnapshotEntry: shouldSkipSandboxEntry,
+    });
+    const sandboxPrepMs = Math.round(performance.now() - tSandbox);
     this.emitLog(
       'info',
       `[并发快反] 主 AGY 正在生成，高优消息已派发至一次性隔离预热副槽位并发回复并挂载引用`,
     );
 
     try {
+      const tModel = performance.now();
       const res = await this.callHost<AgyPromptResult>('fast_reply_agy', {
         prompt,
         chatId: this.chatCfg.chatId,
@@ -1236,6 +1383,7 @@ class ChatWorkerRunner {
         overrideEffort: effortOverride,
         timeoutSeconds: this.config.getSettings().agy.printTimeoutSeconds ?? 90,
       });
+      const modelMs = Math.round(performance.now() - tModel);
 
       this.emitUsage('agy', {
         inputTokens: res.usage.input_tokens ?? 0,
@@ -1256,9 +1404,11 @@ class ChatWorkerRunner {
         return;
       }
 
+      const tLink = performance.now();
       const linkSafe = await sanitizeOutboundGroundingLinks(replyText, this.config.getSettings(), {
         logger: (lvl, summary, detail) => this.emitLog(lvl, summary, detail),
       });
+      const linkSafetyMs = Math.round(performance.now() - tLink);
       replyText = linkSafe.text;
       for (const a of linkSafe.blockedAlerts) {
         this.emitSecurityAlert(
@@ -1272,11 +1422,13 @@ class ChatWorkerRunner {
         return;
       }
 
+      const tSend = performance.now();
       await this.callHost('send_wx_text', {
         threadId: this.chatCfg.chatId,
         text: replyText,
         quoteMessageId: options.quoteMessageId,
       });
+      const sendMs = Math.round(performance.now() - tSend);
 
       this.appendHistory({
         id: `out-fast-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
@@ -1308,7 +1460,9 @@ class ChatWorkerRunner {
         threadId,
       });
 
+      const tDiff = performance.now();
       const diff = diffModifiedSandboxFiles(turnOutboxDir, sandboxBefore, batch, res.modifiedFilePaths);
+      const outboundDiffMs = Math.round(performance.now() - tDiff);
       for (const b of diff.blocked) {
         this.emitSecurityAlert(
           'active_attachment_blocked',
@@ -1316,9 +1470,36 @@ class ChatWorkerRunner {
           { detail: `rel=${b.relativePath}, mime=${b.detectedMime}` },
         );
       }
+      const tUpload = performance.now();
       if (diff.allowed.length > 0) {
         await this.sendModifiedSandboxAttachments(turnOutboxDir, diff.allowed);
       }
+      const outboundUploadMs = diff.allowed.length > 0 ? Math.round(performance.now() - tUpload) : 0;
+
+      const stageTimings: ReplyStageTimings = {
+        backend: 'agy-fast-slot',
+        mode: options.mode,
+        isFirstTurn: built.isFirstTurn,
+        totalMs: Math.round(performance.now() - tTotal),
+        decisionMs: options.decisionMs,
+        incomingMediaMs,
+        batchMediaMs,
+        historyMediaMs: built.timings.historyMediaMs,
+        promptBuildMs: built.timings.promptBuildMs,
+        sandboxPrepMs,
+        modelMs,
+        linkSafetyMs,
+        sendMs,
+        voiceSendMs: 0,
+        textSendMs: sendMs,
+        stickerSendMs: 0,
+        outboundDiffMs,
+        outboundUploadMs,
+        outboundFiles: diff.allowed.length,
+        compactionMs: 0,
+        memory: built.timings.memory,
+      };
+      this.emitLog('info', formatStageTimingSummary(stageTimings), stageTimings);
     } catch (err) {
       this.emitLog('warn', `并发快反副槽位失败，回退主队列重试: ${(err as Error).message}`);
       void this.enqueueTask(async () => {
@@ -1326,6 +1507,7 @@ class ChatWorkerRunner {
           mode: options.mode,
           quoteMessageId: options.quoteMessageId,
           needWebSearch: options.needWebSearch,
+          decisionMs: options.decisionMs,
         });
       });
     } finally {
@@ -1436,6 +1618,8 @@ class ChatWorkerRunner {
     let quotedMediaTranscript: string | undefined;
     let quotedMediaBlockedExecutable: boolean | undefined;
 
+    let incomingMediaMs = 0;
+    const tIncomingMedia = performance.now();
     if (shouldInspectMedia || isImageOrSticker) {
       const mediaInfo = await this.prepareIncomingMedia(msg, senderName);
       if (mediaInfo) {
@@ -1470,6 +1654,7 @@ class ChatWorkerRunner {
         quotedMediaBlockedExecutable = quotedInfo.blockedExecutable;
       }
     }
+    incomingMediaMs = Math.round(performance.now() - tIncomingMedia);
 
     const idRes = this.identityStore.record(msg.senderId, senderName);
     if (idRes.changed) {
@@ -1523,6 +1708,7 @@ class ChatWorkerRunner {
       quotedMediaTranscript,
       quotedMediaBlockedExecutable,
       isEmptyMention,
+      incomingMediaMs,
     };
 
     if (this.chatCfg.type === 'direct') {
@@ -1569,8 +1755,8 @@ class ChatWorkerRunner {
         });
       }
       void (async () => {
-        const { needWebSearch } = await this.evaluateTurnDecisions([batchItem], false, 'normal', false);
-        this.dispatchHighPriorityReply([batchItem], 'mention', needWebSearch, quoteId);
+        const { needWebSearch, decisionMs } = await this.evaluateTurnDecisions([batchItem], false, 'normal', false);
+        this.dispatchHighPriorityReply([batchItem], 'mention', needWebSearch, quoteId, decisionMs);
       })();
       return;
     }
@@ -1905,7 +2091,7 @@ class ChatWorkerRunner {
               return;
             }
 
-            this.dispatchHighPriorityReply(batch, 'direct', evalOutcome.needWebSearch);
+            this.dispatchHighPriorityReply(batch, 'direct', evalOutcome.needWebSearch, undefined, evalOutcome.decisionMs);
             return;
           } finally {
             this.directEvalInFlight = false;
@@ -1921,7 +2107,7 @@ class ChatWorkerRunner {
         const evalRes = await this.evaluateTurnDecisions(batch, true, 'normal');
         if (!evalRes.shouldReply) return;
 
-        this.dispatchChimeInReply(batch, evalRes.needWebSearch, true);
+        this.dispatchChimeInReply(batch, evalRes.needWebSearch, true, evalRes.decisionMs);
       })();
     }, delay);
   }
@@ -1942,6 +2128,7 @@ class ChatWorkerRunner {
     workbenchProb?: number;
     workbenchNeedNetwork?: boolean;
     workbenchNetworkProb?: number;
+    decisionMs?: number;
   }> {
     const settings = this.config.getSettings();
     const dCfg = settings.decision;
@@ -2077,6 +2264,7 @@ class ChatWorkerRunner {
           decisionImages = this.collectVisualAttachments(newItems, recent);
         }
 
+        const tDecision = performance.now();
         const res = await this.callDecisionEvaluate({
           contextText,
           images: decisionImages,
@@ -2096,6 +2284,7 @@ class ChatWorkerRunner {
           overrideWorkbenchThreshold: askWorkbench ? wbDetectThreshold : undefined,
           overrideWorkbenchNetworkThreshold: askWorkbench ? wbNetworkThreshold : undefined,
         });
+        const decisionMs = Math.round(res.durationMs ?? performance.now() - tDecision);
         this.emitUsage('decision', {
           inputTokens: res.inputTokens ?? 0,
           durationMs: res.durationMs,
@@ -2155,6 +2344,7 @@ class ChatWorkerRunner {
           workbenchProb: askWorkbench ? (res.workbenchProb ?? 0) : undefined,
           workbenchNeedNetwork: askWorkbench ? Boolean(res.workbenchNeedNetwork) : undefined,
           workbenchNetworkProb: askWorkbench ? (res.workbenchNetworkProb ?? 0) : undefined,
+          decisionMs,
         };
       } catch (err) {
         this.emitLog('warn', `Gemini Decision 调用失败: ${(err as Error).message}`);
@@ -2339,7 +2529,13 @@ class ChatWorkerRunner {
     forceFirstTurn: boolean,
     appendedWhileGenerating: boolean,
     targetBackend: BackendKind,
-  ): Promise<{ prompt: string; contextImages: AiStudioImageAttachment[] }> {
+  ): Promise<{
+    prompt: string;
+    contextImages: AiStudioImageAttachment[];
+    isFirstTurn: boolean;
+    timings: PromptBuildStageTimings;
+  }> {
+    const tPromptStart = performance.now();
     const ctxCfg = this.config.getSettings().context;
     const isEmptyMention = this.isEmptyMentionBatch(batch, mode);
     const background = this.getBackgroundRecords(batch, mode, forceFirstTurn);
@@ -2352,7 +2548,9 @@ class ChatWorkerRunner {
           )
         : [];
     const quoteRecords = quoteSlices.flatMap((s) => s.slice);
+    const tHistMedia = performance.now();
     await this.ensureHistoryRecordImages([...background, ...quoteRecords]);
+    const historyMediaMs = Math.round(performance.now() - tHistMedia);
 
     const contextImages: AiStudioImageAttachment[] = [];
     const seenImgPaths = new Set<string>();
@@ -2400,6 +2598,28 @@ class ChatWorkerRunner {
     const myNick = this.me?.nickname || '哈基米猫猫';
     const blocks: string[] = [];
 
+    const memoryEnabled = this.isMemoryEnabled();
+    const memMetrics: MemoryRecallStageMetrics = emptyMemoryStageMetrics(memoryEnabled);
+    const tMemTotal = performance.now();
+    let prefetchedMemory:
+      | { chatEntries: ReturnType<DiaryMemoryStore['getEntries']>; globalEntries: ReturnType<DiaryMemoryStore['getEntries']> }
+      | undefined;
+
+    if (memoryEnabled) {
+      const beforeStats = this.memoryStore.getCacheStats();
+      const tLoad = performance.now();
+      prefetchedMemory = {
+        chatEntries: this.memoryStore.getEntries(this.chatCfg.chatId),
+        globalEntries: this.memoryStore.getEntries('global'),
+      };
+      memMetrics.loadMs = Math.round(performance.now() - tLoad);
+      const afterStats = this.memoryStore.getCacheStats();
+      memMetrics.cacheHits += afterStats.hits - beforeStats.hits;
+      memMetrics.cacheMisses += afterStats.misses - beforeStats.misses;
+      memMetrics.fileReads += afterStats.fileReads - beforeStats.fileReads;
+      memMetrics.indexReads += afterStats.indexReads - beforeStats.indexReads;
+    }
+
     if (isFirstTurn) {
       const settings = this.config.getSettings();
       const currentModel =
@@ -2430,15 +2650,21 @@ class ChatWorkerRunner {
         blocks.push('=== 上一会话压缩后的记忆总结（延续上下文） ===');
         blocks.push(this.session.lastSummary);
       }
-      if (this.isMemoryEnabled()) {
+      if (memoryEnabled && prefetchedMemory) {
         const coreCount = settings.memory?.coreInjectCount ?? 10;
         const maxIndexLines = settings.memory?.maxIndexLines ?? 120;
+        const beforeInitStats = this.memoryStore.getCacheStats();
+        const tInit = performance.now();
         const initMem = this.memoryStore.buildInitMemoryBlock(
           this.chatCfg.chatId,
           coreCount,
           (subj, uid) => this.identityStore.formatSubjectLabel(subj, uid),
           maxIndexLines,
+          prefetchedMemory,
         );
+        memMetrics.initMs = Math.round(performance.now() - tInit);
+        const afterInitStats = this.memoryStore.getCacheStats();
+        memMetrics.indexReads += afterInitStats.indexReads - beforeInitStats.indexReads;
         if (initMem) {
           blocks.push('');
           blocks.push(initMem);
@@ -2456,7 +2682,7 @@ class ChatWorkerRunner {
       blocks.push('');
     }
 
-    if (this.isMemoryEnabled()) {
+    if (memoryEnabled && prefetchedMemory) {
       const memSettings = this.config.getSettings().memory;
       const topK = memSettings?.recallTopK ?? 6;
       const queryText = isEmptyMention
@@ -2474,6 +2700,7 @@ class ChatWorkerRunner {
                   .map((c) => [c.chatId, c.name || c.chatId] as [string, string]),
               )
             : undefined;
+        let recallMetrics: TurnRecallMetrics | undefined;
         const recalled = await this.memoryStore.buildTurnRecallBlockAsync(
           this.memoryRetriever,
           this.chatCfg.chatId,
@@ -2487,13 +2714,40 @@ class ChatWorkerRunner {
             groupScopes,
             allowCrossGroupRead: memSettings?.allowDirectCrossGroupRead !== false,
             formatSubject: (subj, uid) => this.identityStore.formatSubjectLabel(subj, uid),
+            prefetched: prefetchedMemory,
+            onMetrics: (m) => {
+              recallMetrics = m;
+            },
           },
         );
+        if (recallMetrics) {
+          memMetrics.cacheHits += recallMetrics.cacheHits;
+          memMetrics.cacheMisses += recallMetrics.cacheMisses;
+          memMetrics.fileReads += recallMetrics.fileReads;
+          memMetrics.crossGroupFileReads += recallMetrics.crossGroupFileReads;
+          if (recallMetrics.hybrid) {
+            memMetrics.embeddingEnsureMs = recallMetrics.hybrid.embeddingEnsureMs;
+            memMetrics.embeddingMissing = recallMetrics.hybrid.embeddingMissing;
+            memMetrics.embeddingUpdated = recallMetrics.hybrid.embeddingUpdated;
+            memMetrics.embeddingAsyncBg = recallMetrics.hybrid.embeddingAsyncBg;
+            memMetrics.embeddingQueryMs = recallMetrics.hybrid.embeddingQueryMs;
+            memMetrics.embeddingQueryHit = recallMetrics.hybrid.embeddingQueryHit;
+            memMetrics.recallScoreMs = recallMetrics.hybrid.recallScoreMs;
+            memMetrics.crossGroupMs = recallMetrics.hybrid.crossGroupMs;
+            memMetrics.crossGroupCalled = recallMetrics.hybrid.crossGroupCalled;
+            memMetrics.crossGroupSkippedReason = recallMetrics.hybrid.crossGroupSkippedReason;
+            memMetrics.crossGroupHits = recallMetrics.hybrid.crossGroupHits;
+            memMetrics.recalledCount = recallMetrics.hybrid.recalledCount;
+          }
+        }
         if (recalled) {
           blocks.push(recalled);
           blocks.push('');
         }
       }
+    }
+    if (memoryEnabled) {
+      memMetrics.totalMs = Math.round(performance.now() - tMemTotal);
     }
 
     if (this.session.pendingShiftNotice) {
@@ -2639,7 +2893,17 @@ class ChatWorkerRunner {
       }
     }
     blocks.push('请严格保持人设，直接输出要发送给微信的回复正文（不要带前缀、引号或额外解释）：');
-    return { prompt: blocks.join('\n'), contextImages };
+    const promptBuildMs = Math.round(performance.now() - tPromptStart);
+    return {
+      prompt: blocks.join('\n'),
+      contextImages,
+      isFirstTurn,
+      timings: {
+        historyMediaMs,
+        memory: memMetrics,
+        promptBuildMs,
+      },
+    };
   }
 
   private async runModelTurn(
@@ -2649,6 +2913,7 @@ class ChatWorkerRunner {
     needWebSearch?: boolean,
     precollectedImages?: AiStudioImageAttachment[],
     sandboxDir?: string,
+    skipPreTurnSanitize?: boolean,
   ): Promise<{
     replyText: string;
     durationSeconds: number;
@@ -2725,6 +2990,7 @@ class ChatWorkerRunner {
         conversationId: this.session.backend === 'agy' ? this.session.conversationId : null,
         overrideModel: modelOverride,
         overrideEffort: effortOverride,
+        skipPreTurnSanitize,
       });
     } catch (err) {
       if (err instanceof DisallowedToolCallError || err instanceof DisallowedToolsExposedError) {
@@ -2827,12 +3093,18 @@ class ChatWorkerRunner {
       mode: 'direct' | 'mention' | 'chime_in';
       quoteMessageId?: string;
       needWebSearch?: boolean;
+      decisionMs?: number;
       appendedWhileGenerating?: boolean;
     },
   ): Promise<boolean> {
     const replyStartedAt = Date.now();
+    const tTotal = performance.now();
+    const incomingMediaMs = Math.round(batch.reduce((acc, b) => acc + (b.incomingMediaMs ?? 0), 0));
     let activeBackend = this.activeBackend;
+    const tBatchMedia = performance.now();
     await this.ensureBatchImages(batch);
+    const batchMediaMs = Math.round(performance.now() - tBatchMedia);
+
     let built = await this.buildMainPromptWithImages(
       batch,
       options.mode,
@@ -2842,8 +3114,27 @@ class ChatWorkerRunner {
       activeBackend,
     );
     let prompt = built.prompt;
-    const sandboxDir = this.agy.ensureSandboxDir(this.chatCfg.chatId);
-    const cleaned = sanitizeSandboxTree(sandboxDir, { removeUnsafe: true });
+    let totalPromptBuildMs = built.timings.promptBuildMs;
+    let totalHistoryMediaMs = built.timings.historyMediaMs;
+    let modelRetried = false;
+    let modelMs = 0;
+
+    const tSandboxPrep = performance.now();
+    const sandboxDir = this.agy.ensureSandboxDir(this.chatCfg.chatId, undefined, {
+      skipSanitize: true,
+    });
+    const sandboxBefore =
+      activeBackend === 'agy' ? new Map<string, { mtimeMs: number; size: number }>() : null;
+    const cleaned = sanitizeSandboxTree(sandboxDir, {
+      removeUnsafe: true,
+      chownToSandboxUser: activeBackend === 'agy' && this.agy.isProcessIsolationActive(),
+      ...(sandboxBefore
+        ? {
+            collectSnapshot: sandboxBefore,
+            skipSnapshotEntry: shouldSkipSandboxEntry,
+          }
+        : {}),
+    });
     if (cleaned.rejected.length > 0) {
       this.emitSecurityAlert(
         'sandbox_violation',
@@ -2851,8 +3142,7 @@ class ChatWorkerRunner {
         { detail: cleaned.rejected.join(', ') },
       );
     }
-    const sandboxBefore =
-      activeBackend === 'agy' ? snapshotSandboxFiles(sandboxDir) : null;
+    const sandboxPrepMs = Math.round(performance.now() - tSandboxPrep);
 
     let turnRes: {
       replyText: string;
@@ -2865,6 +3155,7 @@ class ChatWorkerRunner {
     };
 
     try {
+      const tModel = performance.now();
       turnRes = await this.runModelTurn(
         activeBackend,
         prompt,
@@ -2872,11 +3163,14 @@ class ChatWorkerRunner {
         options.needWebSearch,
         built.contextImages,
         sandboxDir,
+        true,
       );
+      modelMs += Math.round(performance.now() - tModel);
     } catch (err) {
       if (err instanceof QuotaExhaustedError && activeBackend === 'agy') {
         const dshCfg = this.config.getSettings().dshFallback;
         if (dshCfg?.enabled && dshCfg.autoFailoverOnExhausted !== false) {
+          modelRetried = true;
           const shiftName = this.getActiveModelLabel('dsh');
           this.emitLog('warn', `agy 执行中途额度耗尽，立即触发转移至 ${shiftName}`);
 
@@ -2897,13 +3191,18 @@ class ChatWorkerRunner {
           port.postMessage({ type: 'quota_exhausted', chatId: this.chatCfg.chatId });
 
           built = await this.buildMainPromptWithImages(batch, options.mode, options.needWebSearch, false, false, 'dsh');
+          totalPromptBuildMs += built.timings.promptBuildMs;
+          totalHistoryMediaMs += built.timings.historyMediaMs;
           prompt = built.prompt;
+          const tModelRetry = performance.now();
           turnRes = await this.runModelTurn('dsh', prompt, batch, options.needWebSearch, built.contextImages);
+          modelMs += Math.round(performance.now() - tModelRetry);
         } else {
           this.emitLog('error', `agy 额度耗尽且未启用 dshFallback: ${(err as Error).message}`);
           return false;
         }
       } else if (err instanceof ContextLimitError && activeBackend === 'agy' && this.session.conversationId) {
+        modelRetried = true;
         const compactionEnabled = this.config.getSettings().context.enableCompaction !== false;
         if (compactionEnabled) {
           this.emitLog('compaction', '检测到上下文超限错误，立即执行压缩并重试');
@@ -2913,8 +3212,12 @@ class ChatWorkerRunner {
           await this.rotateSessionWithSixHourSummary();
         }
         built = await this.buildMainPromptWithImages(batch, options.mode, options.needWebSearch, false, false, activeBackend);
+        totalPromptBuildMs += built.timings.promptBuildMs;
+        totalHistoryMediaMs += built.timings.historyMediaMs;
         prompt = built.prompt;
+        const tModelRetry = performance.now();
         turnRes = await this.runModelTurn(activeBackend, prompt, batch, options.needWebSearch, built.contextImages);
+        modelMs += Math.round(performance.now() - tModelRetry);
       } else {
         this.emitLog('error', `${activeBackend} 生成回复失败: ${(err as Error).message}`);
         return false;
@@ -2927,9 +3230,11 @@ class ChatWorkerRunner {
       return false;
     }
 
+    const tLink = performance.now();
     const linkSafe = await sanitizeOutboundGroundingLinks(replyText, this.config.getSettings(), {
       logger: (lvl, summary, detail) => this.emitLog(lvl, summary, detail),
     });
+    const linkSafetyMs = Math.round(performance.now() - tLink);
     replyText = linkSafe.text;
     for (const a of linkSafe.blockedAlerts) {
       this.emitSecurityAlert(
@@ -2968,6 +3273,15 @@ class ChatWorkerRunner {
     this.session.lastReplyAt = Date.now();
     this.emitState();
 
+    let voiceSendMs = 0;
+    let textSendMs = 0;
+    let stickerSendMs = 0;
+    let outboundDiffMs = 0;
+    let outboundUploadMs = 0;
+    let outboundFiles = 0;
+    let compactionMs = 0;
+    const tSendStart = performance.now();
+
     try {
       if (replyText) {
         const vrCfg = this.config.getSettings().voiceReply;
@@ -2980,6 +3294,7 @@ class ChatWorkerRunner {
         );
         let voiceSent = false;
         if (useVoice) {
+          const tVoice = performance.now();
           try {
             const vRes = (await this.callHost('send_wx_voice', {
               threadId: this.chatCfg.chatId,
@@ -3002,15 +3317,19 @@ class ChatWorkerRunner {
             );
           } catch (voiceErr) {
             this.emitLog('warn', `语音合成/发送失败，已自动降级回退文字: ${(voiceErr as Error).message}`);
+          } finally {
+            voiceSendMs += Math.round(performance.now() - tVoice);
           }
         }
 
         if (!voiceSent || vrCfg?.sendTranscriptText === true) {
+          const tText = performance.now();
           await this.callHost('send_wx_text', {
             threadId: this.chatCfg.chatId,
             text: replyText,
             quoteMessageId: !voiceSent ? options.quoteMessageId : undefined,
           });
+          textSendMs += Math.round(performance.now() - tText);
 
           this.appendHistory({
             id: `out-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
@@ -3025,6 +3344,7 @@ class ChatWorkerRunner {
       }
 
       if (stickerIdsToSend.length > 0) {
+        const tStk = performance.now();
         for (let i = 0; i < stickerIdsToSend.length; i++) {
           const sid = stickerIdsToSend[i];
           const meta = this.stickerStore.get(sid);
@@ -3049,8 +3369,10 @@ class ChatWorkerRunner {
             this.emitLog('warn', `发送表情包 ${sid} 失败: ${(stkErr as Error).message}`);
           }
         }
+        stickerSendMs += Math.round(performance.now() - tStk);
       }
 
+      const sendMs = Math.round(performance.now() - tSendStart);
       const totalReplyMs = Date.now() - replyStartedAt;
       this.recordSessionReplyDuration(activeBackend, totalReplyMs);
       this.emitState();
@@ -3066,12 +3388,14 @@ class ChatWorkerRunner {
       });
 
       if (sandboxBefore) {
+        const tDiff = performance.now();
         const diff = diffModifiedSandboxFiles(
           sandboxDir,
           sandboxBefore,
           batch,
           turnRes.modifiedFilePaths,
         );
+        outboundDiffMs = Math.round(performance.now() - tDiff);
         for (const b of diff.blocked) {
           this.emitSecurityAlert(
             'active_attachment_blocked',
@@ -3079,26 +3403,57 @@ class ChatWorkerRunner {
             { detail: `rel=${b.relativePath}, mime=${b.detectedMime}` },
           );
         }
+        outboundFiles = diff.allowed.length;
         if (diff.allowed.length > 0) {
+          const tUpload = performance.now();
           await this.sendModifiedSandboxAttachments(sandboxDir, diff.allowed);
+          outboundUploadMs = Math.round(performance.now() - tUpload);
         }
       }
+
+      const ctx = this.config.getSettings().context;
+      if (
+        ctx.enableCompaction !== false &&
+        (this.session.turnCount >= ctx.maxTurnsBeforeCompact ||
+          this.session.charCount >= ctx.maxCharsBeforeCompact)
+      ) {
+        this.emitLog(
+          'compaction',
+          `触发上下文阈值 (轮次 ${this.session.turnCount}/${ctx.maxTurnsBeforeCompact}, 字符 ${this.session.charCount}/${ctx.maxCharsBeforeCompact})`,
+        );
+        const tComp = performance.now();
+        await this.performCompactionOrRotation();
+        compactionMs = Math.round(performance.now() - tComp);
+      }
+
+      const stageTimings: ReplyStageTimings = {
+        backend: activeBackend,
+        mode: options.mode,
+        isFirstTurn: built.isFirstTurn,
+        modelRetried: modelRetried || undefined,
+        totalMs: Math.round(performance.now() - tTotal),
+        decisionMs: options.decisionMs,
+        incomingMediaMs,
+        batchMediaMs,
+        historyMediaMs: totalHistoryMediaMs,
+        promptBuildMs: totalPromptBuildMs,
+        sandboxPrepMs,
+        modelMs,
+        linkSafetyMs,
+        sendMs,
+        voiceSendMs,
+        textSendMs,
+        stickerSendMs,
+        outboundDiffMs,
+        outboundUploadMs,
+        outboundFiles,
+        compactionMs,
+        memory: built.timings.memory,
+      };
+      this.emitLog('info', formatStageTimingSummary(stageTimings), stageTimings);
     } catch (err) {
       this.emitLog('error', `发送微信消息失败: ${(err as Error).message}`);
       return false;
-    }
-
-    const ctx = this.config.getSettings().context;
-    if (
-      ctx.enableCompaction !== false &&
-      (this.session.turnCount >= ctx.maxTurnsBeforeCompact ||
-        this.session.charCount >= ctx.maxCharsBeforeCompact)
-    ) {
-      this.emitLog(
-        'compaction',
-        `触发上下文阈值 (轮次 ${this.session.turnCount}/${ctx.maxTurnsBeforeCompact}, 字符 ${this.session.charCount}/${ctx.maxCharsBeforeCompact})`,
-      );
-      await this.performCompactionOrRotation();
     }
 
     this.emitState();
@@ -3267,6 +3622,7 @@ class ChatWorkerRunner {
       usedTurns: number;
     } | null;
     needWebSearch?: boolean;
+    decisionMs?: number;
   }> {
     if (this.chatCfg.type !== 'direct' || batch.length === 0) {
       return { handledByWorkbench: false, workbenchGrant: null };
@@ -3392,6 +3748,7 @@ class ChatWorkerRunner {
       handledByWorkbench: false,
       workbenchGrant: null,
       needWebSearch: evalRes.needWebSearch,
+      decisionMs: evalRes.decisionMs,
     };
   }
 

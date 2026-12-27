@@ -58,6 +58,8 @@ export interface AgyPromptOptions {
   overrideModel?: string;
   overrideEffort?: string;
   ephemeral?: boolean;
+  /** 调用方已完成本轮沙箱安全清洗与属主同步时跳过重复全量遍历 */
+  skipPreTurnSanitize?: boolean;
 }
 
 export interface AgyWorkbenchStreamEvent {
@@ -1354,12 +1356,17 @@ export class AgyHotSession {
     }
   }
 
-  async sendTurn(prompt: string, timeoutSeconds = 90): Promise<AgyPromptResult> {
-    // 每轮执行前再次清洗沙箱内的符号链接 / 非普通文件 (F-01)
-    sanitizeSandboxTree(this.sandboxDir, { removeUnsafe: true });
-    // 热挂载子进程以非特权 uid(node) 长驻运行，每轮发送前同步新增媒体/附件属主，防止 EACCES
-    if (this.isolateProcess) {
-      chownForSandboxUser(this.sandboxDir, true);
+  async sendTurn(
+    prompt: string,
+    timeoutSeconds = 90,
+    opts?: { skipPreTurnSanitize?: boolean },
+  ): Promise<AgyPromptResult> {
+    if (!opts?.skipPreTurnSanitize) {
+      // 单次遍历完成符号链接/非普通文件清洗 (F-01) 与非特权 uid(node) 属主同步，防止 EACCES
+      sanitizeSandboxTree(this.sandboxDir, {
+        removeUnsafe: true,
+        chownToSandboxUser: this.isolateProcess,
+      });
     }
 
     if (!this._ready) {
@@ -1476,7 +1483,7 @@ export class AgyClient {
     return this.serverRunning;
   }
 
-  private isProcessIsolationActive(): boolean {
+  public isProcessIsolationActive(): boolean {
     const agy = this.config.getSettings().agy;
     return agy.isolateProcess !== false && detectLinuxMountNamespaceIsolation();
   }
@@ -1548,10 +1555,16 @@ export class AgyClient {
    * 为特定会话（或特定轮次）返回独立隔离的沙箱目录（F-02）。
    * 若未指定 chatId（如拉取 models/usage 等管理命令），返回独立的空系统元数据目录，绝不再复用全局聊天沙箱。
    */
-  ensureSandboxDir(chatId?: string, turnId?: string): string {
+  ensureSandboxDir(
+    chatId?: string,
+    turnId?: string,
+    opts?: { skipSanitize?: boolean },
+  ): string {
     if (chatId && chatId.trim()) {
       const dir = ensureIsolatedSandboxDir(this.config.rootDir, chatId.trim(), turnId);
-      sanitizeSandboxTree(dir, { removeUnsafe: true });
+      if (!opts?.skipSanitize) {
+        sanitizeSandboxTree(dir, { removeUnsafe: true });
+      }
       return dir;
     }
     const sysBase = getSandboxesBaseDir(this.config.rootDir);
@@ -1730,7 +1743,9 @@ export class AgyClient {
 
       const active = this.primarySession!;
       try {
-        return await active.sendTurn(options.prompt, timeoutSec);
+        return await active.sendTurn(options.prompt, timeoutSec, {
+          skipPreTurnSanitize: options.skipPreTurnSanitize,
+        });
       } catch (err) {
         if (
           err instanceof QuotaExhaustedError ||
@@ -1758,7 +1773,9 @@ export class AgyClient {
     sandboxDir: string,
   ): Promise<AgyPromptResult> {
     const agy = this.config.getSettings().agy;
-    sanitizeSandboxTree(sandboxDir, { removeUnsafe: true });
+    if (!options.skipPreTurnSanitize) {
+      sanitizeSandboxTree(sandboxDir, { removeUnsafe: true });
+    }
 
     const forbidAllTools = Boolean(options.jsonSchema);
     const privateHomeDir = options.ephemeral

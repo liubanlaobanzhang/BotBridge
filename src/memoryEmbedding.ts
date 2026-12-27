@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { performance } from 'node:perf_hooks';
 import { GoogleGenAI } from '@google/genai';
 import { ProxyAgent, fetch as undiciFetch } from 'undici';
 import type { ConfigManager } from './config.js';
@@ -22,6 +23,24 @@ export interface RetrievedMemoryItem {
   relationHint?: string;
 }
 
+export interface HybridRecallMetrics {
+  embeddingEnsureMs: number;
+  embeddingMissing: number;
+  embeddingUpdated: number;
+  embeddingAsyncBg: boolean;
+  embeddingQueryMs: number;
+  embeddingQueryHit: boolean;
+  recallScoreMs: number;
+  crossGroupMs: number;
+  crossGroupCalled: boolean;
+  crossGroupSkippedReason?: string;
+  crossGroupHits: number;
+  recalledCount: number;
+  totalMs: number;
+}
+
+const CROSS_GROUP_CUE_RE = /群里|群友|其他群|别的群|上次在群|之前在群|群聊|大伙|大家在群/;
+
 export interface HybridRecallOptions {
   chatId: string;
   chatType: 'group' | 'direct';
@@ -40,6 +59,8 @@ export interface HybridRecallOptions {
   ) => Array<{ entry: MemoryEntry; groupName: string }>;
   /** 跳过向量查询（如纯同步测试场景） */
   skipEmbedding?: boolean;
+  /** 可选：接收各子阶段耗时与命中统计 */
+  onMetrics?: (metrics: HybridRecallMetrics) => void;
 }
 
 export function l2Normalize(vec: number[]): Float32Array {
@@ -530,8 +551,26 @@ export class HybridMemoryRetriever {
     globalEntries: MemoryEntry[],
     opts: HybridRecallOptions,
   ): Promise<RetrievedMemoryItem[]> {
+    const tTotalStart = performance.now();
     const topK = opts.topK ?? 6;
-    if (topK <= 0) return [];
+    if (topK <= 0) {
+      opts.onMetrics?.({
+        embeddingEnsureMs: 0,
+        embeddingMissing: 0,
+        embeddingUpdated: 0,
+        embeddingAsyncBg: false,
+        embeddingQueryMs: 0,
+        embeddingQueryHit: false,
+        recallScoreMs: 0,
+        crossGroupMs: 0,
+        crossGroupCalled: false,
+        crossGroupSkippedReason: 'topk_zero',
+        crossGroupHits: 0,
+        recalledCount: 0,
+        totalMs: 0,
+      });
+      return [];
+    }
 
     const aliasTerms = (opts.senderAliases || []).map((a) => a.trim()).filter(Boolean);
     const aliasLowerSet = Array.from(new Set(aliasTerms.map((a) => a.toLowerCase())));
@@ -543,18 +582,31 @@ export class HybridMemoryRetriever {
 
     const allLocal = [...chatEntries, ...globalEntries];
     let queryVec: Float32Array | null = null;
+    let embeddingEnsureMs = 0;
+    let embeddingMissing = 0;
+    let embeddingUpdated = 0;
+    let embeddingAsyncBg = false;
+    let embeddingQueryMs = 0;
+
     if (!opts.skipEmbedding && this.embedder.isEnabled()) {
       // 确保向量仅在后台异步补充，若当前已有向量则立即用于语义打分
-      const missingCount = allLocal.filter((e) => !this.vectorCache.getVector(e)).length;
-      if (missingCount > 0 && missingCount <= 12) {
+      const tEnsure = performance.now();
+      embeddingMissing = allLocal.filter((e) => !this.vectorCache.getVector(e)).length;
+      if (embeddingMissing > 0 && embeddingMissing <= 12) {
         // 小量缺失允许快速补算，失败静默降级
-        await this.vectorCache.ensureVectorsForEntries(allLocal).catch(() => 0);
-      } else if (missingCount > 12) {
+        embeddingUpdated = await this.vectorCache.ensureVectorsForEntries(allLocal).catch(() => 0);
+      } else if (embeddingMissing > 12) {
+        embeddingAsyncBg = true;
         void this.vectorCache.ensureVectorsForEntries(allLocal).catch(() => 0);
       }
+      embeddingEnsureMs = Math.round(performance.now() - tEnsure);
+
+      const tQuery = performance.now();
       queryVec = await this.embedder.embedQuery(opts.queryText, 2500);
+      embeddingQueryMs = Math.round(performance.now() - tQuery);
     }
 
+    const tScore = performance.now();
     const scoredPrimary: RetrievedMemoryItem[] = [];
     const evalEntry = (entry: MemoryEntry, source: 'local' | 'global') => {
       const lexScore = this.buildLexicalScore(entry, {
@@ -651,8 +703,15 @@ export class HybridMemoryRetriever {
         }
       }
     }
+    const recallScoreMs = Math.round(performance.now() - tScore);
 
     // 跨会话单向穿透：仅私聊允许只读参考该好友在各群的已批准档案；群聊绝对禁止穿透
+    // 本地已强命中且查询无群聊线索时跳过跨群穿透，减少按需读盘次数
+    let crossGroupMs = 0;
+    let crossGroupCalled = false;
+    let crossGroupSkippedReason: string | undefined;
+    let crossGroupHits = 0;
+
     if (
       opts.chatType === 'direct' &&
       opts.allowCrossGroupRead !== false &&
@@ -661,18 +720,44 @@ export class HybridMemoryRetriever {
       opts.groupScopes.size > 0 &&
       opts.getCrossGroupPersonMemories
     ) {
-      const crossItems = opts.getCrossGroupPersonMemories(senderId, opts.groupScopes);
-      for (const item of crossItems.slice(0, 3)) {
-        if (pickedIds.has(item.entry.id)) continue;
-        pickedIds.add(item.entry.id);
-        picked.push({
-          entry: item.entry,
-          score: 0.34,
-          source: 'cross_group',
-          sourceLabel: item.groupName,
-        });
+      const hasGroupCue = CROSS_GROUP_CUE_RE.test(opts.queryText || '');
+      const localStrongEnough = picked.length >= topK && (picked[0]?.score ?? 0) >= 0.55;
+      if (!hasGroupCue && localStrongEnough) {
+        crossGroupSkippedReason = 'local_sufficient';
+      } else {
+        crossGroupCalled = true;
+        const tCross = performance.now();
+        const crossItems = opts.getCrossGroupPersonMemories(senderId, opts.groupScopes);
+        for (const item of crossItems.slice(0, 3)) {
+          if (pickedIds.has(item.entry.id)) continue;
+          pickedIds.add(item.entry.id);
+          picked.push({
+            entry: item.entry,
+            score: 0.34,
+            source: 'cross_group',
+            sourceLabel: item.groupName,
+          });
+          crossGroupHits += 1;
+        }
+        crossGroupMs = Math.round(performance.now() - tCross);
       }
     }
+
+    opts.onMetrics?.({
+      embeddingEnsureMs,
+      embeddingMissing,
+      embeddingUpdated,
+      embeddingAsyncBg,
+      embeddingQueryMs,
+      embeddingQueryHit: Boolean(queryVec),
+      recallScoreMs,
+      crossGroupMs,
+      crossGroupCalled,
+      ...(crossGroupSkippedReason ? { crossGroupSkippedReason } : {}),
+      crossGroupHits,
+      recalledCount: picked.length,
+      totalMs: Math.round(performance.now() - tTotalStart),
+    });
 
     return picked;
   }

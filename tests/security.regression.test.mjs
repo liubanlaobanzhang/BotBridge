@@ -202,6 +202,31 @@ test('F-01: sandbox blocks symlinks, parent traversal, absolute escapes, and str
       assert.equal(fs.existsSync(linkPath), false);
     }
 
+    // Single-pass sanitize + snapshot skips turns/hidden from snapshot while still sanitizing them
+    const turnsDir = path.join(sandbox, 'turns');
+    fs.mkdirSync(turnsDir, { recursive: true });
+    fs.writeFileSync(path.join(turnsDir, 'ignored.txt'), 'turn', 'utf8');
+    const turnLink = path.join(turnsDir, 'evil_turn_link.txt');
+    let turnLinkCreated = false;
+    try {
+      fs.symlinkSync(outside, turnLink);
+      turnLinkCreated = true;
+    } catch {
+      turnLinkCreated = false;
+    }
+    const snap = new Map();
+    const cleanedSnap = sanitizeSandboxTree(sandbox, {
+      removeUnsafe: true,
+      collectSnapshot: snap,
+      skipSnapshotEntry: (n) => n === 'turns' || n.startsWith('.'),
+    });
+    if (turnLinkCreated) {
+      assert.ok(cleanedSnap.rejected.includes('turns/evil_turn_link.txt'));
+      assert.equal(fs.existsSync(turnLink), false);
+    }
+    assert.equal(snap.has(path.resolve(path.join(sandbox, 'media', 'normal.txt'))), true);
+    assert.equal(snap.has(path.resolve(path.join(turnsDir, 'ignored.txt'))), false);
+
     // Parent directory traversal and absolute path escape must always be rejected
     assert.throws(() => assertRegularFileInSandbox(sandbox, path.join(sandbox, '..', 'outside-secret.txt')), /沙箱根目录之外/);
     assert.throws(() => assertPathInsideRoot(sandbox, '../outside-secret.txt'), /路径越界/);

@@ -1,7 +1,8 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import type { HybridMemoryRetriever, RetrievedMemoryItem } from './memoryEmbedding.js';
+import { performance } from 'node:perf_hooks';
+import type { HybridMemoryRetriever, HybridRecallMetrics, RetrievedMemoryItem } from './memoryEmbedding.js';
 import {
   assertPathInsideRoot,
   detectInstructionLikeMemory,
@@ -62,7 +63,6 @@ function parseLocalTimestamp(str?: string): number | null {
 }
 
 export function isEntryExpired(entry: MemoryEntry, now = Date.now()): boolean {
-  if ((entry.tier || 'long_term') !== 'secondary') return false;
   const expMs = parseLocalTimestamp(entry.expiresAt);
   if (expMs === null) return false;
   return expMs <= now;
@@ -92,6 +92,7 @@ export function evaluateAutoMemoryPolicy(params: {
   defaultTtlHours: number;
   requireApproval: boolean;
   allowGroupAuto: boolean;
+  disableLongTermMemory?: boolean;
   adminIds?: string[];
   batchMessages: Array<{ id: string; senderId?: string }>;
   claimedSourceMessageIds?: unknown[];
@@ -139,10 +140,12 @@ export function evaluateAutoMemoryPolicy(params: {
     params.chatType === 'group' ? allReferencedAdmin && allBatchAdmin : allReferencedAdmin;
 
   const effectiveTier: MemoryTier =
-    params.chatType === 'group' && !authorIsAdmin ? 'secondary' : params.tier;
+    params.disableLongTermMemory || (params.chatType === 'group' && !authorIsAdmin)
+      ? 'secondary'
+      : params.tier;
   const effectiveTtlHours =
     effectiveTier === 'secondary'
-      ? Math.min(72, Math.max(1, params.defaultTtlHours))
+      ? Math.min(720, Math.max(1, params.defaultTtlHours))
       : undefined;
 
   const instrCheck = detectInstructionLikeMemory(params.content);
@@ -210,6 +213,48 @@ function copyDirRecursive(src: string, dst: string): void {
   }
 }
 
+export interface MemoryStoreCacheStats {
+  hits: number;
+  misses: number;
+  fileReads: number;
+  indexReads: number;
+  crossGroupFileReads: number;
+}
+
+export interface TurnRecallMetrics {
+  loadMs: number;
+  cacheHits: number;
+  cacheMisses: number;
+  fileReads: number;
+  crossGroupFileReads: number;
+  hybrid?: HybridRecallMetrics;
+}
+
+interface ParsedPageCacheEntry {
+  sig: string;
+  title: string;
+  relations?: MemoryRelation[];
+  entries: MemoryEntry[];
+}
+
+interface ScopeEntriesCacheEntry {
+  version: number;
+  peopleDirSig: string | null;
+  topicsDirSig: string | null;
+  recentFileSig: string | null;
+  files: Array<{ filePath: string; sig: string }>;
+  entries: MemoryEntry[];
+}
+
+function cloneMemoryEntry(e: MemoryEntry): MemoryEntry {
+  return {
+    ...e,
+    tags: Array.isArray(e.tags) ? [...e.tags] : [],
+    ...(e.sourceMessageIds ? { sourceMessageIds: [...e.sourceMessageIds] } : {}),
+    ...(e.relations ? { relations: e.relations.map((r) => ({ ...r })) } : {}),
+  };
+}
+
 export class DiaryMemoryStore {
   private readonly rootDir: string;
   readonly baseDir: string;
@@ -217,6 +262,18 @@ export class DiaryMemoryStore {
   private readonly dreamingLogsPath: string;
   private readonly dreamingWatermarksPath: string;
   private readonly scopeLabelsCache = new Map<string, string>();
+  private baseDirEnsured = false;
+  private readonly scopeVersions = new Map<string, number>();
+  private readonly scopeEntriesCache = new Map<string, ScopeEntriesCacheEntry>();
+  private readonly parsedFileCache = new Map<string, ParsedPageCacheEntry>();
+  private readonly indexCache = new Map<string, { version: number; sig: string | null; rawMarkdown: string }>();
+  private readonly cacheStats: MemoryStoreCacheStats = {
+    hits: 0,
+    misses: 0,
+    fileReads: 0,
+    indexReads: 0,
+    crossGroupFileReads: 0,
+  };
 
   constructor(rootDir: string) {
     this.rootDir = rootDir;
@@ -225,6 +282,104 @@ export class DiaryMemoryStore {
     this.dreamingLogsPath = path.join(this.baseDir, 'dreaming-logs.json');
     this.dreamingWatermarksPath = path.join(this.baseDir, 'dreaming-watermarks.json');
     this.ensureMigrated();
+  }
+
+  getCacheStats(): MemoryStoreCacheStats {
+    return { ...this.cacheStats };
+  }
+
+  private statSig(filePath: string): string | null {
+    try {
+      const st = fs.statSync(filePath);
+      return `${st.mtimeMs}:${st.ctimeMs}:${st.size}:${st.ino}`;
+    } catch {
+      return null;
+    }
+  }
+
+  private invalidateIndexCache(scope: string): void {
+    this.indexCache.delete(scope);
+  }
+
+  private invalidateScopeCache(
+    scope: string,
+    opts?: { clearParsedFiles?: boolean; changedFilePath?: string },
+  ): void {
+    const nextVer = (this.scopeVersions.get(scope) ?? 0) + 1;
+    this.scopeVersions.set(scope, nextVer);
+    this.scopeEntriesCache.delete(scope);
+    this.indexCache.delete(scope);
+    if (opts?.changedFilePath) {
+      this.parsedFileCache.delete(opts.changedFilePath);
+      return;
+    }
+    if (opts?.clearParsedFiles === false) {
+      return;
+    }
+    const prefix = `${this.getScopeDir(scope)}${path.sep}`;
+    for (const key of this.parsedFileCache.keys()) {
+      if (key.startsWith(prefix)) {
+        this.parsedFileCache.delete(key);
+      }
+    }
+  }
+
+  private readParsedPageCached(
+    scope: string,
+    filePath: string,
+    pageKind: MemoryPageKind,
+    pageKey: string,
+    fallbackTitle: string,
+  ): { parsed: ParsedPageCacheEntry; readFromDisk: boolean } | null {
+    const sig = this.statSig(filePath);
+    if (!sig) {
+      this.parsedFileCache.delete(filePath);
+      return null;
+    }
+    const cached = this.parsedFileCache.get(filePath);
+    if (cached && cached.sig === sig) {
+      return { parsed: cached, readFromDisk: false };
+    }
+    try {
+      const raw = fs.readFileSync(filePath, 'utf-8');
+      this.cacheStats.fileReads += 1;
+      const relations = pageKind === 'person' ? this.parseRelationsFromMarkdown(raw) : undefined;
+      const title = this.parseTitleFromPage(raw, fallbackTitle);
+      const entries = this.parseEntriesFromMarkdown(scope, raw, {
+        pageKind,
+        pageKey,
+        topicTitle: pageKind === 'topic' ? title : undefined,
+        relations,
+      });
+      const parsed: ParsedPageCacheEntry = { sig, title, relations, entries };
+      this.parsedFileCache.set(filePath, parsed);
+      return { parsed, readFromDisk: true };
+    } catch {
+      this.parsedFileCache.delete(filePath);
+      return null;
+    }
+  }
+
+  private getIndexMarkdownCached(scope: string): string {
+    const indexPath = this.getPageFilePath(scope, 'index', 'index');
+    const sig = this.statSig(indexPath);
+    const ver = this.scopeVersions.get(scope) ?? 0;
+    const cached = this.indexCache.get(scope);
+    if (cached && cached.version === ver && cached.sig === sig) {
+      return cached.rawMarkdown;
+    }
+    if (!sig) {
+      this.indexCache.set(scope, { version: ver, sig: null, rawMarkdown: '' });
+      return '';
+    }
+    try {
+      const rawMarkdown = fs.readFileSync(indexPath, 'utf-8');
+      this.cacheStats.indexReads += 1;
+      this.indexCache.set(scope, { version: ver, sig, rawMarkdown });
+      return rawMarkdown;
+    } catch {
+      return '';
+    }
   }
 
   // ============================================================================
@@ -259,7 +414,10 @@ export class DiaryMemoryStore {
     } else {
       target = path.join(dir, 'topics', `${safePageKey(key, scope === 'global' ? 'core' : 'general')}.md`);
     }
-    ensureSecureDir(this.baseDir, 0o700);
+    if (!this.baseDirEnsured) {
+      ensureSecureDir(this.baseDir, 0o700);
+      this.baseDirEnsured = true;
+    }
     return assertPathInsideRoot(this.baseDir, target);
   }
 
@@ -340,6 +498,7 @@ export class DiaryMemoryStore {
 
         // 4. 保留原文件为 diary.md.migrated，避免重复迁移
         fs.renameSync(legacyPath, `${legacyPath}.migrated`);
+        this.invalidateScopeCache(c.scope);
         migratedScopes.push(c.scope);
       } catch {
         // leave legacy file untouched if migration failed
@@ -490,7 +649,7 @@ export class DiaryMemoryStore {
             id,
             scope,
             tier,
-            ...(tier === 'secondary' && expiresAt ? { expiresAt } : {}),
+            ...(expiresAt ? { expiresAt } : {}),
             content,
             subject: subject || undefined,
             subjectId: subjectId || undefined,
@@ -543,7 +702,7 @@ export class DiaryMemoryStore {
       `hits=${Math.max(0, Math.round(e.hits || 0))}`,
       e.updatedAt || e.createdAt || nowIsoLocal(),
     );
-    if (isSecondary && e.expiresAt) meta.push(`exp=${cleanMeta(e.expiresAt)}`);
+    if (e.expiresAt) meta.push(`exp=${cleanMeta(e.expiresAt)}`);
     if (e.kind) meta.push(`kind=${cleanMeta(e.kind)}`);
     if (e.subject) meta.push(`subject=${cleanMeta(e.subject)}`);
     if (e.subjectId) meta.push(`uid=${cleanMeta(e.subjectId)}`);
@@ -597,6 +756,7 @@ export class DiaryMemoryStore {
     }
     lines.push('');
     writeFileSecureAtomic(filePath, lines.join('\n'), 0o600);
+    this.invalidateScopeCache(scope, { changedFilePath: filePath });
   }
 
   // ============================================================================
@@ -722,7 +882,10 @@ export class DiaryMemoryStore {
             relations,
           });
     if (kind !== 'index') {
+      this.invalidateScopeCache(scope, { changedFilePath: filePath });
       this.regenerateIndexDeterministic(scope, scopeLabel || this.getDiaryHeaderLabel(scope) || scope);
+    } else {
+      this.invalidateIndexCache(scope);
     }
     return { filePath, entries, relations };
   }
@@ -735,6 +898,7 @@ export class DiaryMemoryStore {
     const filePath = this.getPageFilePath(scope, kind, cleanKey);
     if (!fs.existsSync(filePath)) return false;
     fs.unlinkSync(filePath);
+    this.invalidateScopeCache(scope, { changedFilePath: filePath });
     this.regenerateIndexDeterministic(scope, scopeLabel || this.getDiaryHeaderLabel(scope) || scope);
     return true;
   }
@@ -823,6 +987,7 @@ export class DiaryMemoryStore {
     const indexPath = this.getPageFilePath(scope, 'index', 'index');
     ensureSecureDir(path.dirname(indexPath), 0o700);
     writeFileSecureAtomic(indexPath, capped, 0o600);
+    this.invalidateIndexCache(scope);
     return capped;
   }
 
@@ -919,7 +1084,7 @@ export class DiaryMemoryStore {
     const tier: MemoryTier = input.tier === 'long_term' ? 'long_term' : 'secondary';
     const ttlHours =
       tier === 'secondary'
-        ? Math.min(72, Math.max(1, Number(input.ttlHours ?? 72)))
+        ? Math.min(720, Math.max(1, Number(input.ttlHours ?? 72)))
         : undefined;
 
     const tags = Array.from(
@@ -1136,8 +1301,44 @@ export class DiaryMemoryStore {
 
   getEntries(scope: string, opts?: { includeExpired?: boolean }): MemoryEntry[] {
     const dir = this.getScopeDir(scope);
+    const peopleDir = path.join(dir, 'people');
+    const topicsDir = path.join(dir, 'topics');
+    const recentPath = path.join(dir, 'recent.md');
+
+    const curVer = this.scopeVersions.get(scope) ?? 0;
+    const peopleDirSig = this.statSig(peopleDir);
+    const topicsDirSig = this.statSig(topicsDir);
+    const recentFileSig = this.statSig(recentPath);
+
+    const cached = this.scopeEntriesCache.get(scope);
+    if (
+      cached &&
+      cached.version === curVer &&
+      cached.peopleDirSig === peopleDirSig &&
+      cached.topicsDirSig === topicsDirSig &&
+      cached.recentFileSig === recentFileSig
+    ) {
+      let allFilesUnchanged = true;
+      for (const f of cached.files) {
+        if (this.statSig(f.filePath) !== f.sig) {
+          allFilesUnchanged = false;
+          break;
+        }
+      }
+      if (allFilesUnchanged) {
+        this.cacheStats.hits += 1;
+        if (opts?.includeExpired) {
+          return cached.entries.map(cloneMemoryEntry);
+        }
+        const now = Date.now();
+        return cached.entries.filter((e) => !isEntryExpired(e, now)).map(cloneMemoryEntry);
+      }
+    }
+
+    this.cacheStats.misses += 1;
     const all: MemoryEntry[] = [];
     const seenIds = new Set<string>();
+    const files: Array<{ filePath: string; sig: string }> = [];
 
     const collectFromFile = (
       filePath: string,
@@ -1145,50 +1346,56 @@ export class DiaryMemoryStore {
       pageKey: string,
       fallbackTitle: string,
     ) => {
-      if (!fs.existsSync(filePath)) return;
-      try {
-        const raw = fs.readFileSync(filePath, 'utf-8');
-        const relations = pageKind === 'person' ? this.parseRelationsFromMarkdown(raw) : undefined;
-        const title = this.parseTitleFromPage(raw, fallbackTitle);
-        const list = this.parseEntriesFromMarkdown(scope, raw, {
-          pageKind,
-          pageKey,
-          topicTitle: pageKind === 'topic' ? title : undefined,
-          relations,
-        });
-        for (const e of list) {
-          if (seenIds.has(e.id)) continue;
-          seenIds.add(e.id);
-          all.push(e);
-        }
-      } catch {
-        // ignore unreadable page
+      const res = this.readParsedPageCached(scope, filePath, pageKind, pageKey, fallbackTitle);
+      if (!res) return;
+      files.push({ filePath, sig: res.parsed.sig });
+      for (const e of res.parsed.entries) {
+        if (seenIds.has(e.id)) continue;
+        seenIds.add(e.id);
+        all.push(e);
       }
     };
 
-    const peopleDir = path.join(dir, 'people');
-    if (fs.existsSync(peopleDir)) {
-      for (const name of fs.readdirSync(peopleDir).sort()) {
-        if (!name.endsWith('.md')) continue;
-        const key = name.slice(0, -3);
-        collectFromFile(path.join(peopleDir, name), 'person', key, key);
+    if (peopleDirSig) {
+      try {
+        for (const name of fs.readdirSync(peopleDir).sort()) {
+          if (!name.endsWith('.md')) continue;
+          const key = name.slice(0, -3);
+          collectFromFile(path.join(peopleDir, name), 'person', key, key);
+        }
+      } catch {
+        // ignore unreadable dir
       }
     }
 
-    const topicsDir = path.join(dir, 'topics');
-    if (fs.existsSync(topicsDir)) {
-      for (const name of fs.readdirSync(topicsDir).sort()) {
-        if (!name.endsWith('.md')) continue;
-        const key = name.slice(0, -3);
-        collectFromFile(path.join(topicsDir, name), 'topic', key, key);
+    if (topicsDirSig) {
+      try {
+        for (const name of fs.readdirSync(topicsDir).sort()) {
+          if (!name.endsWith('.md')) continue;
+          const key = name.slice(0, -3);
+          collectFromFile(path.join(topicsDir, name), 'topic', key, key);
+        }
+      } catch {
+        // ignore unreadable dir
       }
     }
 
-    collectFromFile(path.join(dir, 'recent.md'), 'recent', 'recent', '近期动态');
+    if (recentFileSig) {
+      collectFromFile(recentPath, 'recent', 'recent', '近期动态');
+    }
 
-    if (opts?.includeExpired) return all;
+    this.scopeEntriesCache.set(scope, {
+      version: curVer,
+      peopleDirSig,
+      topicsDirSig,
+      recentFileSig,
+      files,
+      entries: all,
+    });
+
+    if (opts?.includeExpired) return all.map(cloneMemoryEntry);
     const now = Date.now();
-    return all.filter((e) => !isEntryExpired(e, now));
+    return all.filter((e) => !isEntryExpired(e, now)).map(cloneMemoryEntry);
   }
 
   saveEntries(scope: string, scopeLabel: string, entries: MemoryEntry[]): void {
@@ -1268,7 +1475,9 @@ export class DiaryMemoryStore {
         if (!buckets.has(`person:${key}`)) {
           const rels = existingRelations.get(key) || [];
           if (rels.length === 0) {
-            try { fs.unlinkSync(path.join(peopleDir, name)); } catch {}
+            const fp = path.join(peopleDir, name);
+            try { fs.unlinkSync(fp); } catch {}
+            this.parsedFileCache.delete(fp);
           }
         }
       }
@@ -1278,7 +1487,9 @@ export class DiaryMemoryStore {
         if (!name.endsWith('.md')) continue;
         const key = name.slice(0, -3);
         if (!buckets.has(`topic:${key}`)) {
-          try { fs.unlinkSync(path.join(topicsDir, name)); } catch {}
+          const fp = path.join(topicsDir, name);
+          try { fs.unlinkSync(fp); } catch {}
+          this.parsedFileCache.delete(fp);
         }
       }
     }
@@ -1291,9 +1502,11 @@ export class DiaryMemoryStore {
       const recentPath = this.getPageFilePath(scope, 'recent', 'recent');
       if (fs.existsSync(recentPath)) {
         try { fs.unlinkSync(recentPath); } catch {}
+        this.parsedFileCache.delete(recentPath);
       }
     }
 
+    this.invalidateScopeCache(scope, { clearParsedFiles: false });
     this.regenerateIndexDeterministic(scope, scopeLabel);
   }
 
@@ -1307,6 +1520,33 @@ export class DiaryMemoryStore {
       this.saveEntries(scope, scopeLabel, alive);
     }
     return removed;
+  }
+
+  /**
+   * 为指定作用域内所有现有长期记忆批量设置到期时间（如 7 天 = 168 小时后失效）。
+   * 若条目已存在更早的 expiresAt 则保留更早值。
+   */
+  applyExpiryToLongTermEntries(
+    scope: string,
+    scopeLabel: string,
+    ttlHours = 168,
+  ): { updated: number; expiresAt: string } {
+    const targetExp = computeExpiresAt(ttlHours);
+    const targetExpMs = parseLocalTimestamp(targetExp) ?? Date.now() + ttlHours * 3600 * 1000;
+    const entries = this.getEntries(scope, { includeExpired: true });
+    let updated = 0;
+    for (const e of entries) {
+      if ((e.tier || 'long_term') !== 'long_term') continue;
+      const curExpMs = parseLocalTimestamp(e.expiresAt);
+      if (curExpMs === null || curExpMs > targetExpMs) {
+        e.expiresAt = targetExp;
+        updated += 1;
+      }
+    }
+    if (updated > 0) {
+      this.saveEntries(scope, scopeLabel, entries);
+    }
+    return { updated, expiresAt: targetExp };
   }
 
   getRawDiary(scope: string, scopeLabel?: string): string {
@@ -1452,14 +1692,17 @@ export class DiaryMemoryStore {
       let nextExpiresAt = existing.expiresAt;
       if (existingTier === 'secondary' && incomingTier === 'long_term') {
         nextTier = 'long_term';
-        nextExpiresAt = undefined;
+        nextExpiresAt = input.expiresAt;
         promoted = true;
       } else if (existingTier === 'secondary' && incomingTier === 'secondary') {
         nextTier = 'secondary';
         nextExpiresAt = input.expiresAt || computeExpiresAt(ttlHours);
+      } else if (existingTier === 'long_term' && incomingTier === 'secondary') {
+        nextTier = 'long_term';
+        nextExpiresAt = input.expiresAt || existing.expiresAt;
       } else {
         nextTier = 'long_term';
-        nextExpiresAt = undefined;
+        nextExpiresAt = input.expiresAt ?? existing.expiresAt;
       }
 
       saved = {
@@ -1490,7 +1733,7 @@ export class DiaryMemoryStore {
             ? [...(existing.relations || []), ...input.relations]
             : existing.relations,
       };
-      if (nextTier !== 'secondary') delete saved.expiresAt;
+      if (!nextExpiresAt) delete saved.expiresAt;
       entries[idx] = saved;
       action = 'updated';
     } else {
@@ -1579,6 +1822,7 @@ export class DiaryMemoryStore {
   /**
    * 单向穿透读取某好友在指定群聊集合中的已批准长期人物档案。
    * 调用方必须保证 groupScopes 仅包含群聊 ID。
+   * 仅按需读取目标群的 people/<uid>.md 单文件（命中解析缓存时零读盘）。
    */
   getCrossGroupPersonMemories(
     peerSenderId: string,
@@ -1586,18 +1830,32 @@ export class DiaryMemoryStore {
   ): Array<{ entry: MemoryEntry; groupName: string }> {
     const cleanUid = (peerSenderId || '').trim();
     if (!cleanUid || !groupScopes || groupScopes.size === 0) return [];
+    const personKey = safePageKey(cleanUid);
+    const now = Date.now();
     const results: Array<{ entry: MemoryEntry; groupName: string }> = [];
 
     for (const [groupId, groupName] of groupScopes.entries()) {
       if (!groupId || groupId === 'global') continue;
-      const entries = this.getEntries(groupId).filter(
-        (e) =>
-          (e.tier || 'long_term') === 'long_term' &&
-          e.approvalStatus !== 'rejected' &&
-          e.subjectId === cleanUid,
-      );
-      for (const entry of entries) {
-        results.push({ entry, groupName: groupName || groupId });
+      let personFilePath: string;
+      try {
+        personFilePath = this.getPageFilePath(groupId, 'person', personKey);
+      } catch {
+        continue;
+      }
+      const res = this.readParsedPageCached(groupId, personFilePath, 'person', personKey, personKey);
+      if (!res) continue;
+      if (res.readFromDisk) {
+        this.cacheStats.crossGroupFileReads += 1;
+      }
+      for (const entry of res.parsed.entries) {
+        if (
+          (entry.tier || 'long_term') === 'long_term' &&
+          !isEntryExpired(entry, now) &&
+          entry.approvalStatus !== 'rejected' &&
+          entry.subjectId === cleanUid
+        ) {
+          results.push({ entry: cloneMemoryEntry(entry), groupName: groupName || groupId });
+        }
       }
     }
 
@@ -1685,24 +1943,42 @@ export class DiaryMemoryStore {
     coreInjectCount = 10,
     formatSubject?: (subject?: string, subjectId?: string) => string | undefined,
     maxIndexLines = 120,
+    prefetched?: { chatEntries?: MemoryEntry[]; globalEntries?: MemoryEntry[] },
   ): string | null {
     const sections: string[] = [];
 
-    const globalIdx = this.getPageDetail('global', 'index', 'index').rawMarkdown.trim();
-    if (globalIdx && this.getEntries('global').length > 0) {
-      sections.push('[全局记忆索引（由管理员在控制台维护）]');
-      sections.push(globalIdx.split(/\r?\n/).slice(0, Math.max(20, Math.floor(maxIndexLines / 2))).join('\n'));
+    const globalEntries = prefetched?.globalEntries ?? this.getEntries('global');
+    const chatEntries = prefetched?.chatEntries ?? this.getEntries(chatId);
+
+    if (globalEntries.length > 0) {
+      const globalIdx = this.getIndexMarkdownCached('global').trim();
+      if (globalIdx) {
+        sections.push('[全局记忆索引（由管理员在控制台维护）]');
+        sections.push(globalIdx.split(/\r?\n/).slice(0, Math.max(20, Math.floor(maxIndexLines / 2))).join('\n'));
+      }
     }
 
-    const chatIdx = this.getPageDetail(chatId, 'index', 'index').rawMarkdown.trim();
-    if (chatIdx && this.getEntries(chatId).length > 0) {
-      if (sections.length > 0) sections.push('');
-      sections.push('[本会话记忆 Wiki 索引]');
-      sections.push(chatIdx.split(/\r?\n/).slice(0, Math.max(20, maxIndexLines)).join('\n'));
+    if (chatEntries.length > 0) {
+      const chatIdx = this.getIndexMarkdownCached(chatId).trim();
+      if (chatIdx) {
+        if (sections.length > 0) sections.push('');
+        sections.push('[本会话记忆 Wiki 索引]');
+        sections.push(chatIdx.split(/\r?\n/).slice(0, Math.max(20, maxIndexLines)).join('\n'));
+      }
     }
 
     const secondaryCount = Math.min(5, Math.max(1, coreInjectCount));
-    const chatSecondary = this.getCoreMemories(chatId, secondaryCount, 'secondary');
+    const chatSecondary =
+      secondaryCount > 0
+        ? chatEntries
+            .filter((e) => (e.tier || 'long_term') === 'secondary')
+            .sort((a, b) => {
+              if (b.weight !== a.weight) return b.weight - a.weight;
+              if (b.hits !== a.hits) return b.hits - a.hits;
+              return b.updatedAt.localeCompare(a.updatedAt);
+            })
+            .slice(0, secondaryCount)
+        : [];
     if (chatSecondary.length > 0) {
       if (sections.length > 0) sections.push('');
       sections.push('[本会话近期动态资料（有效期内）]');
@@ -1755,10 +2031,17 @@ export class DiaryMemoryStore {
       groupScopes?: Map<string, string>;
       allowCrossGroupRead?: boolean;
       formatSubject?: (subject?: string, subjectId?: string) => string | undefined;
+      prefetched?: { chatEntries?: MemoryEntry[]; globalEntries?: MemoryEntry[] };
+      onMetrics?: (metrics: TurnRecallMetrics) => void;
     },
   ): Promise<string | null> {
-    const activeChat = this.getEntries(chatId);
-    const activeGlobal = this.getEntries('global');
+    const before = this.getCacheStats();
+    const tLoad = performance.now();
+    const activeChat = opts?.prefetched?.chatEntries ?? this.getEntries(chatId);
+    const activeGlobal = opts?.prefetched?.globalEntries ?? this.getEntries('global');
+    const loadMs = Math.round(performance.now() - tLoad);
+
+    let hybridMetrics: HybridRecallMetrics | undefined;
     const items: RetrievedMemoryItem[] = await retriever.recall(activeChat, activeGlobal, {
       chatId,
       chatType,
@@ -1770,7 +2053,21 @@ export class DiaryMemoryStore {
       groupScopes: chatType === 'direct' ? opts?.groupScopes : undefined,
       allowCrossGroupRead: chatType === 'direct' && opts?.allowCrossGroupRead !== false,
       getCrossGroupPersonMemories: (peerUid, gMap) => this.getCrossGroupPersonMemories(peerUid, gMap),
+      onMetrics: (m) => {
+        hybridMetrics = m;
+      },
     });
+    if (opts?.onMetrics) {
+      const after = this.getCacheStats();
+      opts.onMetrics({
+        loadMs,
+        cacheHits: after.hits - before.hits,
+        cacheMisses: after.misses - before.misses,
+        fileReads: after.fileReads - before.fileReads,
+        crossGroupFileReads: after.crossGroupFileReads - before.crossGroupFileReads,
+        hybrid: hybridMetrics,
+      });
+    }
     if (items.length === 0) return null;
 
     const lines: string[] = [];
@@ -1913,6 +2210,7 @@ export class DiaryMemoryStore {
       }
     }
     copyDirRecursive(backupDir, targetDir);
+    this.invalidateScopeCache(scope);
 
     // 标记 dreaming-logs.json 中对应作用域已回滚
     const logs = this.listDreamingRuns(50);
