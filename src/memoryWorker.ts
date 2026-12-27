@@ -664,7 +664,7 @@ class MemoryWorkerRunner {
       const contextText = [
         `会话类型：微信私聊「${chatName}」`,
         hasOfficeAttachment
-          ? `上下文附带办公文档附件（${attachmentNames.join('、') || '文档附件'}）。注意：若用户仅询问附件内容、要求阅读理解或口头摘要，则无需工作台；仅当要求编辑/排版/转换/生成文档文件时才需要。`
+          ? `上下文附带办公文档附件（${attachmentNames.join('、') || '文档附件'}）。注意：若用户仅询问附件内容、查找/核对里面是否包含某项信息、要求阅读理解或口头摘要，则无需工作台；仅当明确要求编辑/排版/转换/生成新文档文件交付时才需要。`
           : '',
         '最近私聊上下文：',
         ...recentLines,
