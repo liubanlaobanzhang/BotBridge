@@ -12,6 +12,57 @@ const EXPLICIT_VOICE_REQUEST_RE =
 const LIVE_READER_SYSTEM_INSTRUCTION =
   '你是专职语音朗读器。请将收到的每条文本一字不差、自然流畅地朗读成语音，严禁添加开场白、评论、解释或改写。';
 
+export function buildLiveConnectEvent(interactionId: string): {
+  event_type: 'interaction.connect';
+  id: string;
+} {
+  return {
+    event_type: 'interaction.connect',
+    id: interactionId,
+  };
+}
+
+export async function decodeLiveWsFrameEvents(
+  data: unknown,
+): Promise<Array<Record<string, unknown>>> {
+  let raw = '';
+  if (typeof data === 'string') {
+    raw = data;
+  } else if (data instanceof ArrayBuffer) {
+    raw = Buffer.from(data).toString('utf8');
+  } else if (ArrayBuffer.isView(data)) {
+    raw = Buffer.from(data.buffer, data.byteOffset, data.byteLength).toString('utf8');
+  } else if (
+    data &&
+    typeof data === 'object' &&
+    typeof (data as { text?: unknown }).text === 'function'
+  ) {
+    raw = await (data as { text: () => Promise<string> }).text();
+  } else {
+    return [];
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) return [];
+  try {
+    const parsed = JSON.parse(trimmed) as unknown;
+    if (
+      parsed &&
+      typeof parsed === 'object' &&
+      Array.isArray((parsed as { events?: unknown }).events)
+    ) {
+      return (parsed as { events: unknown[] }).events.filter(
+        (ev): ev is Record<string, unknown> => Boolean(ev && typeof ev === 'object'),
+      );
+    }
+    if (parsed && typeof parsed === 'object') {
+      return [parsed as Record<string, unknown>];
+    }
+  } catch {
+    return [];
+  }
+  return [];
+}
+
 export function buildWavFromPcm24kMono(pcm: Buffer): Buffer {
   const sampleRate = 24000;
   const numChannels = 1;
@@ -323,49 +374,74 @@ export class VoiceTtsClient {
       'wss://generativelanguage.googleapis.com/v1beta/interactions/live',
       wsOpts as ConstructorParameters<typeof UndiciWebSocket>[1],
     );
+    ws.binaryType = 'arraybuffer';
 
     await new Promise<void>((resolve, reject) => {
+      let settled = false;
+      const finish = (err?: Error) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        cleanup();
+        if (err) {
+          try { ws.close(); } catch { /* ignore */ }
+          reject(err);
+        } else {
+          resolve();
+        }
+      };
+
       const timer = setTimeout(() => {
-        reject(new Error('Gemini Live WebSocket 建连超时 (15s)'));
+        finish(new Error('Gemini Live WebSocket 建连超时 (15s)'));
       }, 15000);
 
       const onOpen = () => {
         try {
-          ws.send(JSON.stringify({ event_type: 'interaction.connect', interaction_id: interactionId }));
+          ws.send(JSON.stringify(buildLiveConnectEvent(interactionId)));
         } catch (err) {
-          clearTimeout(timer);
-          cleanup();
-          reject(err);
+          finish(err instanceof Error ? err : new Error(String(err)));
         }
       };
       const onMessage = (evt: { data: unknown }) => {
-        try {
-          const msg = JSON.parse(String(evt.data)) as { event_type?: string; error?: { message?: string } };
-          if (msg.event_type === 'interaction.connected') {
-            clearTimeout(timer);
-            cleanup();
-            resolve();
-          } else if (msg.event_type === 'error') {
-            clearTimeout(timer);
-            cleanup();
-            reject(new Error(msg.error?.message || 'Gemini Live 建连返回错误'));
+        void (async () => {
+          const events = await decodeLiveWsFrameEvents(evt.data);
+          for (const msg of events) {
+            const eventType = typeof msg.event_type === 'string' ? msg.event_type : '';
+            if (eventType === 'interaction.connected') {
+              finish();
+              return;
+            }
+            if (eventType === 'error') {
+              const errObj = msg.error as { message?: string; code?: string } | undefined;
+              const detail = errObj?.message || errObj?.code || 'Gemini Live 建连返回错误';
+              finish(new Error(detail));
+              return;
+            }
           }
-        } catch {
-          // ignore non-json
-        }
+        })();
+      };
+      const onClose = (evt: { code?: number; reason?: string }) => {
+        const code = typeof evt?.code === 'number' ? evt.code : 1006;
+        const reason = typeof evt?.reason === 'string' && evt.reason.trim() ? `: ${evt.reason.trim()}` : '';
+        finish(new Error(`Gemini Live WebSocket 建连被关闭 (code=${code}${reason})`));
       };
       const onError = (err: unknown) => {
-        clearTimeout(timer);
-        cleanup();
-        reject(err instanceof Error ? err : new Error(String(err)));
+        const errEvt = err as { message?: string; error?: unknown } | undefined;
+        const msg =
+          errEvt?.message ||
+          (errEvt?.error instanceof Error ? errEvt.error.message : undefined) ||
+          (err instanceof Error ? err.message : String(err));
+        finish(new Error(msg || 'Gemini Live WebSocket 连接异常'));
       };
       const cleanup = () => {
         ws.removeEventListener('open', onOpen);
         ws.removeEventListener('message', onMessage);
+        ws.removeEventListener('close', onClose);
         ws.removeEventListener('error', onError);
       };
       ws.addEventListener('open', onOpen);
       ws.addEventListener('message', onMessage);
+      ws.addEventListener('close', onClose);
       ws.addEventListener('error', onError);
     });
 
@@ -410,34 +486,44 @@ export class VoiceTtsClient {
       };
 
       const onMessage = (evt: { data: unknown }) => {
-        try {
-          const msg = JSON.parse(String(evt.data)) as {
-            event_type?: string;
-            data?: string;
-            status?: string;
-            error?: { message?: string };
-          };
-          if (msg.event_type === 'output.audio.append' && typeof msg.data === 'string' && msg.data) {
-            chunks.push(Buffer.from(msg.data, 'base64'));
-          } else if (msg.event_type === 'output.audio.stop') {
-            if (chunks.length > 0) finish();
-          } else if (msg.event_type === 'interaction.status_update' && msg.status === 'idle') {
-            finish();
-          } else if (msg.event_type === 'interaction.requires_reconnection') {
-            this.destroyLiveSession();
-            finish(new Error('REQUIRE_RECONNECT'));
-          } else if (msg.event_type === 'error') {
-            finish(new Error(msg.error?.message || 'Gemini Live 返回错误'));
+        void (async () => {
+          const events = await decodeLiveWsFrameEvents(evt.data);
+          for (const msg of events) {
+            const eventType = typeof msg.event_type === 'string' ? msg.event_type : '';
+            if (eventType === 'output.audio.append' && typeof msg.data === 'string' && msg.data) {
+              chunks.push(Buffer.from(msg.data, 'base64'));
+            } else if (eventType === 'output.audio.stop') {
+              if (chunks.length > 0) {
+                finish();
+                return;
+              }
+            } else if (eventType === 'interaction.status_update' && msg.status === 'idle') {
+              if (chunks.length > 0) {
+                finish();
+                return;
+              }
+            } else if (eventType === 'interaction.requires_reconnection') {
+              this.destroyLiveSession();
+              finish(new Error('REQUIRE_RECONNECT'));
+              return;
+            } else if (eventType === 'error') {
+              const errObj = msg.error as { message?: string; code?: string } | undefined;
+              finish(new Error(errObj?.message || errObj?.code || 'Gemini Live 返回错误'));
+              return;
+            }
           }
-        } catch {
-          // ignore
-        }
+        })();
       };
 
-      const onClose = () => {
+      const onClose = (evt: { code?: number; reason?: string }) => {
         this.destroyLiveSession();
-        if (chunks.length > 0) finish();
-        else finish(new Error('Gemini Live WebSocket 连接提前关闭'));
+        if (chunks.length > 0) {
+          finish();
+        } else {
+          const code = typeof evt?.code === 'number' ? evt.code : 1006;
+          const reason = typeof evt?.reason === 'string' && evt.reason.trim() ? `: ${evt.reason.trim()}` : '';
+          finish(new Error(`Gemini Live WebSocket 连接提前关闭 (code=${code}${reason})`));
+        }
       };
 
       const onError = (err: unknown) => {

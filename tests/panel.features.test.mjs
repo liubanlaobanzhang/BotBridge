@@ -14,7 +14,9 @@ import {
   StickerStore,
 } from '../dist/stickerStore.js';
 import {
+  buildLiveConnectEvent,
   buildWavFromPcm24kMono,
+  decodeLiveWsFrameEvents,
   detectExplicitVoiceRequest,
   sanitizeTextForSpeech,
   shouldReplyWithVoice,
@@ -289,4 +291,31 @@ test('VoiceTtsClient helpers build valid WAV header and enforce strict trigger p
   assert.equal(shouldReplyWithVoice([{ mediaKind: 'voice', formattedText: '[语音]' }], '收到', cfg, false), false);
   // sanitizeTextForSpeech 剥离 Markdown 与 URL
   assert.equal(sanitizeTextForSpeech('**你好** https://example.com `ok`'), '你好 ok');
+});
+
+test('VoiceTtsClient Live WS helpers use `id` on connect and decode binary/Blob/batch frames', async () => {
+  const evt = buildLiveConnectEvent('v1_abc123');
+  assert.deepEqual(evt, { event_type: 'interaction.connect', id: 'v1_abc123' });
+  assert.equal('interaction_id' in evt, false);
+
+  const single = JSON.stringify({ event_type: 'interaction.connected' });
+  assert.deepEqual(await decodeLiveWsFrameEvents(single), [{ event_type: 'interaction.connected' }]);
+
+  const bytes = new TextEncoder().encode(single);
+  assert.deepEqual(await decodeLiveWsFrameEvents(bytes.buffer), [{ event_type: 'interaction.connected' }]);
+  assert.deepEqual(await decodeLiveWsFrameEvents(bytes), [{ event_type: 'interaction.connected' }]);
+  assert.deepEqual(await decodeLiveWsFrameEvents(new Blob([single])), [{ event_type: 'interaction.connected' }]);
+
+  const batch = JSON.stringify({
+    events: [
+      { event_type: 'output.audio.append', data: 'AQID' },
+      { event_type: 'output.audio.stop' },
+    ],
+  });
+  assert.deepEqual(await decodeLiveWsFrameEvents(new Blob([batch])), [
+    { event_type: 'output.audio.append', data: 'AQID' },
+    { event_type: 'output.audio.stop' },
+  ]);
+
+  assert.deepEqual(await decodeLiveWsFrameEvents('not-json'), []);
 });

@@ -3149,6 +3149,71 @@
       flex-shrink: 0;
     }
 
+    /* Unified Voice Synthesis Engine Picker */
+    .voice-engine-picker {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 10px;
+      margin-bottom: 14px;
+    }
+    .voice-engine-option {
+      display: flex;
+      flex-direction: column;
+      align-items: flex-start;
+      justify-content: flex-start;
+      text-align: left;
+      gap: 4px;
+      min-height: 0;
+      padding: 12px 14px;
+      border: 1px solid var(--border);
+      border-radius: var(--radius-md);
+      background: var(--panel-2);
+      color: var(--text);
+      white-space: normal;
+      box-shadow: none;
+      transition: background-color var(--dur-fast) var(--ease-out),
+                  border-color var(--dur-fast) var(--ease-out);
+    }
+    .voice-engine-option:hover:not(:disabled) {
+      border-color: var(--border-strong);
+      background: color-mix(in srgb, var(--surface-high) 65%, var(--panel-2));
+    }
+    .voice-engine-option[aria-checked="true"] {
+      background: var(--accent-soft);
+      border-color: var(--accent);
+    }
+    .voice-engine-option[aria-checked="true"]:hover:not(:disabled) {
+      background: var(--accent-soft);
+      border-color: var(--accent);
+    }
+    .voice-engine-opt-title {
+      font-size: var(--text-body);
+      font-weight: 700;
+      color: var(--text);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      width: 100%;
+      gap: 8px;
+    }
+    .voice-engine-option[aria-checked="true"] .voice-engine-opt-title {
+      color: var(--accent);
+    }
+    .voice-engine-opt-desc {
+      font-size: var(--text-xs);
+      font-weight: 400;
+      color: var(--muted);
+      line-height: 1.4;
+    }
+    .voice-engine-pane[hidden] {
+      display: none !important;
+    }
+    @media (max-width: 640px) {
+      .voice-engine-picker {
+        grid-template-columns: 1fr;
+      }
+    }
+
     @media (prefers-reduced-motion: reduce) {
       .codex-track-fill,
       .codex-thumb,
@@ -4161,7 +4226,7 @@
           <button type="button" class="anchor-link active" aria-current="page" data-nav-group="models" data-anchor-target="sec-eng-agy">Antigravity CLI</button>
           <button type="button" class="anchor-link" data-nav-group="models" data-anchor-target="sec-eng-decision">Gemini Decision</button>
           <button type="button" class="anchor-link" data-nav-group="models" data-anchor-target="sec-eng-aistudio">AI Studio API</button>
-          <button type="button" class="anchor-link" data-nav-group="models" data-anchor-target="sec-eng-live">语音回复与 Live</button>
+          <button type="button" class="anchor-link" data-nav-group="models" data-anchor-target="sec-eng-live">微信语音回复</button>
           <button type="button" class="anchor-link" data-nav-group="models" data-anchor-target="sec-eng-dsh">DeepSeek Harness</button>
 
           <div class="anchor-group-label" data-nav-group="chat">对话与智能</div>
@@ -4448,63 +4513,190 @@
             </div>
           </div>
 
-          <!-- 3. 语音回复与 Gemini Live -->
+          <!-- 4. 微信语音条回复（整合 Gemini Live 与 Gemini 3.8 TTS） -->
           <div id="sec-eng-live" class="anchor-section" hidden>
             <div class="card">
               <div class="card-header">
                 <div>
                   <h3 class="card-title">微信语音条回复</h3>
-                  <div class="subtext">仅在收到语音消息或用户明确要求发语音时触发，日常文字聊天不主动发语音</div>
+                  <div class="subtext">仅在收到语音消息或用户明确要求发语音时触发，日常文字聊天不主动发语音；超长或合成失败自动回退文字</div>
+                </div>
+                <button type="button" class="compact" id="btn-test-live">测试 Live 连通性</button>
+              </div>
+
+              <div class="settings-group">
+                <div class="settings-group-head">
+                  <div>
+                    <h4 class="settings-group-title">基础开关与触发</h4>
+                  </div>
+                </div>
+                <div class="toggle-list">
+                  <label class="toggle-row" for="vr-enabled">
+                    <span class="toggle-copy">
+                      <span class="toggle-title">启用微信语音条回复</span>
+                      <span class="toggle-desc">开启后按规则自动把回复合成为微信语音条</span>
+                    </span>
+                    <input id="vr-enabled" class="toggle-switch" type="checkbox" />
+                  </label>
+                  <label class="toggle-row" for="vr-send-transcript">
+                    <span class="toggle-copy">
+                      <span class="toggle-title">同时附带文字稿</span>
+                      <span class="toggle-desc">发完语音条后补发一条对应文字内容</span>
+                    </span>
+                    <input id="vr-send-transcript" class="toggle-switch" type="checkbox" />
+                  </label>
+                </div>
+                <div class="field-grid">
+                  <div class="field">
+                    <label class="field-label" for="vr-max-chars">最大字数上限</label>
+                    <input id="vr-max-chars" type="number" min="20" max="600" value="180" />
+                    <div class="field-hint">超过该字数时自动回退为文字消息</div>
+                  </div>
                 </div>
               </div>
-              <div class="toggle-list">
-                <label class="toggle-row" for="vr-enabled">
-                  <span class="toggle-copy">
-                    <span class="toggle-title">启用微信语音条回复</span>
-                    <span class="toggle-desc">超长或合成失败时自动回退为文字消息</span>
-                  </span>
-                  <input id="vr-enabled" class="toggle-switch" type="checkbox" />
-                </label>
-                <label class="toggle-row" for="vr-send-transcript">
-                  <span class="toggle-copy">
-                    <span class="toggle-title">同时附带文字稿</span>
-                    <span class="toggle-desc">发完语音条后补发一条对应文字内容</span>
-                  </span>
-                  <input id="vr-send-transcript" class="toggle-switch" type="checkbox" />
-                </label>
+
+              <div class="settings-group">
+                <div class="settings-group-head">
+                  <div>
+                    <h4 class="settings-group-title">语音合成引擎</h4>
+                    <p class="settings-group-desc">点击下方卡片切换默认合成方式，独立 API Key 与代理留空时自动复用 Gemini Decision 配置</p>
+                  </div>
+                </div>
+                <label class="field-label sr-only" for="vr-provider">语音合成引擎</label>
+                <select id="vr-provider" class="effort-select-native">
+                  <option value="gemini_live">Gemini Live（保活省 RPD）</option>
+                  <option value="gemini_tts">Gemini 3.8 TTS（直出防改词）</option>
+                </select>
+                <div class="voice-engine-picker" role="radiogroup" aria-label="选择语音合成引擎">
+                  <button type="button" class="voice-engine-option" role="radio" aria-checked="true" data-vr-provider="gemini_live">
+                    <span class="voice-engine-opt-title">Gemini Live 实时语音</span>
+                    <span class="voice-engine-opt-desc">WebSocket 长连接保活复用，省 RPD，支持自定义音色与语言</span>
+                  </button>
+                  <button type="button" class="voice-engine-option" role="radio" aria-checked="false" data-vr-provider="gemini_tts">
+                    <span class="voice-engine-opt-title">Gemini 3.8 TTS</span>
+                    <span class="voice-engine-opt-desc">直出 WAV 音频，按字精准朗读防改词，支持语气风格描述</span>
+                  </button>
+                </div>
+
+                <!-- 引擎面板 A: Gemini Live -->
+                <div id="vr-pane-live" class="voice-engine-pane">
+                  <div class="field-grid">
+                    <div class="field field-span-2" id="live-codex-mount">
+                      <label class="field-label sr-only" for="live-model-preset">预设模型</label>
+                      <select id="live-model-preset">
+                        <option value="gemini-live-1">gemini-live-1 (推荐默认)</option>
+                        <option value="gemini-4-live">gemini-4-live (稳定保留)</option>
+                      </select>
+                      <label class="field-label sr-only" for="live-thinking">思考深度</label>
+                      <select id="live-thinking">
+                        <option value="minimal">minimal</option>
+                        <option value="low">low</option>
+                        <option value="medium">medium</option>
+                        <option value="high">high</option>
+                      </select>
+                      <input id="live-model-custom" type="text" placeholder="例如 gemini-live-duplex-1" />
+                    </div>
+                    <div class="field">
+                      <label class="field-label" for="live-voice">预设音色</label>
+                      <input id="live-voice" type="text" value="Fola" />
+                    </div>
+                    <div class="field">
+                      <label class="field-label" for="live-language">语言代码</label>
+                      <input id="live-language" type="text" value="zh-CN" />
+                    </div>
+                    <div class="field">
+                      <label class="field-label" for="vr-keepalive">Live 会话保活（分钟）</label>
+                      <input id="vr-keepalive" type="number" min="1" max="55" value="30" />
+                    </div>
+                    <div class="field">
+                      <label class="field-label" for="live-surface">协议通道</label>
+                      <select id="live-surface">
+                        <option value="auto">auto (按模型自动路由)</option>
+                        <option value="live_interactions">live_interactions (WebRTC / WS)</option>
+                        <option value="bidi_generate_content">bidi_generate_content (WebSocket)</option>
+                      </select>
+                    </div>
+                  </div>
+                  <details class="settings-disclosure">
+                    <summary>高级 Live 参数与独立密钥</summary>
+                    <div class="disclosure-body">
+                      <div class="field-grid">
+                        <div class="field">
+                          <label class="field-label" for="live-modality">响应模态</label>
+                          <select id="live-modality">
+                            <option value="AUDIO">AUDIO (语音输出)</option>
+                            <option value="TEXT">TEXT (文本输出)</option>
+                          </select>
+                        </div>
+                        <div class="field">
+                          <label class="field-label" for="live-vad">VAD 模式</label>
+                          <select id="live-vad">
+                            <option value="auto">auto (自动检测)</option>
+                            <option value="manual">manual (仅 WS 支持)</option>
+                          </select>
+                        </div>
+                        <div class="field">
+                          <label class="field-label" for="live-timeout">超时（秒）</label>
+                          <input id="live-timeout" type="text" value="30" />
+                        </div>
+                        <div class="field">
+                          <label class="field-label" for="live-token-ttl">短期令牌有效期（秒）</label>
+                          <input id="live-token-ttl" type="text" value="1800" />
+                        </div>
+                        <div class="field field-span-2">
+                          <label class="field-label" for="live-apikey">独立 API Key（可选）</label>
+                          <input id="live-apikey" type="password" placeholder="留空复用 Gemini Decision / AI Studio 的 API Key" />
+                        </div>
+                        <div class="field field-span-2">
+                          <label class="field-label" for="live-proxy">独立代理地址（可选）</label>
+                          <input id="live-proxy" type="text" placeholder="留空复用 Gemini Decision / AI Studio 的代理地址" />
+                        </div>
+                      </div>
+                      <div class="toggle-list">
+                        <label class="toggle-row" for="live-enabled">
+                          <span class="toggle-copy"><span class="toggle-title">启用 Gemini Live 底层接口</span></span>
+                          <input id="live-enabled" class="toggle-switch" type="checkbox" />
+                        </label>
+                        <label class="toggle-row" for="live-google-search">
+                          <span class="toggle-copy"><span class="toggle-title">启用 Google Search Grounding</span></span>
+                          <input id="live-google-search" class="toggle-switch" type="checkbox" />
+                        </label>
+                        <label class="toggle-row" for="live-input-transcription">
+                          <span class="toggle-copy"><span class="toggle-title">启用输入语音转写</span></span>
+                          <input id="live-input-transcription" class="toggle-switch" type="checkbox" />
+                        </label>
+                        <label class="toggle-row" for="live-output-transcription">
+                          <span class="toggle-copy"><span class="toggle-title">启用输出语音转写</span></span>
+                          <input id="live-output-transcription" class="toggle-switch" type="checkbox" />
+                        </label>
+                      </div>
+                    </div>
+                  </details>
+                </div>
+
+                <!-- 引擎面板 B: Gemini 3.8 TTS -->
+                <div id="vr-pane-tts" class="voice-engine-pane" hidden>
+                  <div class="field-grid">
+                    <div class="field">
+                      <label class="field-label" for="vr-tts-model">TTS 模型</label>
+                      <select id="vr-tts-model">
+                        <option value="gemini-3.8-flash-lite-tts">gemini-3.8-flash-lite-tts (推荐)</option>
+                        <option value="gemini-3.8-flash-tts">gemini-3.8-flash-tts (高质量)</option>
+                      </select>
+                    </div>
+                    <div class="field">
+                      <label class="field-label" for="vr-tts-voice">TTS 音色</label>
+                      <input id="vr-tts-voice" type="text" value="Kore" />
+                    </div>
+                    <div class="field field-span-2">
+                      <label class="field-label" for="vr-tts-style">TTS 语气风格说明</label>
+                      <input id="vr-tts-style" type="text" value="自然亲切、轻松活泼的中文女声，语速适中" />
+                    </div>
+                  </div>
+                  <div class="subtext" style="margin-top:10px;">Gemini 3.8 TTS 自动复用 Gemini Live / AI Studio / Decision 中配置的 API Key 与代理地址。</div>
+                </div>
               </div>
-              <div class="field-grid">
-                <div class="field">
-                  <label class="field-label" for="vr-provider">语音合成引擎</label>
-                  <select id="vr-provider">
-                    <option value="gemini_live">Gemini Live（保活省 RPD）</option>
-                    <option value="gemini_tts">Gemini 3.8 TTS（直出防改词）</option>
-                  </select>
-                </div>
-                <div class="field">
-                  <label class="field-label" for="vr-tts-model">TTS 模型</label>
-                  <select id="vr-tts-model">
-                    <option value="gemini-3.8-flash-lite-tts">gemini-3.8-flash-lite-tts (推荐)</option>
-                    <option value="gemini-3.8-flash-tts">gemini-3.8-flash-tts (高质量)</option>
-                  </select>
-                </div>
-                <div class="field">
-                  <label class="field-label" for="vr-tts-voice">TTS 音色</label>
-                  <input id="vr-tts-voice" type="text" value="Kore" />
-                </div>
-                <div class="field">
-                  <label class="field-label" for="vr-max-chars">最大字数上限</label>
-                  <input id="vr-max-chars" type="number" min="20" max="600" value="180" />
-                </div>
-                <div class="field">
-                  <label class="field-label" for="vr-keepalive">Live 会话保活（分钟）</label>
-                  <input id="vr-keepalive" type="number" min="1" max="55" value="30" />
-                </div>
-                <div class="field">
-                  <label class="field-label" for="vr-tts-style">TTS 语气风格说明</label>
-                  <input id="vr-tts-style" type="text" value="自然亲切、轻松活泼的中文女声，语速适中" />
-                </div>
-              </div>
+
               <details class="settings-disclosure">
                 <summary>发送测试语音条（将向真实微信发送消息）</summary>
                 <div class="disclosure-body">
@@ -4512,108 +4704,6 @@
                     <select id="vr-test-chat" style="max-width:240px;"></select>
                     <input id="vr-test-text" type="text" value="你好呀，这是猫猫发来的语音测试！" style="flex:1;min-width:220px;" />
                     <button type="button" class="primary compact" id="btn-vr-test-send">合成并发送</button>
-                  </div>
-                </div>
-              </details>
-            </div>
-
-            <div class="card">
-              <div class="card-header">
-                <div>
-                  <h3 class="card-title">Gemini Live 实时模型</h3>
-                  <div class="subtext">统一走 v1beta 接口；独立 API Key 与代理留空自动复用 Gemini Decision 配置</div>
-                </div>
-                <button type="button" class="compact" id="btn-test-live">测试 Live 连通性</button>
-              </div>
-              <div class="toggle-list">
-                <label class="toggle-row" for="live-enabled">
-                  <span class="toggle-copy">
-                    <span class="toggle-title">启用 Gemini Live 接入</span>
-                  </span>
-                  <input id="live-enabled" class="toggle-switch" type="checkbox" />
-                </label>
-              </div>
-              <div class="field-grid">
-                <div class="field field-span-2" id="live-codex-mount">
-                  <label class="field-label sr-only" for="live-model-preset">预设模型</label>
-                  <select id="live-model-preset">
-                    <option value="gemini-live-1">gemini-live-1 (推荐默认)</option>
-                    <option value="gemini-4-live">gemini-4-live (稳定保留)</option>
-                  </select>
-                  <label class="field-label sr-only" for="live-thinking">思考深度</label>
-                  <select id="live-thinking">
-                    <option value="minimal">minimal</option>
-                    <option value="low">low</option>
-                    <option value="medium">medium</option>
-                    <option value="high">high</option>
-                  </select>
-                  <input id="live-model-custom" type="text" placeholder="例如 gemini-live-duplex-1" />
-                </div>
-                <div class="field">
-                  <label class="field-label" for="live-modality">响应模态</label>
-                  <select id="live-modality">
-                    <option value="AUDIO">AUDIO (语音输出)</option>
-                    <option value="TEXT">TEXT (文本输出)</option>
-                  </select>
-                </div>
-                <div class="field">
-                  <label class="field-label" for="live-voice">预设音色</label>
-                  <input id="live-voice" type="text" value="Fola" />
-                </div>
-                <div class="field">
-                  <label class="field-label" for="live-language">语言代码</label>
-                  <input id="live-language" type="text" value="zh-CN" />
-                </div>
-                <div class="field">
-                  <label class="field-label" for="live-surface">协议通道</label>
-                  <select id="live-surface">
-                    <option value="auto">auto (按模型自动路由)</option>
-                    <option value="live_interactions">live_interactions (WebRTC / WS)</option>
-                    <option value="bidi_generate_content">bidi_generate_content (WebSocket)</option>
-                  </select>
-                </div>
-              </div>
-              <details class="settings-disclosure">
-                <summary>高级 Live 参数与独立密钥</summary>
-                <div class="disclosure-body">
-                  <div class="field-grid">
-                    <div class="field">
-                      <label class="field-label" for="live-vad">VAD 模式</label>
-                      <select id="live-vad">
-                        <option value="auto">auto (自动检测)</option>
-                        <option value="manual">manual (仅 WS 支持)</option>
-                      </select>
-                    </div>
-                    <div class="field">
-                      <label class="field-label" for="live-timeout">超时（秒）</label>
-                      <input id="live-timeout" type="text" value="30" />
-                    </div>
-                    <div class="field">
-                      <label class="field-label" for="live-token-ttl">短期令牌有效期（秒）</label>
-                      <input id="live-token-ttl" type="text" value="1800" />
-                    </div>
-                    <div class="field field-span-2">
-                      <label class="field-label" for="live-apikey">独立 API Key（可选）</label>
-                      <input id="live-apikey" type="password" placeholder="留空复用 Gemini Decision / AI Studio 的 API Key" />
-                    </div>
-                    <div class="field field-span-2">
-                      <label class="field-label" for="live-proxy">独立代理地址（可选）</label>
-                      <input id="live-proxy" type="text" placeholder="留空复用 Gemini Decision / AI Studio 的代理地址" />
-                    </div>
-                  </div>
-                  <div class="toggle-list">
-                    <label class="toggle-row" for="live-google-search">
-                      <span class="toggle-copy"><span class="toggle-title">启用 Google Search Grounding</span></span>
-                      <input id="live-google-search" class="toggle-switch" type="checkbox" />
-                    </label>
-                    <label class="toggle-row" for="live-input-transcription">
-                      <span class="toggle-copy"><span class="toggle-title">启用输入语音转写</span></span>
-                      <input id="live-input-transcription" class="toggle-switch" type="checkbox" />
-                    </label>
-                    <label class="toggle-row" for="live-output-transcription">
-                      <span class="toggle-copy"><span class="toggle-title">启用输出语音转写</span></span>
-                      <input id="live-output-transcription" class="toggle-switch" type="checkbox" />
-                    </label>
                   </div>
                 </div>
               </details>

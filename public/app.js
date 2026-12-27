@@ -179,8 +179,10 @@ window.activateAnchorSection = function(sectionId, btnEl) {
   if (resolvedId === 'sec-sys-stickers' && typeof window.loadStickers === 'function') {
     void window.loadStickers();
   }
-  if (resolvedId === 'sec-eng-live' && typeof window.syncVoiceReplyForm === 'function') {
-    window.syncVoiceReplyForm();
+  if (resolvedId === 'sec-eng-live') {
+    if (typeof window.populateVoiceTestChats === 'function') window.populateVoiceTestChats();
+    if (typeof window.syncVoiceProviderUi === 'function') window.syncVoiceProviderUi();
+    if (typeof window.syncAllEffortPickers === 'function') window.syncAllEffortPickers();
   }
   if (resolvedId === 'sec-sys-json' && currentSettings) {
     const ed = document.getElementById('settings-editor');
@@ -7075,6 +7077,70 @@ document.getElementById('btn-stk-upload')?.addEventListener('click', async (ev) 
 });
 
 // --- 微信语音条回复配置与测试 ---
+window.populateVoiceTestChats = function () {
+  const sel = document.getElementById('vr-test-chat');
+  if (!sel) return;
+  const chats = (currentSettings?.watchChats || []).filter((c) => c.enabled !== false);
+  const prev = sel.value;
+  sel.textContent = '';
+  for (const c of chats) {
+    const opt = document.createElement('option');
+    opt.value = c.chatId;
+    opt.textContent = `${formatDisplayName(c.name, c.chatId)} (${c.type === 'group' ? '群聊' : '私聊'})`;
+    sel.appendChild(opt);
+  }
+  if (prev && chats.some((c) => c.chatId === prev)) sel.value = prev;
+};
+
+window.syncVoiceProviderUi = function () {
+  const sel = document.getElementById('vr-provider');
+  const prov = sel?.value === 'gemini_tts' ? 'gemini_tts' : 'gemini_live';
+  document.querySelectorAll('.voice-engine-option[data-vr-provider]').forEach((btn) => {
+    const isSel = btn.getAttribute('data-vr-provider') === prov;
+    btn.setAttribute('aria-checked', isSel ? 'true' : 'false');
+    btn.tabIndex = isSel ? 0 : -1;
+  });
+  const livePane = document.getElementById('vr-pane-live');
+  const ttsPane = document.getElementById('vr-pane-tts');
+  if (livePane) livePane.hidden = prov !== 'gemini_live';
+  if (ttsPane) ttsPane.hidden = prov !== 'gemini_tts';
+  const testLiveBtn = document.getElementById('btn-test-live');
+  if (testLiveBtn) testLiveBtn.hidden = prov !== 'gemini_live';
+};
+
+document.querySelectorAll('.voice-engine-option[data-vr-provider]').forEach((btn, idx, list) => {
+  const pick = (val) => {
+    const sel = document.getElementById('vr-provider');
+    if (!sel) return;
+    if (sel.value !== val) {
+      sel.value = val;
+      sel.dispatchEvent(new Event('change', { bubbles: true }));
+    } else {
+      window.syncVoiceProviderUi();
+    }
+  };
+  btn.addEventListener('click', () => {
+    pick(btn.getAttribute('data-vr-provider') || 'gemini_live');
+  });
+  btn.addEventListener('keydown', (ev) => {
+    if (ev.key === 'ArrowRight' || ev.key === 'ArrowDown') {
+      ev.preventDefault();
+      const next = list[(idx + 1) % list.length];
+      pick(next.getAttribute('data-vr-provider') || 'gemini_live');
+      next.focus();
+    } else if (ev.key === 'ArrowLeft' || ev.key === 'ArrowUp') {
+      ev.preventDefault();
+      const prev = list[(idx - 1 + list.length) % list.length];
+      pick(prev.getAttribute('data-vr-provider') || 'gemini_live');
+      prev.focus();
+    }
+  });
+});
+
+document.getElementById('vr-provider')?.addEventListener('change', () => {
+  window.syncVoiceProviderUi();
+});
+
 window.syncVoiceReplyForm = function () {
   const vr = currentSettings?.voiceReply || {};
   const setChecked = (id, v) => { const el = document.getElementById(id); if (el) el.checked = Boolean(v); };
@@ -7088,19 +7154,8 @@ window.syncVoiceReplyForm = function () {
   setVal('vr-max-chars', vr.maxChars ?? 180);
   setVal('vr-keepalive', vr.keepAliveMinutes ?? 30);
 
-  const sel = document.getElementById('vr-test-chat');
-  if (sel) {
-    const chats = (currentSettings?.watchChats || []).filter((c) => c.enabled !== false);
-    const prev = sel.value;
-    sel.textContent = '';
-    for (const c of chats) {
-      const opt = document.createElement('option');
-      opt.value = c.chatId;
-      opt.textContent = `${formatDisplayName(c.name, c.chatId)} (${c.type === 'group' ? '群聊' : '私聊'})`;
-      sel.appendChild(opt);
-    }
-    if (prev && chats.some((c) => c.chatId === prev)) sel.value = prev;
-  }
+  window.populateVoiceTestChats();
+  window.syncVoiceProviderUi();
 };
 
 document.getElementById('btn-vr-save')?.addEventListener('click', async () => {
