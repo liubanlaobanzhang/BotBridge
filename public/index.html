@@ -8,9 +8,6 @@
   <script src="/theme-init.js"></script>
   <title>Gemini 哈基米猫猫 | 微信互动控制台</title>
   <link rel="icon" type="image/jpeg" href="/logo.jpg" />
-  <link rel="preconnect" href="https://fonts.googleapis.com" />
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet" />
   <style>
     @property --fade-start {
       syntax: "<length>";
@@ -1840,7 +1837,7 @@
       display: flex;
       align-items: center;
       gap: 8px;
-      flex-wrap: wrap;
+      flex-wrap: nowrap;
       min-width: 0;
       flex: 1 1 260px;
     }
@@ -2296,7 +2293,987 @@
       margin: 0;
     }
 
+    /* Unified Settings Center & Modern Form Primitives */
+    .settings-layout {
+      grid-template-columns: 244px minmax(0, 1fr);
+    }
+
+    .settings-search {
+      display: block;
+      margin-bottom: 8px;
+    }
+
+    .settings-search input[type="search"] {
+      font-family: var(--font-sans);
+      background: var(--panel-2);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-sm);
+      min-height: 36px;
+      height: 36px;
+      padding: 0 10px;
+      font-size: var(--text-sm);
+      width: 100%;
+    }
+    .settings-search input[type="search"]:focus {
+      background: var(--panel);
+      border-color: var(--accent);
+      outline: none;
+      box-shadow: 0 0 0 3px var(--accent-soft);
+    }
+
+    .anchor-group-label {
+      font-size: var(--text-xs);
+      font-weight: 700;
+      color: var(--muted);
+      padding: 10px 10px 4px;
+      letter-spacing: 0.02em;
+    }
+    .anchor-group-label:first-of-type {
+      padding-top: 2px;
+    }
+
+    .anchor-link[hidden],
+    .anchor-group-label[hidden] {
+      display: none !important;
+    }
+
+    .settings-group {
+      padding-top: 18px;
+      margin-top: 18px;
+      border-top: 1px solid var(--border);
+    }
+    .settings-group:first-of-type {
+      padding-top: 0;
+      margin-top: 0;
+      border-top: none;
+    }
+
+    .settings-group-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: flex-start;
+      gap: 12px;
+      flex-wrap: wrap;
+      margin-bottom: 12px;
+    }
+
+    .settings-group-title {
+      margin: 0;
+      font-size: 0.9375rem;
+      font-weight: 700;
+      color: var(--text);
+      letter-spacing: -0.01em;
+    }
+
+    .settings-group-desc {
+      margin: 2px 0 0;
+      font-size: var(--text-xs);
+      color: var(--muted);
+      line-height: 1.45;
+    }
+
+    .toggle-list {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(min(100%, 340px), 1fr));
+      gap: 10px;
+      border: none;
+      background: transparent;
+      overflow: visible;
+    }
+    .toggle-list + .field-grid,
+    .field-grid + .toggle-list,
+    .toggle-list + .range-grid,
+    .range-grid + .toggle-list,
+    .field-grid + .range-grid,
+    .range-grid + .field-grid {
+      margin-top: 14px;
+    }
+
+    .toggle-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      min-width: 0;
+      padding: 12px 14px;
+      border: 1px solid var(--border);
+      border-radius: var(--radius-md);
+      background: var(--panel-2);
+      cursor: pointer;
+      transition: background-color var(--dur-fast) var(--ease-out),
+                  border-color var(--dur-fast) var(--ease-out);
+    }
+    .toggle-row:hover {
+      border-color: var(--border-strong);
+      background: color-mix(in srgb, var(--surface-high) 65%, var(--panel-2));
+    }
+
+    .toggle-copy {
+      min-width: 0;
+      flex: 1;
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+    .toggle-title {
+      font-size: var(--text-body);
+      font-weight: 600;
+      color: var(--text);
+      line-height: 1.35;
+    }
+    .toggle-desc {
+      font-size: var(--text-xs);
+      color: var(--muted);
+      line-height: 1.4;
+    }
+
+    input[type="checkbox"].toggle-switch {
+      appearance: none;
+      -webkit-appearance: none;
+      position: relative;
+      flex: 0 0 42px;
+      width: 42px;
+      height: 24px;
+      margin: 0;
+      border-radius: 9999px;
+      background: var(--border-strong);
+      border: 1px solid transparent;
+      cursor: pointer;
+      transition: background-color var(--dur-fast) var(--ease-out),
+                  border-color var(--dur-fast) var(--ease-out);
+    }
+    input[type="checkbox"].toggle-switch::before {
+      content: "";
+      position: absolute;
+      top: 2px;
+      left: 2px;
+      width: 18px;
+      height: 18px;
+      border-radius: 50%;
+      background: #FFFFFF;
+      box-shadow: 0 1px 3px rgba(0, 0, 0, 0.2);
+      transition: transform var(--dur-fast) var(--ease-out);
+    }
+    input[type="checkbox"].toggle-switch:checked {
+      background: var(--accent);
+    }
+    input[type="checkbox"].toggle-switch:checked::before {
+      transform: translateX(18px);
+    }
+    input[type="checkbox"].toggle-switch:disabled {
+      opacity: 0.45;
+      cursor: not-allowed;
+    }
+    input[type="checkbox"].toggle-switch:focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: 2px;
+    }
+
+    .field-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 14px 16px;
+      align-items: start;
+    }
+    .field {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      min-width: 0;
+    }
+    .field-span-2 {
+      grid-column: 1 / -1;
+    }
+    .field-label {
+      font-size: var(--text-sm);
+      font-weight: 600;
+      color: var(--text);
+      line-height: 1.35;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .field-hint {
+      font-size: var(--text-xs);
+      color: var(--muted);
+      line-height: 1.4;
+    }
+    .field input[type="text"],
+    .field input[type="password"],
+    .field input[type="number"],
+    .field select {
+      height: 40px;
+      min-height: 40px;
+    }
+
+    input[readonly],
+    input[readonly]:hover {
+      background: var(--panel-2);
+      color: var(--muted);
+      border-style: dashed;
+      border-color: var(--border-strong);
+      cursor: not-allowed;
+    }
+
+    .range-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 14px 16px;
+    }
+    .range-field {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      padding: 12px 14px;
+      border: 1px solid var(--border);
+      border-radius: var(--radius-md);
+      background: var(--panel-2);
+    }
+    .range-field-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+    }
+    .range-field-head label {
+      font-size: var(--text-sm);
+      font-weight: 600;
+      color: var(--text);
+    }
+    .range-pct {
+      font-size: var(--text-xs);
+      font-weight: 700;
+      color: var(--accent);
+      background: var(--accent-soft);
+      border: 1px solid var(--accent-border);
+      border-radius: var(--radius-full);
+      padding: 1px 8px;
+      font-variant-numeric: tabular-nums;
+      white-space: nowrap;
+    }
+    .range-field-row {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+    .range-slider {
+      flex: 1;
+      min-width: 0;
+      accent-color: var(--accent);
+      cursor: pointer;
+    }
+    .range-num {
+      width: 82px !important;
+      flex: 0 0 82px;
+      height: 34px !important;
+      min-height: 34px !important;
+      padding: 4px 8px !important;
+      font-size: var(--text-sm) !important;
+      font-variant-numeric: tabular-nums;
+      text-align: center;
+    }
+
+    details.settings-disclosure {
+      margin-top: 14px;
+      border: 1px solid var(--border);
+      border-radius: var(--radius-md);
+      background: var(--panel-2);
+      overflow: hidden;
+    }
+    details.settings-disclosure > summary {
+      cursor: pointer;
+      padding: 11px 14px;
+      font-size: var(--text-sm);
+      font-weight: 600;
+      color: var(--text);
+      list-style: none;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      user-select: none;
+    }
+    details.settings-disclosure > summary::-webkit-details-marker {
+      display: none;
+    }
+    details.settings-disclosure > summary::after {
+      content: "";
+      width: 8px;
+      height: 8px;
+      border-right: 2px solid var(--muted);
+      border-bottom: 2px solid var(--muted);
+      transform: rotate(45deg);
+      margin-right: 4px;
+      transition: transform var(--dur-fast) var(--ease-out);
+      flex-shrink: 0;
+    }
+    details.settings-disclosure[open] > summary::after {
+      transform: rotate(-135deg);
+      margin-top: 4px;
+    }
+    details.settings-disclosure[open] > summary {
+      border-bottom: 1px solid var(--border);
+    }
+    .disclosure-body {
+      padding: 14px;
+      background: var(--panel);
+    }
+
+    .lock-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      font-size: var(--text-xs);
+      font-weight: 600;
+      color: var(--muted);
+      background: var(--surface-high);
+      padding: 1px 7px;
+      border-radius: var(--radius-full);
+      white-space: nowrap;
+    }
+
+    .settings-save-bar {
+      display: none;
+      position: sticky;
+      bottom: 16px;
+      z-index: 40;
+      margin-top: 16px;
+      padding: 12px 16px;
+      border-radius: var(--radius);
+      border: 1px solid var(--accent-border);
+      background: var(--topbar-stuck-bg);
+      backdrop-filter: blur(12px);
+      -webkit-backdrop-filter: blur(12px);
+      box-shadow: var(--modal-shadow);
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+    .settings-save-bar.is-dirty {
+      display: flex;
+    }
+    .settings-save-status {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      font-size: var(--text-sm);
+      font-weight: 600;
+      color: var(--text);
+    }
+
+    /* Codex Tactile Model & Reasoning Effort Slider Card */
+    .effort-select-native {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      margin: -1px;
+      padding: 0;
+      border: 0;
+      overflow: hidden;
+      clip-path: inset(50%);
+      white-space: nowrap;
+      pointer-events: none;
+    }
+
+    .codex-mount {
+      display: flex;
+      flex-direction: column;
+      align-items: flex-start;
+      gap: 8px;
+      width: 100%;
+    }
+
+    .codex-card {
+      width: 100%;
+      max-width: 280px;
+      border-radius: 16px;
+      padding: 12px 14px 14px;
+      background: var(--panel);
+      border: 1px solid var(--border);
+      box-shadow: var(--shadow-sm);
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+
+    .codex-main-view {
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+    .codex-card.is-picking-model .codex-main-view {
+      display: none;
+    }
+
+    .codex-model-panel {
+      display: none;
+      flex-direction: column;
+      gap: 2px;
+    }
+    .codex-card.is-picking-model .codex-model-panel {
+      display: flex;
+    }
+
+    .codex-top {
+      display: grid;
+      grid-template-columns: 28px 1fr 28px;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .codex-icon-btn {
+      width: 28px;
+      min-width: 28px;
+      height: 28px;
+      min-height: 28px;
+      padding: 0;
+      border: none;
+      border-radius: 50%;
+      background: transparent;
+      color: var(--muted);
+      box-shadow: none;
+      transition: background-color var(--dur-fast) var(--ease-out),
+                  color var(--dur-fast) var(--ease-out);
+    }
+    .codex-icon-btn:hover:not(:disabled) {
+      background: var(--panel-2);
+      color: var(--text);
+      border-color: transparent;
+    }
+    .codex-icon-btn:disabled {
+      opacity: 0.3;
+    }
+
+    .codex-effort-title {
+      text-align: center;
+      font-size: 1.0625rem;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+      line-height: 1.2;
+      color: var(--accent);
+      user-select: none;
+    }
+
+    .codex-model-row {
+      display: flex;
+      justify-content: center;
+      align-items: center;
+      min-height: 24px;
+    }
+
+    .codex-model-btn {
+      min-height: 24px;
+      padding: 1px 8px;
+      border: none;
+      border-radius: var(--radius-full);
+      background: transparent;
+      color: var(--text);
+      font-size: 0.8125rem;
+      font-weight: 600;
+      gap: 3px;
+      box-shadow: none;
+    }
+    .codex-model-btn:hover:not(:disabled) {
+      background: var(--panel-2);
+      color: var(--accent);
+      border-color: transparent;
+    }
+    .codex-model-btn svg {
+      color: var(--muted);
+      flex-shrink: 0;
+    }
+
+    .codex-model-static {
+      font-size: var(--text-xs);
+      font-weight: 600;
+      color: var(--muted);
+      text-align: center;
+    }
+
+    .codex-slider-row {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      margin-top: 8px;
+    }
+
+    .codex-track {
+      position: relative;
+      flex: 1;
+      height: 30px;
+      border-radius: 9999px;
+      background: var(--surface-high);
+      cursor: pointer;
+      touch-action: none;
+      user-select: none;
+      min-width: 120px;
+    }
+
+    .codex-track-fill {
+      position: absolute;
+      top: 0;
+      left: 0;
+      bottom: 0;
+      width: 30px;
+      border-radius: 9999px;
+      background: var(--accent);
+      pointer-events: none;
+      transition: width var(--dur-fast) var(--ease-out);
+    }
+
+    .codex-track.is-dragging .codex-track-fill,
+    .codex-track.is-dragging .codex-thumb {
+      transition: none;
+    }
+
+    .codex-track-dots {
+      position: absolute;
+      inset: 0;
+      pointer-events: none;
+    }
+
+    .codex-dot {
+      position: absolute;
+      top: 50%;
+      width: 5px;
+      height: 5px;
+      border-radius: 50%;
+      transform: translate(-50%, -50%);
+      background: rgba(21, 27, 24, 0.34);
+      pointer-events: none;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .codex-dot {
+        background: rgba(230, 239, 234, 0.32);
+      }
+    }
+    :root:has(> head > meta[name="color-scheme"][content="dark"]) .codex-dot {
+      background: rgba(230, 239, 234, 0.32);
+    }
+    .codex-dot.is-covered {
+      background: rgba(255, 255, 255, 0.58);
+    }
+
+    .codex-thumb {
+      position: absolute;
+      top: 50%;
+      left: 15px;
+      width: 34px;
+      height: 34px;
+      min-height: 34px;
+      padding: 0;
+      border-radius: 50%;
+      transform: translate(-50%, -50%);
+      background: #FFFFFF;
+      border: 1px solid rgba(21, 27, 24, 0.14);
+      box-shadow: 0 2px 8px rgba(0, 0, 0, 0.18);
+      cursor: grab;
+      touch-action: none;
+      transition: left var(--dur-fast) var(--ease-out),
+                  transform var(--dur-fast) var(--ease-out),
+                  box-shadow var(--dur-fast) var(--ease-out);
+      z-index: 2;
+    }
+    .codex-thumb:hover:not(:disabled) {
+      background: #FFFFFF;
+      border-color: var(--accent-border);
+      box-shadow: 0 3px 11px rgba(0, 0, 0, 0.22);
+    }
+    .codex-thumb:active:not(:disabled),
+    .codex-track.is-dragging .codex-thumb {
+      cursor: grabbing;
+      transform: translate(-50%, -50%) scale(1.06);
+    }
+    .codex-thumb:focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: 2px;
+    }
+    .codex-thumb:disabled {
+      opacity: 0.6;
+      cursor: not-allowed;
+    }
+
+    .codex-max-btn {
+      flex: 0 0 30px;
+      width: 30px;
+      min-width: 30px;
+      height: 30px;
+      min-height: 30px;
+      padding: 0;
+      border: none;
+      border-radius: 50%;
+      background: var(--surface-high);
+      color: var(--text);
+      box-shadow: none;
+      transition: background-color var(--dur-fast) var(--ease-out),
+                  color var(--dur-fast) var(--ease-out);
+    }
+    .codex-max-btn:hover:not(:disabled) {
+      background: var(--border-strong);
+      border-color: transparent;
+    }
+    .codex-max-btn.is-active {
+      background: var(--accent);
+      color: var(--on-accent);
+    }
+    .codex-max-btn.is-active:hover:not(:disabled) {
+      background: var(--accent-hover);
+      color: var(--on-accent);
+    }
+
+    .codex-model-header-btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: flex-start;
+      align-self: flex-start;
+      min-height: 24px;
+      padding: 2px 6px 6px;
+      border: none;
+      border-radius: var(--radius-sm);
+      background: transparent;
+      color: var(--muted);
+      font-size: var(--text-xs);
+      font-weight: 500;
+      gap: 4px;
+      box-shadow: none;
+    }
+    .codex-model-header-btn:hover:not(:disabled) {
+      background: transparent;
+      color: var(--text);
+      border-color: transparent;
+    }
+    .codex-model-list {
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+      max-height: 200px;
+      overflow-y: auto;
+      overscroll-behavior: contain;
+    }
+    .codex-model-option {
+      width: 100%;
+      min-height: 34px;
+      padding: 4px 8px;
+      border: none;
+      border-radius: var(--radius-sm);
+      background: transparent;
+      color: var(--text);
+      justify-content: space-between;
+      gap: 8px;
+      text-align: left;
+      font-size: 0.875rem;
+      font-weight: 600;
+      box-shadow: none;
+    }
+    .codex-model-option:hover:not(:disabled) {
+      background: var(--panel-2);
+      border-color: transparent;
+    }
+    .codex-model-option.is-selected {
+      background: transparent;
+      color: var(--text);
+      font-weight: 700;
+    }
+    .codex-model-option.is-selected svg {
+      color: var(--text);
+      flex-shrink: 0;
+    }
+    .codex-model-opt-label {
+      font-size: 0.875rem;
+      line-height: 1.3;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    /* Row + High-Contrast Pill Trigger + Top-Layer Popover */
+    .codex-setting-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      flex-wrap: wrap;
+      width: 100%;
+      padding: 12px 16px;
+      border: 1px solid var(--border);
+      border-radius: var(--radius-md);
+      background: var(--panel-2);
+    }
+    .codex-setting-copy {
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+      min-width: 0;
+      flex: 1 1 200px;
+    }
+    .codex-setting-title {
+      font-size: 0.9375rem;
+      font-weight: 600;
+      color: var(--text);
+      line-height: 1.35;
+    }
+    .codex-setting-desc {
+      font-size: var(--text-xs);
+      color: var(--muted);
+      line-height: 1.4;
+    }
+
+    .codex-pill-wrap {
+      position: relative;
+      display: inline-flex;
+      max-width: 100%;
+    }
+    .codex-pill-trigger {
+      min-height: 36px;
+      padding: 0 12px 0 14px;
+      border-radius: 9999px;
+      background: #FFFFFF;
+      border: 1px solid var(--border-strong);
+      color: #151B18;
+      font-size: var(--text-sm);
+      font-weight: 600;
+      gap: 6px;
+      box-shadow: var(--shadow-sm);
+      max-width: 100%;
+      transition: background-color var(--dur-fast) var(--ease-out),
+                  border-color var(--dur-fast) var(--ease-out),
+                  box-shadow var(--dur-fast) var(--ease-out);
+    }
+    .codex-pill-trigger:hover:not(:disabled) {
+      background: #F4F7F5;
+      border-color: var(--accent);
+    }
+    .codex-pill-trigger svg {
+      color: #48544E;
+      flex-shrink: 0;
+    }
+    .codex-pill-model {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      max-width: 220px;
+    }
+    .codex-pill-effort {
+      color: #53615A;
+      font-weight: 600;
+      white-space: nowrap;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .codex-pill-trigger {
+        background: #EAEFE9;
+        border-color: rgba(255, 255, 255, 0.2);
+        color: #121815;
+      }
+      :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .codex-pill-trigger:hover:not(:disabled) {
+        background: #FFFFFF;
+        border-color: var(--accent);
+      }
+      :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .codex-pill-effort {
+        color: #505E56;
+      }
+      :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .codex-pill-trigger svg {
+        color: #3A4640;
+      }
+    }
+    :root:has(> head > meta[name="color-scheme"][content="dark"]) .codex-pill-trigger {
+      background: #EAEFE9;
+      border-color: rgba(255, 255, 255, 0.2);
+      color: #121815;
+    }
+    :root:has(> head > meta[name="color-scheme"][content="dark"]) .codex-pill-trigger:hover:not(:disabled) {
+      background: #FFFFFF;
+      border-color: var(--accent);
+    }
+    :root:has(> head > meta[name="color-scheme"][content="dark"]) .codex-pill-effort {
+      color: #505E56;
+    }
+    :root:has(> head > meta[name="color-scheme"][content="dark"]) .codex-pill-trigger svg {
+      color: #3A4640;
+    }
+
+    .codex-popover {
+      position: fixed;
+      inset: auto;
+      margin: 0;
+      padding: 0;
+      border: none;
+      background: transparent;
+      z-index: 200;
+      width: min(280px, calc(100vw - 24px));
+      overflow: visible;
+      display: none;
+    }
+    .codex-popover.is-open,
+    .codex-popover:popover-open {
+      display: block;
+    }
+    .codex-popover .codex-card {
+      max-width: none;
+      box-shadow: var(--modal-shadow);
+      border-color: var(--border-strong);
+    }
+
+    .codex-custom-box {
+      margin-top: 8px;
+      padding-top: 10px;
+      border-top: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .codex-custom-label {
+      font-size: var(--text-xs);
+      font-weight: 600;
+      color: var(--muted);
+    }
+    .codex-custom-row {
+      display: flex;
+      gap: 6px;
+      align-items: center;
+    }
+    .codex-custom-row input[type="text"] {
+      flex: 1;
+      min-width: 0;
+      height: 34px;
+      min-height: 34px;
+      padding: 4px 10px;
+      font-size: var(--text-sm);
+    }
+    .codex-custom-row button {
+      min-height: 34px;
+      height: 34px;
+      padding: 0 10px;
+      flex-shrink: 0;
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      .codex-track-fill,
+      .codex-thumb,
+      .codex-max-btn,
+      .codex-icon-btn {
+        transition: none !important;
+      }
+    }
+
+    .wb-dialog-tabs {
+      display: flex;
+      gap: 6px;
+      padding: 10px 18px 0;
+      border-bottom: 1px solid var(--border);
+      flex: 0 0 auto;
+      overflow-x: auto;
+    }
+    .wb-dialog-tab {
+      position: relative;
+      background: transparent;
+      border: none;
+      border-radius: var(--radius-sm) var(--radius-sm) 0 0;
+      color: var(--muted);
+      min-height: 38px;
+      padding: 0 12px;
+      font-size: var(--text-sm);
+      font-weight: 600;
+    }
+    .wb-dialog-tab.active {
+      color: var(--accent);
+    }
+    .wb-dialog-tab.active::after {
+      content: "";
+      position: absolute;
+      inset: auto 4px 0;
+      border-bottom: 2px solid var(--accent);
+    }
+    .wb-dialog-pane {
+      display: none;
+    }
+    .wb-dialog-pane.active {
+      display: block;
+    }
+    .wb-dialog-footer {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 12px;
+      flex-wrap: wrap;
+      padding: 12px 18px;
+      border-top: 1px solid var(--border);
+      background: var(--panel-2);
+      flex: 0 0 auto;
+    }
+
+    .th-subpane[hidden] {
+      display: none !important;
+    }
+
+    .member-th-row-compact {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      padding: 10px 12px;
+    }
+    .member-th-row-compact .member-th-head {
+      margin-bottom: 0;
+    }
+    .member-th-row-compact .member-th-grid {
+      grid-template-columns: repeat(6, minmax(0, 1fr));
+      gap: 8px;
+    }
+    .member-th-row-compact .member-th-field input {
+      height: 34px;
+      min-height: 34px;
+      padding: 4px 8px;
+      font-size: var(--text-xs);
+    }
+
+    .mem-add-grid-clean {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 10px;
+      align-items: end;
+    }
+
+    @media (max-width: 920px) {
+      .topbar-inner .actions .btn-label,
+      .topbar-inner .actions .runtime-trigger .chevron {
+        display: none;
+      }
+      .topbar-inner .actions button {
+        width: 40px;
+        min-width: 40px;
+        padding: 0;
+      }
+      .topbar-inner .actions .runtime-trigger #dot-runtime {
+        position: absolute;
+        top: 5px;
+        right: 5px;
+        width: 7px;
+        height: 7px;
+        margin: 0;
+      }
+      .field-grid,
+      .range-grid,
+      .mem-add-grid-clean {
+        grid-template-columns: 1fr;
+      }
+      .member-th-row-compact .member-th-grid {
+        grid-template-columns: repeat(3, minmax(0, 1fr));
+      }
+    }
+
     @media (max-width: 900px) {
+      .settings-layout {
+        grid-template-columns: 1fr;
+      }
+      .settings-search {
+        flex: 1 0 100%;
+        margin-bottom: 4px;
+      }
+      .anchor-group-label {
+        display: none;
+      }
       .anchor-layout {
         grid-template-columns: 1fr;
         gap: 12px;
@@ -2466,7 +3443,7 @@
             <div class="popover-rows">
               <div class="popover-row">
                 <span class="popover-label">主生成引擎</span>
-                <span class="popover-val"><span id="dot-backend" class="dot ok"></span><span id="txt-model">agy: gemini-helium-low</span></span>
+                <span class="popover-val"><span id="dot-backend" class="dot ok"></span><span id="txt-model">Antigravity CLI: gemini-helium-low</span></span>
               </div>
               <div class="popover-row">
                 <span class="popover-label">Decision 判定</span>
@@ -2477,7 +3454,7 @@
                 <span class="popover-val" id="badge-auth"><span id="dot-auth" class="dot ok"></span><span id="txt-auth">本地直连</span></span>
               </div>
               <div class="popover-row">
-                <span class="popover-label">AGY 热挂载</span>
+                <span class="popover-label">Antigravity CLI 热挂载</span>
                 <span class="popover-val" id="pop-hotmount">-</span>
               </div>
               <div class="popover-row">
@@ -2569,9 +3546,7 @@
       <button type="button" class="tab" role="tab" id="nav-stats" aria-selected="false" data-tab="stats">统计</button>
       <button type="button" class="tab" role="tab" id="nav-logs" aria-selected="false" data-tab="logs">实时日志</button>
       <button type="button" class="tab" role="tab" id="nav-memory" aria-selected="false" data-tab="memory">记忆与人设</button>
-      <button type="button" class="tab" role="tab" id="nav-engine" aria-selected="false" data-tab="engine">引擎与策略</button>
-      <button type="button" class="tab" role="tab" id="nav-thresholds" aria-selected="false" data-tab="thresholds">阈值设置</button>
-      <button type="button" class="tab" role="tab" id="nav-system" aria-selected="false" data-tab="system">系统与安全</button>
+      <button type="button" class="tab" role="tab" id="nav-settings" aria-selected="false" data-tab="settings">设置</button>
     </div>
 
     <!-- Tab 1: Overview -->
@@ -2584,9 +3559,9 @@
           </div>
           <div class="actions">
             <select id="backend-select" aria-label="选择主生成引擎" style="width:auto;">
-              <option value="agy">agy (Gemini Helium Low)</option>
+              <option value="agy">Antigravity CLI (Gemini Helium Low)</option>
               <option value="aistudio">AI Studio API (Interactions)</option>
-              <option value="dsh">dsh-tui 替班 (DeepSeek)</option>
+              <option value="dsh">DeepSeek Harness</option>
             </select>
             <button type="button" id="btn-switch-backend">切换主引擎</button>
             <button type="button" id="btn-refresh-usage">刷新额度</button>
@@ -2618,9 +3593,15 @@
         <div id="wb-errors-list"></div>
       </div>
 
-      <div class="wb-top-bar">
-        <button type="button" class="compact" id="btn-wb-refresh">刷新工作台状态</button>
-        <button type="button" class="primary compact" id="btn-wb-open-settings">工作台参数、护栏与外部提醒推送</button>
+      <div class="section-bar">
+        <div>
+          <h2 class="sheet-title">工作台</h2>
+          <div class="subtext">审批私聊任务授权、监控沙箱命令执行轨迹与管理 6 小时独立隔离工作区</div>
+        </div>
+        <div class="actions">
+          <button type="button" class="compact" id="btn-wb-refresh">刷新状态</button>
+          <button type="button" class="primary compact" id="btn-wb-open-settings">工作台设置</button>
+        </div>
       </div>
 
       <div class="wb-grid">
@@ -2717,151 +3698,220 @@
       <dialog id="wb-settings-dialog" class="wb-trace-dialog wb-settings-dialog" closedby="any" aria-labelledby="wb-settings-dialog-title">
         <div class="wb-trace-dialog-header">
           <div>
-            <h1 id="wb-settings-dialog-title" class="wb-trace-dialog-title">工作台参数、护栏与外部提醒推送</h1>
-            <div class="subtext" style="margin-top:4px;">控制 gemini-decision-2 触发阈值、私聊附件合并等待、硬资源上限、外网策略及可选 Telegram / 方糖推送</div>
+            <h1 id="wb-settings-dialog-title" class="wb-trace-dialog-title">工作台设置</h1>
+            <div class="subtext" style="margin-top:4px;">管理触发阈值、沙箱资源护栏、受控外网策略及外部提醒推送</div>
           </div>
           <div class="actions">
-            <button type="button" class="compact" id="btn-wb-test-notify">测试外推通知</button>
-            <button type="button" class="primary compact" id="btn-wb-save-settings">保存工作台设置</button>
             <button type="button" class="compact" id="btn-wb-settings-close" autofocus>关闭</button>
           </div>
         </div>
-        <div class="wb-trace-dialog-body">
-          <div class="form-grid" id="wb-settings-form">
-            <div class="check-row">
-              <input id="wb-cfg-enabled" type="checkbox" />
-              <label for="wb-cfg-enabled">启用私聊工作台能力</label>
+        <div class="wb-dialog-tabs" role="tablist" aria-label="工作台设置分类">
+          <button type="button" class="wb-dialog-tab active" role="tab" aria-selected="true" data-wb-cfg-tab="basic">基础与触发</button>
+          <button type="button" class="wb-dialog-tab" role="tab" aria-selected="false" data-wb-cfg-tab="guard">资源护栏与外网</button>
+          <button type="button" class="wb-dialog-tab" role="tab" aria-selected="false" data-wb-cfg-tab="notify">私聊开关与推送</button>
+        </div>
+        <div class="wb-trace-dialog-body" id="wb-settings-form">
+          <div class="wb-dialog-pane active" data-wb-cfg-pane="basic">
+            <div class="toggle-list">
+              <label class="toggle-row" for="wb-cfg-enabled">
+                <span class="toggle-copy">
+                  <span class="toggle-title">启用私聊工作台能力</span>
+                  <span class="toggle-desc">允许私聊触发文档排版、写稿与沙箱执行任务识别</span>
+                </span>
+                <input id="wb-cfg-enabled" class="toggle-switch" type="checkbox" />
+              </label>
+              <label class="toggle-row" for="wb-cfg-admin-auto">
+                <span class="toggle-copy">
+                  <span class="toggle-title">管理员私聊免审直通</span>
+                  <span class="toggle-desc">默认关闭；开启将跳过 Passkey 二次验证，且强制断网 (allowNetwork=false)</span>
+                </span>
+                <input id="wb-cfg-admin-auto" class="toggle-switch" type="checkbox" />
+              </label>
             </div>
-            <div class="check-row">
-              <input id="wb-cfg-admin-auto" type="checkbox" />
-              <label for="wb-cfg-admin-auto">管理员私聊免审直通（默认关闭；开启将绕过 Passkey，且强制断网 allowNetwork=false）</label>
+            <div class="range-grid">
+              <div class="range-field">
+                <div class="range-field-head">
+                  <label for="wb-cfg-detect-th">任务识别阈值</label>
+                  <span class="range-pct" data-pct-for="wb-cfg-detect-th">65%</span>
+                </div>
+                <div class="range-field-row">
+                  <input class="range-slider" type="range" min="0.05" max="0.99" step="0.01" data-range-for="wb-cfg-detect-th" aria-label="任务识别阈值滑块" />
+                  <input id="wb-cfg-detect-th" class="range-num" type="number" step="0.01" min="0.05" max="0.99" />
+                </div>
+              </div>
+              <div class="range-field">
+                <div class="range-field-head">
+                  <label for="wb-cfg-net-th">外网建议阈值</label>
+                  <span class="range-pct" data-pct-for="wb-cfg-net-th">60%</span>
+                </div>
+                <div class="range-field-row">
+                  <input class="range-slider" type="range" min="0.05" max="0.99" step="0.01" data-range-for="wb-cfg-net-th" aria-label="外网建议阈值滑块" />
+                  <input id="wb-cfg-net-th" class="range-num" type="number" step="0.01" min="0.05" max="0.99" />
+                </div>
+              </div>
             </div>
-            <div>
-              <div class="subtext">Decision-2 识别阈值 (0.05~0.99)</div>
-              <input id="wb-cfg-detect-th" type="number" step="0.01" min="0.05" max="0.99" />
-            </div>
-            <div>
-              <div class="subtext">Decision-2 外网建议阈值 (0.05~0.99)</div>
-              <input id="wb-cfg-net-th" type="number" step="0.01" min="0.05" max="0.99" />
-            </div>
-            <div>
-              <div class="subtext">私聊附件合并等待（毫秒，默认 3000）</div>
-              <input id="wb-cfg-attach-debounce" type="number" step="500" min="0" max="30000" />
-            </div>
-            <div>
-              <div class="subtext">审批预填默认模型</div>
-              <select id="wb-cfg-default-model"></select>
-            </div>
-            <div>
-              <div class="subtext">审批预填默认思考强度</div>
-              <select id="wb-cfg-default-effort">
-                <option value="low">low</option>
-                <option value="medium">medium</option>
-                <option value="high">high</option>
-                <option value="xhigh">xhigh</option>
-                <option value="max">max</option>
-              </select>
-            </div>
-            <div>
-              <div class="subtext">预填临时提升时长（分钟）</div>
-              <input id="wb-cfg-default-min" type="number" min="1" max="1440" />
-            </div>
-            <div>
-              <div class="subtext">预填硬性轮数上限</div>
-              <input id="wb-cfg-default-turns" type="number" min="1" max="50" />
-            </div>
-            <div>
-              <div class="subtext">待审申请过期时间（分钟）</div>
-              <input id="wb-cfg-pending-exp" type="number" min="1" max="240" />
-            </div>
-            <div>
-              <div class="subtext">沙箱滑动保留时长（小时，默认 6）</div>
-              <input id="wb-cfg-retention-h" type="number" step="0.5" min="0.5" max="72" />
-            </div>
-            <div>
-              <div class="subtext">忙碌到期后宽限续期（分钟）</div>
-              <input id="wb-cfg-grace-min" type="number" min="5" max="240" />
-            </div>
-            <div>
-              <div class="subtext">单轮任务超时（秒，默认 300）</div>
-              <input id="wb-cfg-turn-timeout" type="number" min="30" max="1200" />
-            </div>
-            <div>
-              <div class="subtext">单条沙箱命令超时（秒，默认 60）</div>
-              <input id="wb-cfg-cmd-timeout" type="number" min="5" max="300" />
-            </div>
-            <div>
-              <div class="subtext">沙箱内存硬上限（MB，默认 1024）</div>
-              <input id="wb-cfg-max-mem" type="number" min="128" max="4096" />
-            </div>
-            <div>
-              <div class="subtext">沙箱最大进程数（默认 64）</div>
-              <input id="wb-cfg-max-procs" type="number" min="8" max="256" />
-            </div>
-            <div>
-              <div class="subtext">单文件上限（MB，默认 50）</div>
-              <input id="wb-cfg-max-file" type="number" min="1" max="200" />
-            </div>
-            <div>
-              <div class="subtext">单私聊沙箱总容量上限（MB，默认 300）</div>
-              <input id="wb-cfg-max-sb" type="number" min="32" max="2048" />
-            </div>
-            <div>
-              <div class="subtext">受控外网放行模式</div>
-              <select id="wb-cfg-net-mode">
-                <option value="public_only">拦截一切内网/回环，放行公网 80/443</option>
-                <option value="allowlist">严格公网域名白名单模式</option>
-              </select>
-            </div>
-            <div style="grid-column:1 / -1;">
-              <div class="subtext">严格白名单域名（每行一个，如 pypi.org / files.pythonhosted.org）</div>
-              <textarea id="wb-cfg-domains" rows="3" placeholder="pypi.org&#10;files.pythonhosted.org"></textarea>
-            </div>
-            <div style="grid-column:1 / -1;">
-              <div class="subtext" style="margin-bottom:6px;">按私聊单独开关「允许触发工作台」</div>
-              <div id="wb-cfg-chat-toggles" style="display:flex;gap:12px;flex-wrap:wrap;"></div>
+            <div class="field-grid">
+              <div class="field field-span-2" id="wb-cfg-codex-mount">
+                <label class="field-label sr-only" for="wb-cfg-default-model">审批预填默认模型与思考强度</label>
+                <select id="wb-cfg-default-model"></select>
+                <select id="wb-cfg-default-effort">
+                  <option value="low">low</option>
+                  <option value="medium">medium</option>
+                  <option value="high">high</option>
+                  <option value="xhigh">xhigh</option>
+                  <option value="max">max</option>
+                </select>
+              </div>
+              <div class="field">
+                <label class="field-label" for="wb-cfg-default-min">预填临时提升时长（分钟）</label>
+                <input id="wb-cfg-default-min" type="number" min="1" max="1440" />
+              </div>
+              <div class="field">
+                <label class="field-label" for="wb-cfg-default-turns">预填硬性轮数上限</label>
+                <input id="wb-cfg-default-turns" type="number" min="1" max="50" />
+              </div>
+              <div class="field">
+                <label class="field-label" for="wb-cfg-pending-exp">待审申请过期时间（分钟）</label>
+                <input id="wb-cfg-pending-exp" type="number" min="1" max="240" />
+              </div>
+              <div class="field">
+                <label class="field-label" for="wb-cfg-attach-debounce">私聊附件合并等待（毫秒）</label>
+                <input id="wb-cfg-attach-debounce" type="number" step="500" min="0" max="30000" />
+              </div>
             </div>
           </div>
 
-          <hr style="border:none;border-top:1px solid var(--border);margin:16px 0;" />
-          <h3 class="card-title" style="margin-bottom:10px;">外部授权提醒推送（可选，仅提醒，审批仍强制在控制台完成）</h3>
-          <div class="form-grid">
-            <div class="check-row">
-              <input id="wb-notify-browser" type="checkbox" />
-              <label for="wb-notify-browser">开启浏览器桌面通知</label>
+          <div class="wb-dialog-pane" data-wb-cfg-pane="guard">
+            <div class="field-grid">
+              <div class="field">
+                <label class="field-label" for="wb-cfg-retention-h">沙箱滑动保留时长（小时）</label>
+                <input id="wb-cfg-retention-h" type="number" step="0.5" min="0.5" max="72" />
+              </div>
+              <div class="field">
+                <label class="field-label" for="wb-cfg-grace-min">忙碌到期后宽限续期（分钟）</label>
+                <input id="wb-cfg-grace-min" type="number" min="5" max="240" />
+              </div>
+              <div class="field">
+                <label class="field-label" for="wb-cfg-turn-timeout">单轮任务超时（秒）</label>
+                <input id="wb-cfg-turn-timeout" type="number" min="30" max="1200" />
+              </div>
+              <div class="field">
+                <label class="field-label" for="wb-cfg-cmd-timeout">单条命令超时（秒）</label>
+                <input id="wb-cfg-cmd-timeout" type="number" min="5" max="300" />
+              </div>
+              <div class="field">
+                <label class="field-label" for="wb-cfg-max-mem">沙箱内存上限（MB）</label>
+                <input id="wb-cfg-max-mem" type="number" min="128" max="4096" />
+              </div>
+              <div class="field">
+                <label class="field-label" for="wb-cfg-max-procs">沙箱最大进程数</label>
+                <input id="wb-cfg-max-procs" type="number" min="8" max="256" />
+              </div>
+              <div class="field">
+                <label class="field-label" for="wb-cfg-max-file">单文件上限（MB）</label>
+                <input id="wb-cfg-max-file" type="number" min="1" max="200" />
+              </div>
+              <div class="field">
+                <label class="field-label" for="wb-cfg-max-sb">单私聊沙箱总容量上限（MB）</label>
+                <input id="wb-cfg-max-sb" type="number" min="32" max="2048" />
+              </div>
+              <div class="field field-span-2">
+                <label class="field-label" for="wb-cfg-net-mode">受控外网放行模式</label>
+                <select id="wb-cfg-net-mode">
+                  <option value="public_only">拦截一切内网/回环，放行公网 80/443</option>
+                  <option value="allowlist">严格公网域名白名单模式</option>
+                </select>
+              </div>
+              <div class="field field-span-2">
+                <label class="field-label" for="wb-cfg-domains">严格白名单域名（每行一个）</label>
+                <textarea id="wb-cfg-domains" rows="3" placeholder="pypi.org&#10;files.pythonhosted.org"></textarea>
+              </div>
             </div>
-            <div class="check-row">
-              <input id="wb-notify-sound" type="checkbox" />
-              <label for="wb-notify-sound">开启控制台提示音</label>
+          </div>
+
+          <div class="wb-dialog-pane" data-wb-cfg-pane="notify">
+            <div class="settings-group">
+              <div class="settings-group-head">
+                <div>
+                  <h3 class="settings-group-title">按私聊开关「允许触发工作台」</h3>
+                  <p class="settings-group-desc">关闭后该私聊仅进行普通聊天，不会进入工作台审批队列</p>
+                </div>
+              </div>
+              <div id="wb-cfg-chat-toggles" style="display:flex;gap:10px;flex-wrap:wrap;"></div>
             </div>
-            <div>
-              <div class="subtext">控制台公网链接（附加在外推提醒中，可留空自动推导）</div>
-              <input id="wb-notify-url" type="text" placeholder="https://hakimi.laobanzhang.de5.net:8443" />
+
+            <div class="settings-group">
+              <div class="settings-group-head">
+                <div>
+                  <h3 class="settings-group-title">本地与外部授权提醒</h3>
+                  <p class="settings-group-desc">外部推送仅发送提醒通知，审批仍强制在本控制台完成 Passkey 验证</p>
+                </div>
+              </div>
+              <div class="toggle-list">
+                <label class="toggle-row" for="wb-notify-browser">
+                  <span class="toggle-copy">
+                    <span class="toggle-title">浏览器桌面通知</span>
+                  </span>
+                  <input id="wb-notify-browser" class="toggle-switch" type="checkbox" />
+                </label>
+                <label class="toggle-row" for="wb-notify-sound">
+                  <span class="toggle-copy">
+                    <span class="toggle-title">控制台提示音</span>
+                  </span>
+                  <input id="wb-notify-sound" class="toggle-switch" type="checkbox" />
+                </label>
+              </div>
+              <div class="field-grid">
+                <div class="field field-span-2">
+                  <label class="field-label" for="wb-notify-url">控制台公网链接</label>
+                  <input id="wb-notify-url" type="text" placeholder="留空自动推导，如 https://hakimi.laobanzhang.de5.net:8444" />
+                </div>
+              </div>
+
+              <div class="toggle-list" style="margin-top:14px;">
+                <label class="toggle-row" for="wb-notify-tg-enabled">
+                  <span class="toggle-copy">
+                    <span class="toggle-title">启用 Telegram 机器人推送</span>
+                  </span>
+                  <input id="wb-notify-tg-enabled" class="toggle-switch" type="checkbox" />
+                </label>
+              </div>
+              <div class="field-grid">
+                <div class="field">
+                  <label class="field-label" for="wb-notify-tg-token">Telegram Bot Token</label>
+                  <input id="wb-notify-tg-token" type="password" placeholder="留空保持已配置密钥" autocomplete="off" />
+                </div>
+                <div class="field">
+                  <label class="field-label" for="wb-notify-tg-chat">Telegram Chat ID</label>
+                  <input id="wb-notify-tg-chat" type="text" placeholder="例如 123456789" />
+                </div>
+                <div class="field field-span-2">
+                  <label class="field-label" for="wb-notify-tg-proxy">Telegram 代理地址</label>
+                  <input id="wb-notify-tg-proxy" type="text" placeholder="留空继承系统代理，如 http://127.0.0.1:7890" />
+                </div>
+              </div>
+
+              <div class="toggle-list" style="margin-top:14px;">
+                <label class="toggle-row" for="wb-notify-sc-enabled">
+                  <span class="toggle-copy">
+                    <span class="toggle-title">启用方糖（Server酱）推送</span>
+                  </span>
+                  <input id="wb-notify-sc-enabled" class="toggle-switch" type="checkbox" />
+                </label>
+              </div>
+              <div class="field-grid">
+                <div class="field field-span-2">
+                  <label class="field-label" for="wb-notify-sc-key">方糖 SendKey</label>
+                  <input id="wb-notify-sc-key" type="password" placeholder="留空保持已配置密钥" autocomplete="off" />
+                </div>
+              </div>
             </div>
-            <div class="check-row">
-              <input id="wb-notify-tg-enabled" type="checkbox" />
-              <label for="wb-notify-tg-enabled">启用 Telegram 机器人推送</label>
-            </div>
-            <div>
-              <div class="subtext">Telegram Bot Token（留空保持已配置密钥）</div>
-              <input id="wb-notify-tg-token" type="password" placeholder="123456:ABC-..." autocomplete="off" />
-            </div>
-            <div>
-              <div class="subtext">Telegram Chat ID</div>
-              <input id="wb-notify-tg-chat" type="text" placeholder="例如 123456789" />
-            </div>
-            <div>
-              <div class="subtext">Telegram 代理地址（可留空继承系统代理）</div>
-              <input id="wb-notify-tg-proxy" type="text" placeholder="http://127.0.0.1:7890" />
-            </div>
-            <div class="check-row">
-              <input id="wb-notify-sc-enabled" type="checkbox" />
-              <label for="wb-notify-sc-enabled">启用方糖（Server酱）推送</label>
-            </div>
-            <div>
-              <div class="subtext">方糖 SendKey（留空保持已配置密钥）</div>
-              <input id="wb-notify-sc-key" type="password" placeholder="SCT..." autocomplete="off" />
-            </div>
+          </div>
+        </div>
+        <div class="wb-dialog-footer">
+          <button type="button" class="compact" id="btn-wb-test-notify">测试外推通知</button>
+          <div class="actions">
+            <button type="button" class="primary compact" id="btn-wb-save-settings">保存工作台设置</button>
           </div>
         </div>
       </dialog>
@@ -2966,806 +4016,1334 @@
       </div>
     </section>
 
-    <!-- Tab 3: Memory & Persona (sticky left anchor nav + right form stream) -->
+    <!-- Tab: Memory & Persona -->
     <section id="tab-memory" class="tab-pane" role="tabpanel" aria-labelledby="nav-memory">
-      <div class="anchor-layout">
+      <div class="anchor-layout settings-layout">
         <nav class="anchor-nav" aria-label="记忆与人设目录">
-          <div class="anchor-nav-title">目录导航</div>
-          <button type="button" class="anchor-link active" aria-current="page" data-anchor-target="sec-mem-diary">diary.md 记忆库</button>
-          <button type="button" class="anchor-link" data-anchor-target="sec-mem-params">记忆参数</button>
-          <button type="button" class="anchor-link" data-anchor-target="sec-mem-persona">人设系统提示词</button>
+          <div class="anchor-nav-title">记忆与人设</div>
+          <button type="button" class="anchor-link active" aria-current="page" data-anchor-target="sec-mem-diary">记忆 Wiki</button>
+          <button type="button" class="anchor-link" data-anchor-target="sec-mem-persona">人设提示词</button>
           <div class="anchor-nav-action">
-            <button type="button" class="primary btn-save-all-visual" style="width:100%;">保存全部设置</button>
+            <button type="button" class="compact" style="width:100%;" data-switch-tab="settings" data-anchor-target="sec-mem-params">记忆策略与阈值 ↗</button>
           </div>
         </nav>
         <div class="anchor-content">
           <div id="sec-mem-diary" class="anchor-section">
             <div class="sheet">
-        <div class="sheet-header">
-          <div>
-            <h2 class="sheet-title">分层记忆 Wiki 管理 (index / people / topics / recent)</h2>
-            <div class="subtext" id="mem-status-banner">本地路径: data/memory/... | Markdown 为唯一真相源，支持混合语义检索与夜间 Dreaming</div>
-          </div>
-          <div class="actions">
-            <button type="button" id="btn-mem-dream-now" data-action="run-dreaming-now">立即做梦 (Dreaming)</button>
-            <button type="button" data-action="load-memory-scopes">刷新记忆库</button>
-            <button type="button" id="btn-mem-toggle" class="primary" data-action="toggle-memory-global">启用长期记忆</button>
-          </div>
-        </div>
-        <div style="display:flex;gap:12px;align-items:center;flex-wrap:wrap;margin-bottom:12px;">
-          <select id="mem-scope-select" aria-label="选择记忆作用域" style="max-width:340px;" data-action="change-memory-scope"></select>
-          <span class="subtext mono" id="mem-file-path"></span>
-        </div>
-        <div id="mem-wiki-tabs" style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:14px;">
-          <button type="button" class="compact primary" data-action="switch-mem-wiki-tab" data-wiki-tab="index">总览索引 (index.md)</button>
-          <button type="button" class="compact" data-action="switch-mem-wiki-tab" data-wiki-tab="person">人物档案 (people)</button>
-          <button type="button" class="compact" data-action="switch-mem-wiki-tab" data-wiki-tab="topic">话题背景 (topics)</button>
-          <button type="button" class="compact" data-action="switch-mem-wiki-tab" data-wiki-tab="recent">近期动态 (recent)</button>
-          <button type="button" class="compact" data-action="switch-mem-wiki-tab" data-wiki-tab="dreaming">做梦记录与回滚 (Dreaming)</button>
-        </div>
-        <div id="mem-wiki-page-chips" style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:12px;"></div>
-        <div class="mem-add-grid">
-          <input id="mem-add-content" type="text" aria-label="长期记忆正文" placeholder="手动新增一条长期记忆内容..." />
-          <input id="mem-add-subject" type="text" aria-label="相关人名" placeholder="相关人名（可选）" />
-          <input id="mem-add-tags" type="text" aria-label="标签" placeholder="标签，逗号分隔" />
-          <select id="mem-add-weight" aria-label="记忆权重">
-            <option value="5">权重 5</option>
-            <option value="4">权重 4</option>
-            <option value="3" selected>权重 3</option>
-            <option value="2">权重 2</option>
-            <option value="1">权重 1</option>
-          </select>
-          <select id="mem-add-tier" aria-label="记忆层级">
-            <option value="long_term" selected>长期记忆</option>
-            <option value="secondary">二级记忆</option>
-          </select>
-          <button type="button" class="primary" data-action="add-memory-entry">添加条目</button>
-        </div>
-        <div id="mem-pending-wrap" style="margin-bottom:18px;padding:12px 14px;border:1px solid var(--border);border-radius:10px;background:var(--surface-2, transparent);">
-          <div class="sheet-header" style="margin-bottom:10px;">
-            <div>
-              <strong id="mem-approval-title" style="font-size:var(--text-sm);">待审记忆候选队列（审批：开）</strong>
-              <div class="subtext" id="mem-approval-subtext">自动提炼结果需管理员确认后才写入 Wiki；全局记忆与疑似指令风险永远硬拦截</div>
-            </div>
-            <div class="actions">
-              <button type="button" id="btn-mem-approval-toggle" class="compact primary" data-action="toggle-memory-approval">审批：开</button>
-              <button type="button" class="compact" data-action="load-pending-memories">刷新待审</button>
-              <button type="button" class="danger compact" data-action="revoke-scope-memories">批量撤销当前会话记忆</button>
-            </div>
-          </div>
-          <div id="mem-pending-list"></div>
-        </div>
-        <div id="mem-dreaming-panel" hidden style="margin-bottom:18px;"></div>
-        <div id="mem-entries-list" style="margin-bottom:18px;"></div>
-        <div id="mem-raw-wrap" style="border-top:1px solid var(--border);padding-top:14px;">
-          <div class="sheet-header" style="margin-bottom:10px;">
-            <div class="subtext" id="mem-raw-title">原始 Markdown 页面编辑（可直接修改并保存）</div>
-            <button type="button" class="primary compact" data-action="save-raw-diary">保存当前页面</button>
-          </div>
-          <textarea id="mem-raw-editor" rows="12" aria-label="Markdown 页面编辑器"></textarea>
-        </div>
-      </div>
-          </div>
-          <div id="sec-mem-params" class="anchor-section" hidden>
-            <div class="card" >
-          <div class="card-header">
-            <div>
-              <h3 class="card-title">长期记忆开关与提炼引擎 (memory / diary.md)</h3>
-              <div class="subtext">双档记忆阈值、扫描间隔、有效期与容量上限已集中迁移至「阈值设置」标签页</div>
-            </div>
-            <div class="actions">
-              <button type="button" data-switch-tab="thresholds" data-anchor-target="sec-th-memory">前往记忆阈值</button>
-              <button class="primary" data-save-visual-msg="长期记忆参数已保存并热重载">保存记忆配置</button>
-            </div>
-          </div>
-          <div class="form-grid">
-            <div class="check-row"><input id="mem-enabled" type="checkbox" /><label for="mem-enabled">启用长期记忆功能总开关 (memory.enabled)</label></div>
-            <div class="check-row"><input id="mem-daily-organize" type="checkbox" /><label for="mem-daily-organize">启用每日离线 Dreaming 睡眠巩固 (dreamingEnabled)</label></div>
-            <div class="check-row"><input id="mem-require-approval" type="checkbox" /><label for="mem-require-approval">在线提取需要管理员审批 (requireApprovalForAutoExtract，私聊与群聊统一跟随；疑似指令与 global 永远强制拦截)</label></div>
-            <div class="check-row"><input id="mem-allow-group-auto" type="checkbox" /><label for="mem-allow-group-auto">群聊保留兼容标记 (allowGroupAutoMemory)</label></div>
-            <div class="check-row"><input id="mem-embedding-enabled" type="checkbox" /><label for="mem-embedding-enabled">启用 Gemini Embedding 语义混合检索 (embeddingEnabled，失败自动降级到词法+实体直查)</label></div>
-            <div class="check-row"><input id="mem-allow-cross-group" type="checkbox" /><label for="mem-allow-cross-group">私聊允许单向只读穿透参考好友的群档案 (allowDirectCrossGroupRead；群聊永远禁止穿透)</label></div>
-            <div>
-              <div class="subtext" style="margin-bottom:4px;">在线提炼引擎 (autoExtractProvider)</div>
-              <select id="mem-provider">
-                <option value="aistudio_first">优先 AI Studio 快速提炼（未配置回退 AGY 副槽位）</option>
-                <option value="agy_only">仅使用 AGY 副槽位提炼</option>
-              </select>
-            </div>
-            <div>
-              <div class="subtext" style="margin-bottom:4px;">私聊短静默聚合触发秒数 (directIdleExtractSeconds)</div>
-              <input id="mem-direct-idle-sec" type="number" min="15" max="600" placeholder="75" />
-            </div>
-            <div>
-              <div class="subtext" style="margin-bottom:4px;">Dreaming 执行引擎 (dreamingProvider)</div>
-              <select id="mem-dream-provider">
-                <option value="aistudio">AI Studio API（推荐，低延迟低成本）</option>
-                <option value="agy">AGY 副槽位（可指定模型与思考强度）</option>
-              </select>
-            </div>
-            <div style="display:flex;gap:8px;">
-              <div style="flex:1;">
-                <div class="subtext" style="margin-bottom:4px;">每日做梦时间 · 时 (0~23)</div>
-                <input id="mem-dream-hour" type="number" min="0" max="23" placeholder="4" />
+              <div class="sheet-header">
+                <div>
+                  <h2 class="sheet-title">记忆 Wiki 管理</h2>
+                  <div class="subtext" id="mem-status-banner">本地路径: data/memory/... | Markdown 为唯一真相源，支持混合语义检索与夜间 Dreaming</div>
+                </div>
+                <div class="actions">
+                  <button type="button" class="compact" id="btn-mem-dream-now" data-action="run-dreaming-now">立即做梦 (Dreaming)</button>
+                  <button type="button" class="compact" data-action="load-memory-scopes">刷新</button>
+                  <button type="button" class="compact primary" id="btn-mem-toggle" data-action="toggle-memory-global">启用长期记忆</button>
+                </div>
               </div>
-              <div style="flex:1;">
-                <div class="subtext" style="margin-bottom:4px;">分 (0~59)</div>
-                <input id="mem-dream-minute" type="number" min="0" max="59" placeholder="0" />
+
+              <div style="display:flex;gap:12px;align-items:center;flex-wrap:wrap;margin-bottom:12px;">
+                <select id="mem-scope-select" aria-label="选择记忆作用域" style="max-width:340px;" data-action="change-memory-scope"></select>
+                <span class="subtext mono" id="mem-file-path"></span>
               </div>
-            </div>
-            <div>
-              <div class="subtext" style="margin-bottom:4px;">Dreaming 覆写模型 (留空跟随引擎默认)</div>
-              <input id="mem-dream-model" type="text" placeholder="如 gemini-4-hydrogen / gemini-helium-low" />
-            </div>
-            <div>
-              <div class="subtext" style="margin-bottom:4px;">Dreaming 思考强度覆写</div>
-              <select id="mem-dream-effort">
-                <option value="">跟随默认</option>
-                <option value="minimal">minimal</option>
-                <option value="low">low</option>
-                <option value="medium">medium</option>
-                <option value="high">high</option>
-              </select>
+
+              <div id="mem-pending-wrap" style="margin-bottom:16px;padding:12px 14px;border:1px solid var(--border);border-radius:var(--radius-md);background:var(--panel-2);">
+                <div class="sheet-header" style="margin-bottom:10px;">
+                  <div>
+                    <strong id="mem-approval-title" style="font-size:var(--text-sm);">待审记忆候选队列（审批：开）</strong>
+                    <div class="subtext" id="mem-approval-subtext">自动提炼结果需管理员确认后才写入 Wiki；全局记忆与疑似指令风险永远硬拦截</div>
+                  </div>
+                  <div class="actions">
+                    <button type="button" id="btn-mem-approval-toggle" class="compact primary" data-action="toggle-memory-approval">审批：开</button>
+                    <button type="button" class="compact" data-action="load-pending-memories">刷新待审</button>
+                    <button type="button" class="danger compact" data-action="revoke-scope-memories">批量撤销</button>
+                  </div>
+                </div>
+                <div id="mem-pending-list"></div>
+              </div>
+
+              <div id="mem-wiki-tabs" style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:12px;">
+                <button type="button" class="compact primary" data-action="switch-mem-wiki-tab" data-wiki-tab="index">总览索引</button>
+                <button type="button" class="compact" data-action="switch-mem-wiki-tab" data-wiki-tab="person">人物档案</button>
+                <button type="button" class="compact" data-action="switch-mem-wiki-tab" data-wiki-tab="topic">话题背景</button>
+                <button type="button" class="compact" data-action="switch-mem-wiki-tab" data-wiki-tab="recent">近期动态</button>
+                <button type="button" class="compact" data-action="switch-mem-wiki-tab" data-wiki-tab="dreaming">做梦记录与回滚</button>
+              </div>
+              <div id="mem-wiki-page-chips" style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:12px;"></div>
+
+              <div id="mem-dreaming-panel" hidden style="margin-bottom:16px;"></div>
+              <div id="mem-entries-list" style="margin-bottom:16px;"></div>
+
+              <details class="settings-disclosure">
+                <summary>手动新增一条记忆</summary>
+                <div class="disclosure-body">
+                  <div class="mem-add-grid-clean">
+                    <div class="field field-span-2">
+                      <label class="field-label" for="mem-add-content">记忆正文</label>
+                      <input id="mem-add-content" type="text" placeholder="手动新增一条长期或近期记忆内容..." />
+                    </div>
+                    <div class="field">
+                      <label class="field-label" for="mem-add-subject">相关人名（可选）</label>
+                      <input id="mem-add-subject" type="text" placeholder="相关人名" />
+                    </div>
+                    <div class="field">
+                      <label class="field-label" for="mem-add-tags">标签（逗号分隔）</label>
+                      <input id="mem-add-tags" type="text" placeholder="例如 偏好, 计划" />
+                    </div>
+                    <div class="field">
+                      <label class="field-label" for="mem-add-weight">记忆权重</label>
+                      <select id="mem-add-weight">
+                        <option value="5">权重 5（核心）</option>
+                        <option value="4">权重 4</option>
+                        <option value="3" selected>权重 3</option>
+                        <option value="2">权重 2</option>
+                        <option value="1">权重 1</option>
+                      </select>
+                    </div>
+                    <div class="field">
+                      <label class="field-label" for="mem-add-tier">记忆层级</label>
+                      <select id="mem-add-tier">
+                        <option value="long_term" selected>长期记忆</option>
+                        <option value="secondary">二级记忆（近期）</option>
+                      </select>
+                    </div>
+                    <div class="field field-span-2" style="align-items:flex-end;">
+                      <button type="button" class="primary compact" data-action="add-memory-entry">添加条目</button>
+                    </div>
+                  </div>
+                </div>
+              </details>
+
+              <details class="settings-disclosure" id="mem-raw-wrap">
+                <summary id="mem-raw-title">原始 Markdown 页面编辑</summary>
+                <div class="disclosure-body">
+                  <div style="display:flex;justify-content:flex-end;margin-bottom:10px;">
+                    <button type="button" class="primary compact" data-action="save-raw-diary">保存当前页面</button>
+                  </div>
+                  <textarea id="mem-raw-editor" rows="12" aria-label="Markdown 页面编辑器"></textarea>
+                </div>
+              </details>
             </div>
           </div>
-        </div>
-          </div>
+
           <div id="sec-mem-persona" class="anchor-section" hidden>
             <div class="sheet">
-        <div class="sheet-header">
-          <div>
-            <h2 class="sheet-title">分模型自定义人设系统提示词</h2>
-            <div class="subtext">主班 (agy) 与替班 (dsh-tui) 各自拥有独立人设，也可为任意模型新建专属人设（保存即热重载）</div>
-          </div>
-          <div class="actions">
-            <button type="button" id="btn-add-model-persona">新增模型人设</button>
-            <button type="button" class="primary" id="btn-save-persona">保存当前人设</button>
-          </div>
-        </div>
-        <div style="display:flex;gap:12px;align-items:center;margin-bottom:14px;flex-wrap:wrap;">
-          <select id="persona-select" aria-label="选择人设配置" style="max-width:360px;"></select>
-          <span class="subtext mono" id="persona-path">prompts/persona.md</span>
-        </div>
-        <textarea id="persona-editor" rows="24" aria-label="人设提示词编辑器"></textarea>
-      </div>
+              <div class="sheet-header">
+                <div>
+                  <h2 class="sheet-title">人设与系统提示词</h2>
+                  <div class="subtext">主班 (Antigravity CLI)、替班 (DeepSeek Harness) 与工作台各自拥有独立提示词，保存即热重载</div>
+                </div>
+                <div class="actions">
+                  <button type="button" class="compact" id="btn-add-model-persona">新增模型人设</button>
+                  <button type="button" class="primary compact" id="btn-save-persona">保存当前人设</button>
+                </div>
+              </div>
+              <div style="display:flex;gap:12px;align-items:center;margin-bottom:14px;flex-wrap:wrap;">
+                <select id="persona-select" aria-label="选择人设配置" style="max-width:360px;"></select>
+                <span class="subtext mono" id="persona-path">prompts/persona.md</span>
+              </div>
+              <textarea id="persona-editor" rows="24" aria-label="人设提示词编辑器"></textarea>
+            </div>
           </div>
         </div>
       </div>
     </section>
 
-    <!-- Tab 4: Engine & Policy (sticky left anchor nav + right form stream) -->
-    <section id="tab-engine" class="tab-pane" role="tabpanel" aria-labelledby="nav-engine">
-      <div class="anchor-layout">
-        <nav class="anchor-nav" aria-label="引擎与策略目录">
-          <div class="anchor-nav-title">目录导航</div>
-          <button type="button" class="anchor-link active" aria-current="page" data-anchor-target="sec-eng-agy">AGY 主引擎</button>
-          <button type="button" class="anchor-link" data-anchor-target="sec-eng-decision">Gemini Decision</button>
-          <button type="button" class="anchor-link" data-anchor-target="sec-eng-aistudio">AI Studio API</button>
-          <button type="button" class="anchor-link" data-anchor-target="sec-eng-live">Gemini Live 与语音</button>
-          <button type="button" class="anchor-link" data-anchor-target="sec-eng-dsh">dsh-tui 替班</button>
-          <button type="button" class="anchor-link" data-anchor-target="sec-eng-context">上下文与巡检</button>
-          <button type="button" class="anchor-link" data-anchor-target="sec-eng-concurrency">并发调度</button>
-          <div class="anchor-nav-action">
-            <button type="button" class="primary btn-save-all-visual" id="btn-save-all-visual" style="width:100%;">保存全部设置</button>
-          </div>
+    <!-- Tab: Unified Settings Center -->
+    <section id="tab-settings" class="tab-pane" role="tabpanel" aria-labelledby="nav-settings">
+      <div class="anchor-layout settings-layout">
+        <nav class="anchor-nav" aria-label="设置导航目录">
+          <search class="settings-search">
+            <input id="settings-search-input" type="search" placeholder="搜索设置项..." aria-label="搜索设置项" />
+          </search>
+
+          <div class="anchor-group-label" data-nav-group="models">模型与引擎</div>
+          <button type="button" class="anchor-link active" aria-current="page" data-nav-group="models" data-anchor-target="sec-eng-agy">Antigravity CLI</button>
+          <button type="button" class="anchor-link" data-nav-group="models" data-anchor-target="sec-eng-decision">Gemini Decision</button>
+          <button type="button" class="anchor-link" data-nav-group="models" data-anchor-target="sec-eng-aistudio">AI Studio API</button>
+          <button type="button" class="anchor-link" data-nav-group="models" data-anchor-target="sec-eng-live">语音回复与 Live</button>
+          <button type="button" class="anchor-link" data-nav-group="models" data-anchor-target="sec-eng-dsh">DeepSeek Harness</button>
+
+          <div class="anchor-group-label" data-nav-group="chat">对话与智能</div>
+          <button type="button" class="anchor-link" data-nav-group="chat" data-anchor-target="sec-eng-context">巡检、深夜与并发</button>
+          <button type="button" class="anchor-link" data-nav-group="chat" data-anchor-target="sec-th-context">上下文与缓存</button>
+          <button type="button" class="anchor-link" data-nav-group="chat" data-anchor-target="sec-mem-params">记忆策略与阈值</button>
+          <button type="button" class="anchor-link" data-nav-group="chat" data-anchor-target="sec-th-members">会话与成员微调</button>
+
+          <div class="anchor-group-label" data-nav-group="wx">微信与内容</div>
+          <button type="button" class="anchor-link" data-nav-group="wx" data-anchor-target="sec-sys-wx">微信与媒体接收</button>
+          <button type="button" class="anchor-link" data-nav-group="wx" data-anchor-target="sec-sys-stickers">表情包库</button>
+
+          <div class="anchor-group-label" data-nav-group="sec">安全与运维</div>
+          <button type="button" class="anchor-link" data-nav-group="sec" data-anchor-target="sec-sys-links">外链安全检测</button>
+          <button type="button" class="anchor-link" data-nav-group="sec" data-anchor-target="sec-sys-auth">访问密码与 Passkey</button>
+          <button type="button" class="anchor-link" data-nav-group="sec" data-anchor-target="sec-sys-restart">服务重启与维护</button>
+          <button type="button" class="anchor-link" data-nav-group="sec" data-anchor-target="sec-sys-json">settings.json 源码</button>
         </nav>
+
         <div class="anchor-content">
+          <!-- 1. Antigravity CLI -->
           <div id="sec-eng-agy" class="anchor-section">
-            <!-- 1. AGY 主引擎与模型选择 -->
-        <div class="card" >
-          <div class="card-header">
-            <div>
-              <h3 class="card-title">AGY 主引擎与热挂载设置 (agy)</h3>
-              <div class="subtext">AGY 模型 ID 最后一个「-」后的后缀即思考强度（如 gemini-helium-low）；下方拆分选择会自动组合为完整模型 ID 并同步保存，修改后下一轮生效</div>
-            </div>
-            <div class="actions">
-              <button id="btn-refresh-agy-models">刷新模型列表</button>
-              <button class="primary" data-save-visual-msg="AGY 模型与沙箱配置已保存并热重载">保存 AGY 配置</button>
-            </div>
-          </div>
-          <div class="form-grid">
-            <div style="grid-column:span 2;">
-              <div class="label-with-preview">
-                <div class="subtext">选择基座模型（已按后缀合并并隐藏 orchestrator）</div>
-                <div class="subtext mono" id="agy-resolved-model-preview"></div>
+            <div class="card">
+              <div class="card-header">
+                <div>
+                  <h3 class="card-title">Antigravity CLI</h3>
+                  <div class="subtext">修改后自动在底部弹出保存栏，保存即热重载并在下一轮对话生效</div>
+                </div>
+                <button type="button" class="compact" id="btn-refresh-agy-models">刷新模型列表</button>
               </div>
-              <select id="agy-model-select"></select>
+
+              <div class="settings-group">
+                <div class="settings-group-head">
+                  <div>
+                    <h4 class="settings-group-title">模型与思考强度</h4>
+                    <p class="settings-group-desc" id="agy-resolved-model-preview">拖动滑块切换思考强度，点击模型名切换基座模型</p>
+                  </div>
+                </div>
+                <div class="field-grid">
+                  <div class="field field-span-2" id="agy-codex-mount">
+                    <label class="field-label sr-only" for="agy-model-select">基座模型</label>
+                    <select id="agy-model-select"></select>
+                    <div id="agy-effort-wrap">
+                      <label class="field-label sr-only" for="agy-effort">思考强度</label>
+                      <select id="agy-effort">
+                        <option value="low">low (低)</option>
+                        <option value="medium">medium (中)</option>
+                        <option value="high">high (高)</option>
+                        <option value="xhigh">xhigh (极高)</option>
+                      </select>
+                    </div>
+                    <input id="agy-model-custom" type="text" placeholder="留空则使用预设模型 + 思考强度组合" />
+                  </div>
+                  <div class="field">
+                    <label class="field-label" for="agy-print-timeout">回答超时（秒）</label>
+                    <input id="agy-print-timeout" type="text" />
+                  </div>
+                  <div class="field">
+                    <label class="field-label" for="agy-dec-timeout">回退决策超时（秒）</label>
+                    <input id="agy-dec-timeout" type="text" />
+                  </div>
+                </div>
+              </div>
+
+              <div class="settings-group">
+                <div class="settings-group-head">
+                  <div>
+                    <h4 class="settings-group-title">运行选项</h4>
+                  </div>
+                </div>
+                <div class="toggle-list">
+                  <label class="toggle-row" for="agy-hot-mount">
+                    <span class="toggle-copy">
+                      <span class="toggle-title">常驻热挂载</span>
+                      <span class="toggle-desc">保持进程常驻内存，显著减少冷启动等待耗时</span>
+                    </span>
+                    <input id="agy-hot-mount" class="toggle-switch" type="checkbox" />
+                  </label>
+                  <label class="toggle-row" for="agy-disable-slash">
+                    <span class="toggle-copy">
+                      <span class="toggle-title">禁用斜杠指令</span>
+                      <span class="toggle-desc">防止聊天内容以 / 开头误触 CLI 内部指令</span>
+                    </span>
+                    <input id="agy-disable-slash" class="toggle-switch" type="checkbox" />
+                  </label>
+                </div>
+
+                <details class="settings-disclosure">
+                  <summary>MCP 工具白名单与黑名单</summary>
+                  <div class="disclosure-body">
+                    <div class="field-grid">
+                      <div class="field">
+                        <label class="field-label" for="agy-mcp-allow">放行白名单（每行一条）</label>
+                        <textarea id="agy-mcp-allow" rows="5" placeholder="例如 server__tool"></textarea>
+                      </div>
+                      <div class="field">
+                        <label class="field-label" for="agy-mcp-deny">拒绝黑名单（优先级更高）</label>
+                        <textarea id="agy-mcp-deny" rows="5" placeholder="例如 server__tool"></textarea>
+                      </div>
+                    </div>
+                  </div>
+                </details>
+
+                <details class="settings-disclosure">
+                  <summary>安全锁定项（仅宿主机本地 settings.json 可改） <span class="lock-badge">只读锁定</span></summary>
+                  <div class="disclosure-body">
+                    <div class="field-grid" style="margin-bottom:12px;">
+                      <div class="field">
+                        <label class="field-label" for="agy-bin-path">Antigravity CLI 可执行文件路径</label>
+                        <input id="agy-bin-path" type="text" readonly title="安全策略：仅允许通过宿主机本地 settings.json 修改" />
+                      </div>
+                      <div class="field">
+                        <label class="field-label" for="agy-sandbox-dir">隔离沙箱目录</label>
+                        <input id="agy-sandbox-dir" type="text" readonly title="安全策略：仅允许通过宿主机本地 settings.json 修改" />
+                      </div>
+                    </div>
+                    <div class="toggle-list">
+                      <label class="toggle-row" for="agy-sandbox">
+                        <span class="toggle-copy">
+                          <span class="toggle-title">启用沙箱模式</span>
+                          <span class="toggle-desc">仅本地 settings.json 可修改</span>
+                        </span>
+                        <input id="agy-sandbox" class="toggle-switch" type="checkbox" disabled />
+                      </label>
+                      <label class="toggle-row" for="agy-disable-term">
+                        <span class="toggle-copy">
+                          <span class="toggle-title">严格禁用终端</span>
+                          <span class="toggle-desc">仅本地 settings.json 可修改</span>
+                        </span>
+                        <input id="agy-disable-term" class="toggle-switch" type="checkbox" disabled />
+                      </label>
+                      <label class="toggle-row" for="agy-shared-server">
+                        <span class="toggle-copy">
+                          <span class="toggle-title">共享 Antigravity CLI server</span>
+                          <span class="toggle-desc">隔离模式下始终禁用，仅本地 settings.json 可修改</span>
+                        </span>
+                        <input id="agy-shared-server" class="toggle-switch" type="checkbox" disabled />
+                      </label>
+                    </div>
+                  </div>
+                </details>
+              </div>
             </div>
-            <div id="agy-effort-wrap">
-              <div class="subtext" style="margin-bottom:4px;">思考强度（对应模型最后一个「-」后缀，同步 agy.effort）</div>
-              <select id="agy-effort">
-                <option value="low">low (低)</option>
-                <option value="medium">medium (中)</option>
-                <option value="high">high (高)</option>
-                <option value="xhigh">xhigh (极高)</option>
-              </select>
-            </div>
-            <div>
-              <div class="subtext" style="margin-bottom:4px;">自定义模型 ID（可选，优先于上方组合）</div>
-              <input id="agy-model-custom" type="text" placeholder="留空则使用上方基座模型 + 思考强度组合" />
-            </div>
-            <div>
-              <div class="subtext" style="margin-bottom:4px;">回答超时 秒 (printTimeoutSeconds)</div>
-              <input id="agy-print-timeout" type="text" />
-            </div>
-            <div>
-              <div class="subtext" style="margin-bottom:4px;">决策超时 秒 (decisionTimeoutSeconds)</div>
-              <input id="agy-dec-timeout" type="text" />
-            </div>
-            <div style="grid-column:span 2;">
-              <div class="subtext" style="margin-bottom:4px;">agy 可执行文件路径 (agy.binPath)</div>
-              <input id="agy-bin-path" type="text"  readonly title="安全策略：可执行路径仅允许通过宿主机本地 settings.json 修改" />
-            </div>
-            <div>
-              <div class="subtext" style="margin-bottom:4px;">隔离沙箱目录 (agy.sandboxDir)</div>
-              <input id="agy-sandbox-dir" type="text"  readonly title="安全策略：可执行路径仅允许通过宿主机本地 settings.json 修改" />
-            </div>
-            <div class="check-row"><input id="agy-sandbox" type="checkbox" disabled title="安全策略锁定：仅允许通过宿主机本地 settings.json 修改" /><label for="agy-sandbox">启用沙箱模式 (sandbox，仅本地可改)</label></div>
-            <div class="check-row"><input id="agy-disable-term" type="checkbox" disabled title="安全策略锁定：仅允许通过宿主机本地 settings.json 修改" /><label for="agy-disable-term">严格禁用终端 (disableTerminal，仅本地可改)</label></div>
-            <div class="check-row"><input id="agy-disable-slash" type="checkbox" /><label for="agy-disable-slash">禁用斜杠指令（防止 / 开头聊天触发 CLI 命令）</label></div>
-            <div class="check-row"><input id="agy-hot-mount" type="checkbox" /><label for="agy-hot-mount">常驻热挂载（保持进程常驻内存，减少冷启动耗时）</label></div>
-            <div class="check-row"><input id="agy-shared-server" type="checkbox" disabled title="安全策略锁定：仅允许通过宿主机本地 settings.json 修改" /><label for="agy-shared-server">共享 agy server（安全锁定，仅本地可改；隔离模式下始终禁用）</label></div>
           </div>
-          <div class="form-grid" style="margin-top:12px;">
-            <div>
-              <div class="subtext" style="margin-bottom:4px;">放行的 MCP 工具白名单 (allowedMcpTools，每行一条如 server__tool；同时命中时黑名单优先)</div>
-              <textarea id="agy-mcp-allow" rows="5"></textarea>
-            </div>
-            <div>
-              <div class="subtext" style="margin-bottom:4px;">显式拒绝的 MCP 工具黑名单 (deniedMcpTools，每行一条如 server__tool；优先级高于白名单)</div>
-              <textarea id="agy-mcp-deny" rows="5"></textarea>
-            </div>
-          </div>
-        </div>
-          </div>
+
+          <!-- 2. Gemini Decision -->
           <div id="sec-eng-decision" class="anchor-section" hidden>
-            <!-- 2. Gemini Decision API -->
-        <div class="card" >
-          <div class="card-header">
-            <div>
-              <h3 class="card-title">Gemini Decision API (decision)</h3>
-              <div class="subtext">填写 Google AI Studio API Key 后即启用 0 输出 token 极速概率判定；概率阈值与传图策略请前往「阈值设置」</div>
-            </div>
-            <div class="actions">
-              <button type="button" data-switch-tab="thresholds" data-anchor-target="sec-th-decision">前往决策阈值</button>
-              <button id="btn-test-decision">测试连通性</button>
-              <button class="primary" id="btn-save-decision">保存 Decision 配置</button>
-            </div>
-          </div>
-          <div class="form-grid">
-            <div>
-              <div class="subtext" style="margin-bottom:4px;">决策引擎 (provider)</div>
-              <select id="dec-provider">
-                <option value="gemini-decision">gemini-decision (推荐 极速概率)</option>
-                <option value="agy">agy (全部走 agy 订阅)</option>
-              </select>
-            </div>
-            <div style="grid-column:span 2;">
-              <div class="subtext" style="margin-bottom:4px;">Gemini API Key</div>
-              <div style="display:flex;gap:6px;">
-                <input id="dec-apikey" type="password" placeholder="AIzaSy...（留空则读取环境变量 GEMINI_API_KEY）" />
-                <button type="button" id="btn-toggle-key" style="flex-shrink:0;">显示</button>
+            <div class="card">
+              <div class="card-header">
+                <div>
+                  <h3 class="card-title">Gemini Decision</h3>
+                  <div class="subtext">用于快速判断群聊插话、是否联网搜索与工作台需求（0 输出 token）</div>
+                </div>
+                <button type="button" class="compact" id="btn-test-decision">测试连通性</button>
+              </div>
+
+              <div class="settings-group">
+                <div class="field-grid">
+                  <div class="field">
+                    <label class="field-label" for="dec-provider">决策引擎</label>
+                    <select id="dec-provider">
+                      <option value="gemini-decision">gemini-decision (推荐 极速概率)</option>
+                      <option value="agy">Antigravity CLI (全部走订阅)</option>
+                    </select>
+                  </div>
+                  <div class="field">
+                    <label class="field-label" for="dec-model">判定模型</label>
+                    <input id="dec-model" type="text" value="gemini-decision-2" />
+                  </div>
+                  <div class="field field-span-2">
+                    <label class="field-label" for="dec-apikey">Gemini API Key</label>
+                    <div style="display:flex;gap:8px;">
+                      <input id="dec-apikey" type="password" placeholder="AIzaSy...（留空保持已配置密钥或读取环境变量）" />
+                      <button type="button" class="compact" id="btn-toggle-key" style="flex-shrink:0;">显示</button>
+                    </div>
+                  </div>
+                  <div class="field">
+                    <label class="field-label" for="dec-proxy">HTTP(S) 代理地址</label>
+                    <input id="dec-proxy" type="text" placeholder="例如 http://127.0.0.1:7890" />
+                  </div>
+                  <div class="field">
+                    <label class="field-label" for="dec-test-timeout">连通性测试超时（毫秒）</label>
+                    <input id="dec-test-timeout" type="text" value="5000" />
+                  </div>
+                </div>
+                <div class="toggle-list">
+                  <label class="toggle-row" for="dec-enable-search">
+                    <span class="toggle-copy">
+                      <span class="toggle-title">启用联网搜索判定</span>
+                      <span class="toggle-desc">先判定是否需要联网，减少无谓搜索延迟</span>
+                    </span>
+                    <input id="dec-enable-search" class="toggle-switch" type="checkbox" />
+                  </label>
+                  <label class="toggle-row" for="dec-fallback-agy">
+                    <span class="toggle-copy">
+                      <span class="toggle-title">异常时回退到 Antigravity CLI 判断</span>
+                      <span class="toggle-desc">Decision API 不可用或超时时自动兜底</span>
+                    </span>
+                    <input id="dec-fallback-agy" class="toggle-switch" type="checkbox" />
+                  </label>
+                  <label class="toggle-row" for="dec-include-images">
+                    <span class="toggle-copy">
+                      <span class="toggle-title">接话与联网判定附带图片</span>
+                      <span class="toggle-desc">默认关闭以保持低延迟；开启后判定更准确但耗时略增</span>
+                    </span>
+                    <input id="dec-include-images" class="toggle-switch" type="checkbox" />
+                  </label>
+                </div>
+                <div class="range-grid">
+                  <div class="range-field">
+                    <div class="range-field-head">
+                      <label for="dec-chime-th">群聊活跃窗口插话阈值</label>
+                      <span class="range-pct" data-pct-for="dec-chime-th">60%</span>
+                    </div>
+                    <div class="range-field-row">
+                      <input class="range-slider" type="range" min="0" max="1" step="0.01" data-range-for="dec-chime-th" aria-label="群聊活跃窗口插话阈值滑块" />
+                      <input id="dec-chime-th" class="range-num" type="number" step="0.01" min="0" max="1" value="0.6" />
+                    </div>
+                    <div class="field-hint">越高越克制，越低越容易接话</div>
+                  </div>
+                  <div class="range-field">
+                    <div class="range-field-head">
+                      <label for="dec-search-th">联网搜索判定阈值</label>
+                      <span class="range-pct" data-pct-for="dec-search-th">65%</span>
+                    </div>
+                    <div class="range-field-row">
+                      <input class="range-slider" type="range" min="0" max="1" step="0.01" data-range-for="dec-search-th" aria-label="联网搜索判定阈值滑块" />
+                      <input id="dec-search-th" class="range-num" type="number" step="0.01" min="0" max="1" value="0.65" />
+                    </div>
+                    <div class="field-hint">越高越少触发联网搜索</div>
+                  </div>
+                </div>
               </div>
             </div>
-            <div>
-              <div class="subtext" style="margin-bottom:4px;">Decision 判定模型（轻量概率判定，如 gemini-decision-2）</div>
-              <input id="dec-model" type="text" value="gemini-decision-2" />
-            </div>
-            <div style="grid-column:span 2;">
-              <div class="subtext" style="margin-bottom:4px;">HTTP(S) 代理地址 (proxyUrl)</div>
-              <input id="dec-proxy" type="text" placeholder="例如 http://127.0.0.1:7890" />
-            </div>
-            <div>
-              <div class="subtext" style="margin-bottom:4px;">连通性测试超时 ms (testTimeoutMs)</div>
-              <input id="dec-test-timeout" type="text" value="5000" />
-            </div>
-            <div class="check-row"><input id="dec-enable-search" type="checkbox" /><label for="dec-enable-search">启用「是否联网搜索」判定</label></div>
-            <div class="check-row"><input id="dec-fallback-agy" type="checkbox" /><label for="dec-fallback-agy">异常时回退到 agy 判断</label></div>
           </div>
-        </div>
-          </div>
+
+          <!-- 3. AI Studio API -->
           <div id="sec-eng-aistudio" class="anchor-section" hidden>
-            <!-- 3. AI Studio API -->
-        <div class="card" >
-          <div class="card-header">
-            <div>
-              <h3 class="card-title">AI Studio API 方案 (aiStudio)</h3>
-              <div class="subtext">切到 AI Studio 方案时走 Interactions API 生成回复，API Key 和代理留空时自动复用 Decision 配置</div>
-            </div>
-            <div class="actions">
-              <button id="btn-test-aistudio">测试 AI Studio</button>
-              <button class="primary" id="btn-save-aistudio">保存 AI Studio 配置</button>
+            <div class="card">
+              <div class="card-header">
+                <div>
+                  <h3 class="card-title">AI Studio API</h3>
+                  <div class="subtext">备用与辅助生成接口（Interactions API）；独立 API Key 与代理留空时自动复用 Gemini Decision 配置</div>
+                </div>
+                <button type="button" class="compact" id="btn-test-aistudio">测试 AI Studio</button>
+              </div>
+
+              <div class="toggle-list">
+                <label class="toggle-row" for="ais-enabled">
+                  <span class="toggle-copy">
+                    <span class="toggle-title">启用 AI Studio 引擎</span>
+                    <span class="toggle-desc">供总览切换主引擎以及在线记忆提炼 / Dreaming 调用</span>
+                  </span>
+                  <input id="ais-enabled" class="toggle-switch" type="checkbox" />
+                </label>
+              </div>
+              <div class="field-grid">
+                <div class="field">
+                  <label class="field-label" for="ais-model">模型 ID</label>
+                  <input id="ais-model" type="text" value="gemini-4-hydrogen" />
+                </div>
+                <div class="field field-span-2">
+                  <label class="field-label sr-only" for="ais-thinking">思考强度</label>
+                  <select id="ais-thinking">
+                    <option value="minimal">minimal</option>
+                    <option value="low">low</option>
+                    <option value="medium">medium</option>
+                    <option value="high">high</option>
+                  </select>
+                </div>
+                <div class="field">
+                  <label class="field-label" for="ais-timeout">请求超时（秒）</label>
+                  <input id="ais-timeout" type="text" value="60" />
+                </div>
+                <div class="field">
+                  <label class="field-label" for="ais-proxy">独立代理地址（可选）</label>
+                  <input id="ais-proxy" type="text" placeholder="留空自动复用 Gemini Decision 代理" />
+                </div>
+                <div class="field field-span-2">
+                  <label class="field-label" for="ais-apikey">独立 API Key（可选）</label>
+                  <input id="ais-apikey" type="password" placeholder="留空自动复用 Gemini Decision API Key" />
+                </div>
+              </div>
             </div>
           </div>
-          <div class="form-grid">
-            <div>
-              <div class="subtext" style="margin-bottom:4px;">模型 ID（如 gemini-helium、gemini-4-hydrogen）</div>
-              <input id="ais-model" type="text" value="gemini-4-hydrogen" />
-            </div>
-            <div>
-              <div class="subtext" style="margin-bottom:4px;">思考深度 (thinkingLevel)</div>
-              <select id="ais-thinking">
-                <option value="minimal">minimal</option>
-                <option value="low">low (推荐)</option>
-                <option value="medium">medium</option>
-                <option value="high">high</option>
-              </select>
-            </div>
-            <div>
-              <div class="subtext" style="margin-bottom:4px;">超时 秒 (timeoutSeconds)</div>
-              <input id="ais-timeout" type="text" value="60" />
-            </div>
-            <div class="check-row"><input id="ais-enabled" type="checkbox" /><label for="ais-enabled">启用 AI Studio 引擎</label></div>
-            <div style="grid-column:span 2;">
-              <div class="subtext" style="margin-bottom:4px;">独立 API Key（留空自动复用上方 Decision 配置）</div>
-              <input id="ais-apikey" type="password" placeholder="留空则复用上方 Decision 的 API Key" />
-            </div>
-            <div style="grid-column:span 2;">
-              <div class="subtext" style="margin-bottom:4px;">独立代理地址（留空自动复用上方 Decision 配置）</div>
-              <input id="ais-proxy" type="text" placeholder="留空则复用上方 Decision 的代理地址" />
-            </div>
-          </div>
-        </div>
-          </div>
+
+          <!-- 3. 语音回复与 Gemini Live -->
           <div id="sec-eng-live" class="anchor-section" hidden>
-            <!-- 3.5. Gemini Live 实时模型接入预留 -->
-        <div class="card">
-          <div class="card-header">
-            <div>
-              <h3 class="card-title">Gemini Live 实时模型接入预留 (geminiLive)</h3>
-              <div class="subtext">默认接入 gemini-live-1，保留 gemini-4-live，支持自定义模型 ID；统一固定 v1beta 接口（AI Studio Free Tier：gemini-live-1 为 5 RPM / 65K TPM / 20 RPD / 5 并发，gemini-4-live 为 65K TPM）。API Key 和代理留空自动复用 AI Studio / Decision 配置。</div>
+            <div class="card">
+              <div class="card-header">
+                <div>
+                  <h3 class="card-title">微信语音条回复</h3>
+                  <div class="subtext">仅在收到语音消息或用户明确要求发语音时触发，日常文字聊天不主动发语音</div>
+                </div>
+              </div>
+              <div class="toggle-list">
+                <label class="toggle-row" for="vr-enabled">
+                  <span class="toggle-copy">
+                    <span class="toggle-title">启用微信语音条回复</span>
+                    <span class="toggle-desc">超长或合成失败时自动回退为文字消息</span>
+                  </span>
+                  <input id="vr-enabled" class="toggle-switch" type="checkbox" />
+                </label>
+                <label class="toggle-row" for="vr-send-transcript">
+                  <span class="toggle-copy">
+                    <span class="toggle-title">同时附带文字稿</span>
+                    <span class="toggle-desc">发完语音条后补发一条对应文字内容</span>
+                  </span>
+                  <input id="vr-send-transcript" class="toggle-switch" type="checkbox" />
+                </label>
+              </div>
+              <div class="field-grid">
+                <div class="field">
+                  <label class="field-label" for="vr-provider">语音合成引擎</label>
+                  <select id="vr-provider">
+                    <option value="gemini_live">Gemini Live（保活省 RPD）</option>
+                    <option value="gemini_tts">Gemini 3.8 TTS（直出防改词）</option>
+                  </select>
+                </div>
+                <div class="field">
+                  <label class="field-label" for="vr-tts-model">TTS 模型</label>
+                  <select id="vr-tts-model">
+                    <option value="gemini-3.8-flash-lite-tts">gemini-3.8-flash-lite-tts (推荐)</option>
+                    <option value="gemini-3.8-flash-tts">gemini-3.8-flash-tts (高质量)</option>
+                  </select>
+                </div>
+                <div class="field">
+                  <label class="field-label" for="vr-tts-voice">TTS 音色</label>
+                  <input id="vr-tts-voice" type="text" value="Kore" />
+                </div>
+                <div class="field">
+                  <label class="field-label" for="vr-max-chars">最大字数上限</label>
+                  <input id="vr-max-chars" type="number" min="20" max="600" value="180" />
+                </div>
+                <div class="field">
+                  <label class="field-label" for="vr-keepalive">Live 会话保活（分钟）</label>
+                  <input id="vr-keepalive" type="number" min="1" max="55" value="30" />
+                </div>
+                <div class="field">
+                  <label class="field-label" for="vr-tts-style">TTS 语气风格说明</label>
+                  <input id="vr-tts-style" type="text" value="自然亲切、轻松活泼的中文女声，语速适中" />
+                </div>
+              </div>
+              <details class="settings-disclosure">
+                <summary>发送测试语音条（将向真实微信发送消息）</summary>
+                <div class="disclosure-body">
+                  <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center;">
+                    <select id="vr-test-chat" style="max-width:240px;"></select>
+                    <input id="vr-test-text" type="text" value="你好呀，这是猫猫发来的语音测试！" style="flex:1;min-width:220px;" />
+                    <button type="button" class="primary compact" id="btn-vr-test-send">合成并发送</button>
+                  </div>
+                </div>
+              </details>
             </div>
-            <div class="actions">
-              <button type="button" id="btn-test-live">测试 Live 连通性</button>
-              <button type="button" class="primary" id="btn-save-live">保存 Live 预留配置</button>
+
+            <div class="card">
+              <div class="card-header">
+                <div>
+                  <h3 class="card-title">Gemini Live 实时模型</h3>
+                  <div class="subtext">统一走 v1beta 接口；独立 API Key 与代理留空自动复用 Gemini Decision 配置</div>
+                </div>
+                <button type="button" class="compact" id="btn-test-live">测试 Live 连通性</button>
+              </div>
+              <div class="toggle-list">
+                <label class="toggle-row" for="live-enabled">
+                  <span class="toggle-copy">
+                    <span class="toggle-title">启用 Gemini Live 接入</span>
+                  </span>
+                  <input id="live-enabled" class="toggle-switch" type="checkbox" />
+                </label>
+              </div>
+              <div class="field-grid">
+                <div class="field field-span-2" id="live-codex-mount">
+                  <label class="field-label sr-only" for="live-model-preset">预设模型</label>
+                  <select id="live-model-preset">
+                    <option value="gemini-live-1">gemini-live-1 (推荐默认)</option>
+                    <option value="gemini-4-live">gemini-4-live (稳定保留)</option>
+                  </select>
+                  <label class="field-label sr-only" for="live-thinking">思考深度</label>
+                  <select id="live-thinking">
+                    <option value="minimal">minimal</option>
+                    <option value="low">low</option>
+                    <option value="medium">medium</option>
+                    <option value="high">high</option>
+                  </select>
+                  <input id="live-model-custom" type="text" placeholder="例如 gemini-live-duplex-1" />
+                </div>
+                <div class="field">
+                  <label class="field-label" for="live-modality">响应模态</label>
+                  <select id="live-modality">
+                    <option value="AUDIO">AUDIO (语音输出)</option>
+                    <option value="TEXT">TEXT (文本输出)</option>
+                  </select>
+                </div>
+                <div class="field">
+                  <label class="field-label" for="live-voice">预设音色</label>
+                  <input id="live-voice" type="text" value="Fola" />
+                </div>
+                <div class="field">
+                  <label class="field-label" for="live-language">语言代码</label>
+                  <input id="live-language" type="text" value="zh-CN" />
+                </div>
+                <div class="field">
+                  <label class="field-label" for="live-surface">协议通道</label>
+                  <select id="live-surface">
+                    <option value="auto">auto (按模型自动路由)</option>
+                    <option value="live_interactions">live_interactions (WebRTC / WS)</option>
+                    <option value="bidi_generate_content">bidi_generate_content (WebSocket)</option>
+                  </select>
+                </div>
+              </div>
+              <details class="settings-disclosure">
+                <summary>高级 Live 参数与独立密钥</summary>
+                <div class="disclosure-body">
+                  <div class="field-grid">
+                    <div class="field">
+                      <label class="field-label" for="live-vad">VAD 模式</label>
+                      <select id="live-vad">
+                        <option value="auto">auto (自动检测)</option>
+                        <option value="manual">manual (仅 WS 支持)</option>
+                      </select>
+                    </div>
+                    <div class="field">
+                      <label class="field-label" for="live-timeout">超时（秒）</label>
+                      <input id="live-timeout" type="text" value="30" />
+                    </div>
+                    <div class="field">
+                      <label class="field-label" for="live-token-ttl">短期令牌有效期（秒）</label>
+                      <input id="live-token-ttl" type="text" value="1800" />
+                    </div>
+                    <div class="field field-span-2">
+                      <label class="field-label" for="live-apikey">独立 API Key（可选）</label>
+                      <input id="live-apikey" type="password" placeholder="留空复用 Gemini Decision / AI Studio 的 API Key" />
+                    </div>
+                    <div class="field field-span-2">
+                      <label class="field-label" for="live-proxy">独立代理地址（可选）</label>
+                      <input id="live-proxy" type="text" placeholder="留空复用 Gemini Decision / AI Studio 的代理地址" />
+                    </div>
+                  </div>
+                  <div class="toggle-list">
+                    <label class="toggle-row" for="live-google-search">
+                      <span class="toggle-copy"><span class="toggle-title">启用 Google Search Grounding</span></span>
+                      <input id="live-google-search" class="toggle-switch" type="checkbox" />
+                    </label>
+                    <label class="toggle-row" for="live-input-transcription">
+                      <span class="toggle-copy"><span class="toggle-title">启用输入语音转写</span></span>
+                      <input id="live-input-transcription" class="toggle-switch" type="checkbox" />
+                    </label>
+                    <label class="toggle-row" for="live-output-transcription">
+                      <span class="toggle-copy"><span class="toggle-title">启用输出语音转写</span></span>
+                      <input id="live-output-transcription" class="toggle-switch" type="checkbox" />
+                    </label>
+                  </div>
+                </div>
+              </details>
             </div>
           </div>
-          <div class="form-grid">
-            <div class="check-row"><input id="live-enabled" type="checkbox" /><label for="live-enabled">启用 Gemini Live 接入预留</label></div>
-            <div>
-              <div class="subtext" style="margin-bottom:4px;">预设模型 (model)</div>
-              <select id="live-model-preset">
-                <option value="gemini-live-1">gemini-live-1 (推荐默认 · Live Interactions / Bidi)</option>
-                <option value="gemini-4-live">gemini-4-live (稳定保留 · 仅 Bidi WS)</option>
-              </select>
-            </div>
-            <div>
-              <div class="subtext" style="margin-bottom:4px;">自定义模型 ID (customModel，留空使用预设)</div>
-              <input id="live-model-custom" type="text" placeholder="例如 gemini-live-duplex-1" />
-            </div>
-            <div>
-              <div class="subtext" style="margin-bottom:4px;">协议通道 (surface)</div>
-              <select id="live-surface">
-                <option value="auto">auto (按模型自动路由)</option>
-                <option value="live_interactions">live_interactions (WebRTC / WS)</option>
-                <option value="bidi_generate_content">bidi_generate_content (WebSocket)</option>
-              </select>
-            </div>
-            <div>
-              <div class="subtext" style="margin-bottom:4px;">思考深度 (thinkingLevel)</div>
-              <select id="live-thinking">
-                <option value="minimal">minimal</option>
-                <option value="low">low</option>
-                <option value="medium">medium</option>
-                <option value="high">high</option>
-              </select>
-            </div>
-            <div>
-              <div class="subtext" style="margin-bottom:4px;">响应模态 (responseModality)</div>
-              <select id="live-modality">
-                <option value="AUDIO">AUDIO (语音输出)</option>
-                <option value="TEXT">TEXT (文本输出)</option>
-              </select>
-            </div>
-            <div>
-              <div class="subtext" style="margin-bottom:4px;">预设音色 (voice)</div>
-              <input id="live-voice" type="text" value="Fola" />
-            </div>
-            <div>
-              <div class="subtext" style="margin-bottom:4px;">语言代码 (language)</div>
-              <input id="live-language" type="text" value="zh-CN" />
-            </div>
-            <div>
-              <div class="subtext" style="margin-bottom:4px;">VAD 模式 (vadMode)</div>
-              <select id="live-vad">
-                <option value="auto">auto (自动检测)</option>
-                <option value="manual">manual (仅 WS 支持)</option>
-              </select>
-            </div>
-            <div>
-              <div class="subtext" style="margin-bottom:4px;">超时 秒 (timeoutSeconds)</div>
-              <input id="live-timeout" type="text" value="30" />
-            </div>
-            <div>
-              <div class="subtext" style="margin-bottom:4px;">短期令牌 TTL 秒 (ephemeralTokenTtlSeconds)</div>
-              <input id="live-token-ttl" type="text" value="1800" />
-            </div>
-            <div class="check-row"><input id="live-google-search" type="checkbox" /><label for="live-google-search">启用 Google Search Grounding</label></div>
-            <div class="check-row"><input id="live-input-transcription" type="checkbox" /><label for="live-input-transcription">启用输入语音转写</label></div>
-            <div class="check-row"><input id="live-output-transcription" type="checkbox" /><label for="live-output-transcription">启用输出语音转写</label></div>
-            <div style="grid-column:span 2;">
-              <div class="subtext" style="margin-bottom:4px;">独立 API Key（留空自动复用 AI Studio / Decision 配置）</div>
-              <input id="live-apikey" type="password" placeholder="留空则复用上方 AI Studio / Decision 的 API Key" />
-            </div>
-            <div style="grid-column:span 2;">
-              <div class="subtext" style="margin-bottom:4px;">独立代理地址（留空自动复用 AI Studio / Decision 配置）</div>
-              <input id="live-proxy" type="text" placeholder="留空则复用上方 AI Studio / Decision 的代理地址" />
-            </div>
-          </div>
-        </div>
-        <div class="card" style="margin-top:16px;">
-          <div class="card-header">
-            <div>
-              <h3 class="card-title">微信语音消息回复 (voiceReply)</h3>
-              <div class="subtext">仅在收到语音消息或用户明确要求发语音时触发，日常文字聊天绝不主动发语音；超长或合成失败自动回退文字</div>
-            </div>
-            <button type="button" class="primary" id="btn-vr-save">保存语音回复配置</button>
-          </div>
-          <div class="form-grid">
-            <div class="check-row"><input id="vr-enabled" type="checkbox" /><label for="vr-enabled">启用微信语音条回复</label></div>
-            <div class="check-row"><input id="vr-send-transcript" type="checkbox" /><label for="vr-send-transcript">发完语音后同时附带文字稿</label></div>
-            <div>
-              <div class="subtext" style="margin-bottom:4px;">语音合成引擎 (provider)</div>
-              <select id="vr-provider">
-                <option value="gemini_live">Gemini Live (gemini-live-1 文本转音频流，保活省 RPD)</option>
-                <option value="gemini_tts">Gemini 3.8 TTS (直出 WAV，防改词)</option>
-              </select>
-            </div>
-            <div>
-              <div class="subtext" style="margin-bottom:4px;">TTS 模型 (ttsModel)</div>
-              <select id="vr-tts-model">
-                <option value="gemini-3.8-flash-lite-tts">gemini-3.8-flash-lite-tts (推荐)</option>
-                <option value="gemini-3.8-flash-tts">gemini-3.8-flash-tts (高质量)</option>
-              </select>
-            </div>
-            <div><div class="subtext" style="margin-bottom:4px;">TTS 音色 (ttsVoice)</div><input id="vr-tts-voice" type="text" value="Kore" /></div>
-            <div><div class="subtext" style="margin-bottom:4px;">最大字数上限 (maxChars，超长回退文字)</div><input id="vr-max-chars" type="number" min="20" max="600" value="180" /></div>
-            <div><div class="subtext" style="margin-bottom:4px;">Live 会话保活分钟 (keepAliveMinutes)</div><input id="vr-keepalive" type="number" min="1" max="55" value="30" /></div>
-            <div style="grid-column:span 2;"><div class="subtext" style="margin-bottom:4px;">TTS 语气风格说明 (ttsStyle)</div><input id="vr-tts-style" type="text" value="自然亲切、轻松活泼的中文女声，语速适中" /></div>
-          </div>
-          <div class="quota-box" style="margin-top:14px;">
-            <div style="font-weight:600;font-size:13px;margin-bottom:8px;">测试发送语音条</div>
-            <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center;">
-              <select id="vr-test-chat" style="max-width:240px;"></select>
-              <input id="vr-test-text" type="text" value="你好呀，这是猫猫发来的语音测试！" style="flex:1;min-width:220px;" />
-              <button type="button" class="primary compact" id="btn-vr-test-send">合成并发送</button>
-            </div>
-          </div>
-        </div>
-          </div>
+
+          <!-- 5. DeepSeek Harness -->
           <div id="sec-eng-dsh" class="anchor-section" hidden>
-            <!-- 4. dsh-tui 替班设置 -->
-        <div class="card" >
-          <div class="card-header">
-            <div>
-              <h3 class="card-title">dsh-tui 替班引擎设置 (dshFallback)</h3>
-              <div class="subtext">agy 额度耗尽时自动或手动切换至 dsh-tui 替班</div>
+            <div class="card">
+              <div class="card-header">
+                <div>
+                  <h3 class="card-title">DeepSeek Harness</h3>
+                  <div class="subtext">主班 Antigravity CLI 额度耗尽时自动或手动切换至 DeepSeek Harness 替班</div>
+                </div>
+              </div>
+              <div class="toggle-list">
+                <label class="toggle-row" for="dsh-enabled">
+                  <span class="toggle-copy"><span class="toggle-title">启用 DeepSeek Harness 替班</span></span>
+                  <input id="dsh-enabled" class="toggle-switch" type="checkbox" />
+                </label>
+                <label class="toggle-row" for="dsh-auto-failover">
+                  <span class="toggle-copy"><span class="toggle-title">Antigravity CLI 耗尽自动切换</span></span>
+                  <input id="dsh-auto-failover" class="toggle-switch" type="checkbox" />
+                </label>
+                <label class="toggle-row" for="dsh-auto-recover">
+                  <span class="toggle-copy"><span class="toggle-title">Antigravity CLI 恢复后自动切回</span></span>
+                  <input id="dsh-auto-recover" class="toggle-switch" type="checkbox" />
+                </label>
+              </div>
+              <div class="field-grid">
+                <div class="field">
+                  <label class="field-label" for="dsh-provider">Provider</label>
+                  <input id="dsh-provider" type="text" placeholder="例如 workbuddy" />
+                </div>
+                <div class="field">
+                  <label class="field-label" for="dsh-model">替班模型 ID</label>
+                  <input id="dsh-model" type="text" />
+                </div>
+                <div class="field">
+                  <label class="field-label" for="dsh-effort">思考档位</label>
+                  <input id="dsh-effort" type="text" placeholder="例如 low / medium / high" />
+                </div>
+                <div class="field">
+                  <label class="field-label" for="dsh-display-name">对外展示名</label>
+                  <input id="dsh-display-name" type="text" />
+                </div>
+                <div class="field">
+                  <label class="field-label" for="dsh-timeout">超时（秒）</label>
+                  <input id="dsh-timeout" type="text" />
+                </div>
+              </div>
+              <details class="settings-disclosure">
+                <summary>安全锁定项（仅宿主机本地 settings.json 可改） <span class="lock-badge">只读锁定</span></summary>
+                <div class="disclosure-body">
+                  <div class="field-grid">
+                    <div class="field">
+                      <label class="field-label" for="dsh-bin-path">dsh 可执行文件路径</label>
+                      <input id="dsh-bin-path" type="text" readonly title="安全策略：仅允许通过宿主机本地 settings.json 修改" />
+                    </div>
+                    <div class="field">
+                      <label class="field-label" for="dsh-plugin-path">WorkBuddy 插件路径</label>
+                      <input id="dsh-plugin-path" type="text" readonly title="安全策略：仅允许通过宿主机本地 settings.json 修改" />
+                    </div>
+                  </div>
+                </div>
+              </details>
             </div>
-            <button class="primary" data-save-visual-msg="dsh-tui 替班配置已保存并热重载">保存替班配置</button>
           </div>
-          <div class="form-grid">
-            <div class="check-row"><input id="dsh-enabled" type="checkbox" /><label for="dsh-enabled">启用 dsh-tui 替班</label></div>
-            <div class="check-row"><input id="dsh-auto-failover" type="checkbox" /><label for="dsh-auto-failover">agy 耗尽自动切换</label></div>
-            <div class="check-row"><input id="dsh-auto-recover" type="checkbox" /><label for="dsh-auto-recover">agy 恢复后自动切回</label></div>
-            <div>
-              <div class="subtext" style="margin-bottom:4px;">Provider (provider)</div>
-              <input id="dsh-provider" type="text" placeholder="例如 workbuddy" />
-            </div>
-            <div>
-              <div class="subtext" style="margin-bottom:4px;">替班模型 ID (model)</div>
-              <input id="dsh-model" type="text" />
-            </div>
-            <div>
-              <div class="subtext" style="margin-bottom:4px;">思考档位 (effort)</div>
-              <input id="dsh-effort" type="text" placeholder="例如 low / medium / high" />
-            </div>
-            <div>
-              <div class="subtext" style="margin-bottom:4px;">对外展示名 (displayName)</div>
-              <input id="dsh-display-name" type="text" />
-            </div>
-            <div>
-              <div class="subtext" style="margin-bottom:4px;">超时 秒 (timeoutSeconds)</div>
-              <input id="dsh-timeout" type="text" />
-            </div>
-            <div style="grid-column:span 2;">
-              <div class="subtext" style="margin-bottom:4px;">dsh 路径 (dshBinPath)</div>
-              <input id="dsh-bin-path" type="text"  readonly title="安全策略：可执行路径仅允许通过宿主机本地 settings.json 修改" />
-            </div>
-            <div style="grid-column:span 2;">
-              <div class="subtext" style="margin-bottom:4px;">WorkBuddy 插件路径 (workbuddyPluginPath)</div>
-              <input id="dsh-plugin-path" type="text"  readonly title="安全策略：可执行路径仅允许通过宿主机本地 settings.json 修改" />
-            </div>
-          </div>
-        </div>
-          </div>
+
+          <!-- 5. 巡检、深夜与并发 -->
           <div id="sec-eng-context" class="anchor-section" hidden>
-            <!-- 5. 上下文开关 / 深夜模式 / 定时巡检 / 额度巡检 -->
-        <div class="card" >
-          <div class="card-header">
-            <div>
-              <h3 class="card-title">上下文开关、深夜时段与巡检周期</h3>
-              <div class="subtext">压缩轮数、消息窗口、空闲换新及接话阈值等数值已集中迁移至「阈值设置」标签页</div>
-            </div>
-            <div class="actions">
-              <button type="button" data-switch-tab="thresholds" data-anchor-target="sec-th-context">前往上下文阈值</button>
-              <button class="primary" data-save-visual-msg="上下文与调度策略已保存并热重载">保存策略配置</button>
-            </div>
-          </div>
-          <div class="form-grid">
-            <div class="check-row"><input id="ctx-enable-compaction" type="checkbox" /><label for="ctx-enable-compaction">启用上下文压缩 (enableCompaction)</label></div>
-            <div class="check-row"><input id="ctx-quote-enabled" type="checkbox" /><label for="ctx-quote-enabled">引用消息展开前后上下文 (enableQuoteContext)</label></div>
-            <div class="check-row"><input id="ln-enabled" type="checkbox" /><label for="ln-enabled">启用深夜独立巡逻参数 (lateNight)</label></div>
-            <div><div class="subtext" style="margin-bottom:4px;">深夜开始 (startTime)</div><input id="ln-start" type="text" /></div>
-            <div><div class="subtext" style="margin-bottom:4px;">深夜结束 (endTime)</div><input id="ln-end" type="text" /></div>
-            <div><div class="subtext" style="margin-bottom:4px;">深夜巡逻间隔 秒 (intervalSeconds)</div><input id="ln-interval" type="text" /></div>
-            <div class="check-row"><input id="pc-enabled" type="checkbox" /><label for="pc-enabled">启用平时定时巡检 (periodicChimeIn)</label></div>
-            <div><div class="subtext" style="margin-bottom:4px;">巡检周期 秒 (intervalSeconds)</div><input id="pc-interval" type="text" /></div>
-            <div><div class="subtext" style="margin-bottom:4px;">额度巡检间隔 秒 (quota.pollIntervalSeconds)</div><input id="quota-interval" type="text" /></div>
-          </div>
-        </div>
-          </div>
-          <div id="sec-eng-concurrency" class="anchor-section" hidden>
-            <!-- 5.5 并发调度与引用策略 -->
-        <div class="card" >
-          <div class="card-header">
-            <div>
-              <h3 class="card-title">并发调度与引用策略 (concurrency)</h3>
-              <div class="subtext">独立 Decision 线程与 AGY 生成线程分离；排队过时放弃阈值已迁移至「阈值设置」标签页</div>
-            </div>
-            <div class="actions">
-              <button type="button" data-switch-tab="thresholds" data-anchor-target="sec-th-context">前往队列阈值</button>
-              <button class="primary" data-save-visual-msg="并发与引用策略已保存并热重载">保存并发配置</button>
-            </div>
-          </div>
-          <div class="form-grid">
-            <div class="check-row"><input id="conc-enabled" type="checkbox" /><label for="conc-enabled">启用智能混合并发调度 (enabled)</label></div>
-            <div class="check-row"><input id="conc-quote-busy" type="checkbox" /><label for="conc-quote-busy">主 AGY 忙碌期间触发回复强制引用 (quoteWhenBusy)</label></div>
-            <div class="check-row"><input id="conc-sync-main" type="checkbox" /><label for="conc-sync-main">副槽位并发回复后同步回主对话上下文 (syncFastReplyToMain)</label></div>
-            <div><div class="subtext" style="margin-bottom:4px;">预热快反副槽位数量 (0~4，主线程忙碌时并行响应 @ 与私聊)</div><input id="conc-pool-size" type="text" /></div>
-          </div>
-        </div>
-          </div>
-        </div>
-      </div>
-    </section>
-
-    <!-- Tab 5: Dedicated Threshold Settings -->
-    <section id="tab-thresholds" class="tab-pane" role="tabpanel" aria-labelledby="nav-thresholds">
-      <div class="anchor-layout">
-        <nav class="anchor-nav" aria-label="阈值设置目录">
-          <div class="anchor-nav-title">目录导航</div>
-          <button type="button" class="anchor-link active" aria-current="page" data-anchor-target="sec-th-decision">决策与巡检阈值</button>
-          <button type="button" class="anchor-link" data-anchor-target="sec-th-memory">记忆与容量阈值</button>
-          <button type="button" class="anchor-link" data-anchor-target="sec-th-context">上下文与缓存阈值</button>
-          <button type="button" class="anchor-link" data-anchor-target="sec-th-chats">单会话覆盖阈值</button>
-          <button type="button" class="anchor-link" data-anchor-target="sec-th-members">群聊单成员阈值</button>
-          <div class="anchor-nav-action">
-            <button type="button" class="primary btn-save-all-visual" style="width:100%;">保存全部设置</button>
-          </div>
-        </nav>
-        <div class="anchor-content">
-          <div id="sec-th-decision" class="anchor-section">
             <div class="card">
               <div class="card-header">
                 <div>
-                  <h3 class="card-title">决策、巡检与额度全局阈值</h3>
-                  <div class="subtext">概率阈值范围 0~1，越高越克制；群聊单成员若已单独覆写，将优先使用成员阈值</div>
+                  <h3 class="card-title">巡检、深夜与并发</h3>
+                  <div class="subtext">把定时巡检开关、深夜时段、插话阈值与并发调度集中在一处调节</div>
                 </div>
-                <button type="button" class="primary btn-save-all-visual">保存阈值设置</button>
               </div>
-              <div class="form-grid">
-                <div><div class="subtext" style="margin-bottom:4px;">群聊活跃窗口插话阈值 (decision.chimeInThreshold)</div><input id="dec-chime-th" type="text" value="0.6" /></div>
-                <div><div class="subtext" style="margin-bottom:4px;">联网搜索判定阈值 (decision.webSearchThreshold)</div><input id="dec-search-th" type="text" value="0.65" /></div>
-                <div><div class="subtext" style="margin-bottom:4px;">平时定时巡检接话阈值 (periodicChimeIn.threshold)</div><input id="pc-threshold" type="text" value="0.65" /></div>
-                <div><div class="subtext" style="margin-bottom:4px;">深夜时段插话阈值 (lateNight.chimeInThreshold)</div><input id="ln-threshold" type="text" value="0.55" /></div>
-                <div><div class="subtext" style="margin-bottom:4px;">额度耗尽判定阈值 (quota.exhaustedThreshold)</div><input id="quota-exhausted-th" type="text" value="0.001" /></div>
-                <div class="check-row"><input id="dec-include-images" type="checkbox" /><label for="dec-include-images">接话与联网 Decision 判定也附带图片（默认关闭以保持低延迟）</label></div>
+
+              <div class="settings-group">
+                <div class="settings-group-head">
+                  <div>
+                    <h4 class="settings-group-title">平时定时巡检</h4>
+                    <p class="settings-group-desc">在无人 @ 时按固定间隔检查群聊是否值得接话</p>
+                  </div>
+                </div>
+                <div class="toggle-list">
+                  <label class="toggle-row" for="pc-enabled">
+                    <span class="toggle-copy"><span class="toggle-title">启用平时定时巡检</span></span>
+                    <input id="pc-enabled" class="toggle-switch" type="checkbox" />
+                  </label>
+                </div>
+                <div class="field-grid">
+                  <div class="field">
+                    <label class="field-label" for="pc-interval">巡检周期（秒）</label>
+                    <input id="pc-interval" type="text" />
+                  </div>
+                  <div class="range-field">
+                    <div class="range-field-head">
+                      <label for="pc-threshold">平时接话阈值</label>
+                      <span class="range-pct" data-pct-for="pc-threshold">65%</span>
+                    </div>
+                    <div class="range-field-row">
+                      <input class="range-slider" type="range" min="0" max="1" step="0.01" data-range-for="pc-threshold" aria-label="平时接话阈值滑块" />
+                      <input id="pc-threshold" class="range-num" type="number" step="0.01" min="0" max="1" value="0.65" />
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              <div class="settings-group">
+                <div class="settings-group-head">
+                  <div>
+                    <h4 class="settings-group-title">深夜独立巡逻</h4>
+                    <p class="settings-group-desc">指定时段内使用独立的巡逻频率与接话阈值</p>
+                  </div>
+                </div>
+                <div class="toggle-list">
+                  <label class="toggle-row" for="ln-enabled">
+                    <span class="toggle-copy"><span class="toggle-title">启用深夜独立巡逻参数</span></span>
+                    <input id="ln-enabled" class="toggle-switch" type="checkbox" />
+                  </label>
+                </div>
+                <div class="field-grid">
+                  <div class="field">
+                    <label class="field-label" for="ln-start">开始时间</label>
+                    <input id="ln-start" type="text" placeholder="00:45" />
+                  </div>
+                  <div class="field">
+                    <label class="field-label" for="ln-end">结束时间</label>
+                    <input id="ln-end" type="text" placeholder="06:00" />
+                  </div>
+                  <div class="field">
+                    <label class="field-label" for="ln-interval">巡逻间隔（秒）</label>
+                    <input id="ln-interval" type="text" />
+                  </div>
+                  <div class="range-field">
+                    <div class="range-field-head">
+                      <label for="ln-threshold">深夜插话阈值</label>
+                      <span class="range-pct" data-pct-for="ln-threshold">55%</span>
+                    </div>
+                    <div class="range-field-row">
+                      <input class="range-slider" type="range" min="0" max="1" step="0.01" data-range-for="ln-threshold" aria-label="深夜插话阈值滑块" />
+                      <input id="ln-threshold" class="range-num" type="number" step="0.01" min="0" max="1" value="0.55" />
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              <div class="settings-group">
+                <div class="settings-group-head">
+                  <div>
+                    <h4 class="settings-group-title">并发调度与额度巡检</h4>
+                  </div>
+                </div>
+                <div class="toggle-list">
+                  <label class="toggle-row" for="conc-enabled">
+                    <span class="toggle-copy">
+                      <span class="toggle-title">启用智能混合并发调度</span>
+                      <span class="toggle-desc">独立 Decision 判定线程与主生成线程并行运行</span>
+                    </span>
+                    <input id="conc-enabled" class="toggle-switch" type="checkbox" />
+                  </label>
+                  <label class="toggle-row" for="conc-quote-busy">
+                    <span class="toggle-copy"><span class="toggle-title">主线程忙碌期间回复强制引用</span></span>
+                    <input id="conc-quote-busy" class="toggle-switch" type="checkbox" />
+                  </label>
+                  <label class="toggle-row" for="conc-sync-main">
+                    <span class="toggle-copy"><span class="toggle-title">副槽位回复后同步回主对话上下文</span></span>
+                    <input id="conc-sync-main" class="toggle-switch" type="checkbox" />
+                  </label>
+                </div>
+                <div class="field-grid">
+                  <div class="field">
+                    <label class="field-label" for="conc-pool-size">预热快反副槽位数量（0~4）</label>
+                    <input id="conc-pool-size" type="text" />
+                  </div>
+                  <div class="field">
+                    <label class="field-label" for="conc-stale-sec">排队插话超时放弃（秒，0 关闭）</label>
+                    <input id="conc-stale-sec" type="text" />
+                  </div>
+                  <div class="field">
+                    <label class="field-label" for="conc-stale-msgs">放弃所需群聊新增消息数</label>
+                    <input id="conc-stale-msgs" type="text" />
+                  </div>
+                  <div class="field">
+                    <label class="field-label" for="quota-interval">额度巡检间隔（秒）</label>
+                    <input id="quota-interval" type="text" />
+                  </div>
+                  <div class="field">
+                    <label class="field-label" for="quota-exhausted-th">额度耗尽判定阈值</label>
+                    <input id="quota-exhausted-th" type="text" value="0.001" />
+                  </div>
+                </div>
               </div>
             </div>
           </div>
 
-          <div id="sec-th-memory" class="anchor-section" hidden>
-            <div class="card">
-              <div class="card-header">
-                <div>
-                  <h3 class="card-title">记忆双档阈值、TTL 与容量上限</h3>
-                  <div class="subtext">记忆巡检默认携带窗口内全部图片与表情包；低档阈值不能高于高档阈值</div>
-                </div>
-                <button type="button" class="primary btn-save-all-visual">保存阈值设置</button>
-              </div>
-              <div class="form-grid">
-                <div><div class="subtext" style="margin-bottom:4px;">低档阈值 / 进入二级记忆 0~1 (secondaryMemorizeThreshold)</div><input id="mem-secondary-threshold" type="text" /></div>
-                <div><div class="subtext" style="margin-bottom:4px;">高档阈值 / 进入长期记忆 0~1 (memorizeThreshold)</div><input id="mem-threshold" type="text" /></div>
-                <div><div class="subtext" style="margin-bottom:4px;">二级记忆默认/手动有效期（小时） (secondaryTtlHours)</div><input id="mem-secondary-ttl-hours" type="text" /></div>
-                <div><div class="subtext" style="margin-bottom:4px;">独立记忆线程扫描间隔（秒） (scanIntervalSeconds)</div><input id="mem-scan-interval" type="text" /></div>
-                <div><div class="subtext" style="margin-bottom:4px;">单会话记忆上限条数 (maxEntriesPerChat)</div><input id="mem-max-chat" type="text" /></div>
-                <div><div class="subtext" style="margin-bottom:4px;">全局核心记忆上限条数 (maxGlobalEntries)</div><input id="mem-max-global" type="text" /></div>
-                <div><div class="subtext" style="margin-bottom:4px;">新会话开场注入的核心记忆条数 (coreInjectCount)</div><input id="mem-core-inject" type="text" /></div>
-                <div><div class="subtext" style="margin-bottom:4px;">每轮按相关性动态检索召回条数 (recallTopK)</div><input id="mem-recall-k" type="text" /></div>
-              </div>
-            </div>
-          </div>
-
+          <!-- 6. 上下文与缓存 -->
           <div id="sec-th-context" class="anchor-section" hidden>
             <div class="card">
               <div class="card-header">
                 <div>
-                  <h3 class="card-title">上下文、并发队列与缓存清理阈值</h3>
-                  <div class="subtext">系统每天本地时间 00:20 自动清理沙箱 media/、_outbox/ 及根目录中超过保留天数的非隐藏缓存文件</div>
-                </div>
-                <div class="actions">
-                  <button type="button" id="btn-run-cache-cleanup">立即清理过期缓存</button>
-                  <button type="button" class="primary btn-save-all-visual">保存阈值设置</button>
+                  <h3 class="card-title">上下文与缓存</h3>
+                  <div class="subtext">管理会话压缩、自动换新与本地沙箱缓存清理</div>
                 </div>
               </div>
-              <div class="form-grid">
-                <div><div class="subtext" style="margin-bottom:4px;">压缩触发轮数 (maxTurnsBeforeCompact)</div><input id="ctx-max-turns" type="text" /></div>
-                <div><div class="subtext" style="margin-bottom:4px;">压缩触发累计字符数（仅启用压缩时生效）</div><input id="ctx-max-chars" type="text" /></div>
-                <div><div class="subtext" style="margin-bottom:4px;">换新会话前压缩次数 (maxCompactionsBeforeReset)</div><input id="ctx-max-comp" type="text" /></div>
-                <div><div class="subtext" style="margin-bottom:4px;">总结回溯小时 (summaryLookbackHours)</div><input id="ctx-summary-h" type="text" /></div>
-                <div><div class="subtext" style="margin-bottom:4px;">历史保留小时 (historyRetentionHours)</div><input id="ctx-retain-h" type="text" /></div>
-                <div><div class="subtext" style="margin-bottom:4px;">无应答自动换新分钟数（0 关闭）</div><input id="ctx-idle-min" type="text" /></div>
-                <div><div class="subtext" style="margin-bottom:4px;">换新最小输入 Token (idleResetMinInputTokens)</div><input id="ctx-idle-tok" type="text" /></div>
-                <div><div class="subtext" style="margin-bottom:4px;">上下文窗口大小 (contextWindowTokens)</div><input id="ctx-window" type="text" /></div>
-                <div><div class="subtext" style="margin-bottom:4px;">被@触发附带上下文条数 (mentionContextMessages)</div><input id="ctx-mention-bg" type="text" /></div>
-                <div><div class="subtext" style="margin-bottom:4px;">空@消息仅考虑前文条数 (emptyMentionContextMessages)</div><input id="ctx-empty-mention-bg" type="text" /></div>
-                <div><div class="subtext" style="margin-bottom:4px;">群聊普通回复背景条数 (groupBackgroundMessages)</div><input id="ctx-group-bg" type="text" /></div>
-                <div><div class="subtext" style="margin-bottom:4px;">引用前读取条数 (quoteContextBefore)</div><input id="ctx-quote-before" type="text" /></div>
-                <div><div class="subtext" style="margin-bottom:4px;">引用后读取条数 (quoteContextAfter)</div><input id="ctx-quote-after" type="text" /></div>
-                <div><div class="subtext" style="margin-bottom:4px;">定时巡检单次读取上限（条） (periodicBufferMaxMessages)</div><input id="ctx-periodic-max" type="text" /></div>
-                <div><div class="subtext" style="margin-bottom:4px;">忙碌期间排队合并上限（条） (queuedMergeMaxMessages)</div><input id="ctx-queued-max" type="text" /></div>
-                <div><div class="subtext" style="margin-bottom:4px;">总结回溯最大读取条数 (summaryMaxMessages)</div><input id="ctx-summary-max" type="text" /></div>
-                <div><div class="subtext" style="margin-bottom:4px;">私聊快反副槽位附带最近消息条数 (fastReplyDirectContextMessages)</div><input id="ctx-direct-fast-bg" type="text" /></div>
-                <div><div class="subtext" style="margin-bottom:4px;">排队普通插话超时放弃秒数（0 关闭）</div><input id="conc-stale-sec" type="text" /></div>
-                <div><div class="subtext" style="margin-bottom:4px;">放弃所需群聊新增消息数 (staleQueueMinNewMessages)</div><input id="conc-stale-msgs" type="text" /></div>
-                <div><div class="subtext" style="margin-bottom:4px;">媒体最大缓存文件数（0 仅按天数清理）</div><input id="media-cache" type="text" /></div>
-                <div><div class="subtext" style="margin-bottom:4px;">文件缓存保留天数（每天 00:20 清理，默认 14）</div><input id="media-retention-days" type="text" /></div>
+
+              <div class="settings-group">
+                <div class="settings-group-head">
+                  <div>
+                    <h4 class="settings-group-title">压缩与换新</h4>
+                  </div>
+                </div>
+                <div class="toggle-list">
+                  <label class="toggle-row" for="ctx-enable-compaction">
+                    <span class="toggle-copy">
+                      <span class="toggle-title">启用上下文压缩</span>
+                      <span class="toggle-desc">达到轮数或字符上限后自动摘要压缩，延缓会话膨胀</span>
+                    </span>
+                    <input id="ctx-enable-compaction" class="toggle-switch" type="checkbox" />
+                  </label>
+                  <label class="toggle-row" for="ctx-quote-enabled">
+                    <span class="toggle-copy">
+                      <span class="toggle-title">引用消息展开前后上下文</span>
+                      <span class="toggle-desc">回复引用消息时自动补充原消息前后的聊天片段</span>
+                    </span>
+                    <input id="ctx-quote-enabled" class="toggle-switch" type="checkbox" />
+                  </label>
+                </div>
+                <div class="field-grid">
+                  <div class="field">
+                    <label class="field-label" for="ctx-max-turns">压缩触发轮数</label>
+                    <input id="ctx-max-turns" type="text" />
+                  </div>
+                  <div class="field">
+                    <label class="field-label" for="ctx-max-chars">压缩触发累计字符数</label>
+                    <input id="ctx-max-chars" type="text" />
+                  </div>
+                  <div class="field">
+                    <label class="field-label" for="ctx-max-comp">换新会话前最大压缩次数</label>
+                    <input id="ctx-max-comp" type="text" />
+                  </div>
+                  <div class="field">
+                    <label class="field-label" for="ctx-idle-min">无应答自动换新（分钟，0 关闭）</label>
+                    <input id="ctx-idle-min" type="text" />
+                  </div>
+                  <div class="field">
+                    <label class="field-label" for="ctx-idle-tok">换新最小输入 Token</label>
+                    <input id="ctx-idle-tok" type="text" />
+                  </div>
+                  <div class="field">
+                    <label class="field-label" for="ctx-window">上下文窗口大小（Tokens）</label>
+                    <input id="ctx-window" type="text" />
+                  </div>
+                  <div class="field">
+                    <label class="field-label" for="ctx-summary-h">总结回溯时长（小时）</label>
+                    <input id="ctx-summary-h" type="text" />
+                  </div>
+                  <div class="field">
+                    <label class="field-label" for="ctx-retain-h">历史保留时长（小时）</label>
+                    <input id="ctx-retain-h" type="text" />
+                  </div>
+                </div>
+
+                <details class="settings-disclosure">
+                  <summary>消息附带条数高级微调</summary>
+                  <div class="disclosure-body">
+                    <div class="field-grid">
+                      <div class="field">
+                        <label class="field-label" for="ctx-mention-bg">被 @ 触发附带上下文条数</label>
+                        <input id="ctx-mention-bg" type="text" />
+                      </div>
+                      <div class="field">
+                        <label class="field-label" for="ctx-empty-mention-bg">空 @ 消息前文条数</label>
+                        <input id="ctx-empty-mention-bg" type="text" />
+                      </div>
+                      <div class="field">
+                        <label class="field-label" for="ctx-group-bg">群聊普通回复背景条数</label>
+                        <input id="ctx-group-bg" type="text" />
+                      </div>
+                      <div class="field">
+                        <label class="field-label" for="ctx-direct-fast-bg">私聊快反槽位附带条数</label>
+                        <input id="ctx-direct-fast-bg" type="text" />
+                      </div>
+                      <div class="field">
+                        <label class="field-label" for="ctx-quote-before">引用前读取条数</label>
+                        <input id="ctx-quote-before" type="text" />
+                      </div>
+                      <div class="field">
+                        <label class="field-label" for="ctx-quote-after">引用后读取条数</label>
+                        <input id="ctx-quote-after" type="text" />
+                      </div>
+                      <div class="field">
+                        <label class="field-label" for="ctx-periodic-max">定时巡检单次读取上限</label>
+                        <input id="ctx-periodic-max" type="text" />
+                      </div>
+                      <div class="field">
+                        <label class="field-label" for="ctx-queued-max">忙碌期间排队合并上限</label>
+                        <input id="ctx-queued-max" type="text" />
+                      </div>
+                      <div class="field">
+                        <label class="field-label" for="ctx-summary-max">总结回溯最大读取条数</label>
+                        <input id="ctx-summary-max" type="text" />
+                      </div>
+                    </div>
+                  </div>
+                </details>
+              </div>
+
+              <div class="settings-group">
+                <div class="settings-group-head">
+                  <div>
+                    <h4 class="settings-group-title">媒体缓存清理</h4>
+                    <p class="settings-group-desc">每天本地时间 00:20 自动清理过期缓存文件</p>
+                  </div>
+                  <button type="button" class="compact" id="btn-run-cache-cleanup">立即清理过期缓存</button>
+                </div>
+                <div class="field-grid">
+                  <div class="field">
+                    <label class="field-label" for="media-cache">媒体最大缓存文件数（0 仅按天数）</label>
+                    <input id="media-cache" type="text" />
+                  </div>
+                  <div class="field">
+                    <label class="field-label" for="media-retention-days">文件缓存保留天数（默认 14）</label>
+                    <input id="media-retention-days" type="text" />
+                  </div>
+                </div>
               </div>
             </div>
           </div>
 
-          <div id="sec-th-chats" class="anchor-section" hidden>
+          <!-- 7. 记忆策略与阈值 -->
+          <div id="sec-mem-params" class="anchor-section" hidden>
             <div class="card">
               <div class="card-header">
                 <div>
-                  <h3 class="card-title">单会话覆盖阈值 (watchChats[])</h3>
-                  <div class="subtext">留空表示继承全局默认阈值；修改后点击保存即可热重载生效</div>
+                  <h3 class="card-title">记忆策略与阈值</h3>
+                  <div class="subtext">统一配置分层 Wiki 记忆开关、提取审批、双档概率阈值与夜间 Dreaming</div>
                 </div>
-                <button type="button" class="primary btn-save-all-visual">保存阈值设置</button>
+                <button type="button" class="compact" data-switch-tab="memory" data-anchor-target="sec-mem-diary">管理记忆库 ↗</button>
               </div>
-              <div class="member-th-toolbar">
-                <select id="th-chat-select" aria-label="选择监听会话" style="max-width:360px;"></select>
-                <button type="button" id="btn-th-chat-clear">清空该会话覆写</button>
+
+              <div class="toggle-list">
+                <label class="toggle-row" for="mem-enabled">
+                  <span class="toggle-copy">
+                    <span class="toggle-title">启用长期记忆总开关</span>
+                    <span class="toggle-desc">关闭后不读写、不向对话注入任何 Wiki 记忆</span>
+                  </span>
+                  <input id="mem-enabled" class="toggle-switch" type="checkbox" />
+                </label>
+                <label class="toggle-row" for="mem-require-approval">
+                  <span class="toggle-copy">
+                    <span class="toggle-title">在线提取需要管理员审批</span>
+                    <span class="toggle-desc">私聊与群聊统一跟随；疑似指令注入与 global 永远强制拦截</span>
+                  </span>
+                  <input id="mem-require-approval" class="toggle-switch" type="checkbox" />
+                </label>
+                <label class="toggle-row" for="mem-daily-organize">
+                  <span class="toggle-copy">
+                    <span class="toggle-title">启用每日离线 Dreaming 巩固</span>
+                    <span class="toggle-desc">夜间自动核验纠错、去重、清理过期近期记忆并生成可回滚快照</span>
+                  </span>
+                  <input id="mem-daily-organize" class="toggle-switch" type="checkbox" />
+                </label>
+                <label class="toggle-row" for="mem-embedding-enabled">
+                  <span class="toggle-copy">
+                    <span class="toggle-title">启用 Gemini Embedding 混合检索</span>
+                    <span class="toggle-desc">失败时自动降级到词法与实体直查</span>
+                  </span>
+                  <input id="mem-embedding-enabled" class="toggle-switch" type="checkbox" />
+                </label>
+                <label class="toggle-row" for="mem-allow-cross-group">
+                  <span class="toggle-copy">
+                    <span class="toggle-title">私聊单向只读穿透群档案</span>
+                    <span class="toggle-desc">群聊永远禁止穿透读取私聊或其他群记忆</span>
+                  </span>
+                  <input id="mem-allow-cross-group" class="toggle-switch" type="checkbox" />
+                </label>
+                <label class="toggle-row" for="mem-allow-group-auto">
+                  <span class="toggle-copy">
+                    <span class="toggle-title">群聊保留兼容标记</span>
+                    <span class="toggle-desc">旧版配置兼容开关 (allowGroupAutoMemory)</span>
+                  </span>
+                  <input id="mem-allow-group-auto" class="toggle-switch" type="checkbox" />
+                </label>
               </div>
-              <div class="form-grid" id="th-chat-form-grid">
-                <div><div class="subtext" style="margin-bottom:4px;">被@后活跃窗口秒数 (activeWindowSeconds)</div><input id="th-chat-active-win" type="text" placeholder="继承全局 (60)" /></div>
-                <div><div class="subtext" style="margin-bottom:4px;">活跃窗口最大插话次数 (maxChimeInsPerWindow)</div><input id="th-chat-max-chime" type="text" placeholder="继承全局 (3)" /></div>
-                <div><div class="subtext" style="margin-bottom:4px;">消息防抖合并毫秒数 (debounceMs)</div><input id="th-chat-debounce" type="text" placeholder="群2000 / 私5000" /></div>
-                <div><div class="subtext" style="margin-bottom:4px;">近期上下文参考条数 (recentContextMessages)</div><input id="th-chat-recent-ctx" type="text" placeholder="继承全局 (10)" /></div>
-                <div><div class="subtext" style="margin-bottom:4px;">空@消息仅考虑前文条数 (emptyMentionContextMessages)</div><input id="th-chat-empty-mention-ctx" type="text" placeholder="继承全局 (3)" /></div>
-                <div><div class="subtext" style="margin-bottom:4px;">群聊白天巡检间隔秒数 (periodicChimeInIntervalSeconds)</div><input id="th-chat-pc-interval" type="text" placeholder="继承全局" /></div>
-                <div><div class="subtext" style="margin-bottom:4px;">群聊白天巡检接话阈值 0~1 (periodicChimeInThreshold)</div><input id="th-chat-pc-th" type="text" placeholder="继承全局" /></div>
-                <div><div class="subtext" style="margin-bottom:4px;">空闲自动换新分钟数 (idleResetMinutes)</div><input id="th-chat-idle-min" type="text" placeholder="继承全局" /></div>
-                <div><div class="subtext" style="margin-bottom:4px;">空闲换新最小输入 Token (idleResetMinInputTokens)</div><input id="th-chat-idle-tok" type="text" placeholder="继承全局" /></div>
+
+              <div class="range-grid">
+                <div class="range-field">
+                  <div class="range-field-head">
+                    <label for="mem-secondary-threshold">低档阈值（进入二级/近期记忆）</label>
+                    <span class="range-pct" data-pct-for="mem-secondary-threshold">43%</span>
+                  </div>
+                  <div class="range-field-row">
+                    <input class="range-slider" type="range" min="0" max="1" step="0.01" data-range-for="mem-secondary-threshold" aria-label="低档记忆阈值滑块" />
+                    <input id="mem-secondary-threshold" class="range-num" type="number" step="0.01" min="0" max="1" />
+                  </div>
+                </div>
+                <div class="range-field">
+                  <div class="range-field-head">
+                    <label for="mem-threshold">高档阈值（进入长期记忆）</label>
+                    <span class="range-pct" data-pct-for="mem-threshold">67%</span>
+                  </div>
+                  <div class="range-field-row">
+                    <input class="range-slider" type="range" min="0" max="1" step="0.01" data-range-for="mem-threshold" aria-label="高档记忆阈值滑块" />
+                    <input id="mem-threshold" class="range-num" type="number" step="0.01" min="0" max="1" />
+                  </div>
+                </div>
               </div>
+
+              <div class="field-grid">
+                <div class="field">
+                  <label class="field-label" for="mem-provider">在线提炼引擎</label>
+                  <select id="mem-provider">
+                    <option value="aistudio_first">优先 AI Studio（未配置回退 Antigravity CLI）</option>
+                    <option value="agy_only">仅使用 Antigravity CLI 副槽位</option>
+                  </select>
+                </div>
+                <div class="field">
+                  <label class="field-label" for="mem-direct-idle-sec">私聊短静默聚合触发（秒）</label>
+                  <input id="mem-direct-idle-sec" type="number" min="15" max="600" placeholder="75" />
+                </div>
+                <div class="field">
+                  <label class="field-label" for="mem-secondary-ttl-hours">二级记忆默认有效期（小时）</label>
+                  <input id="mem-secondary-ttl-hours" type="text" />
+                </div>
+                <div class="field">
+                  <label class="field-label" for="mem-scan-interval">记忆线程扫描间隔（秒）</label>
+                  <input id="mem-scan-interval" type="text" />
+                </div>
+                <div class="field">
+                  <label class="field-label" for="mem-dream-provider">Dreaming 执行引擎</label>
+                  <select id="mem-dream-provider">
+                    <option value="aistudio">AI Studio API（推荐）</option>
+                    <option value="agy">Antigravity CLI 副槽位</option>
+                  </select>
+                </div>
+                <div class="field">
+                  <label class="field-label">每日做梦时间（时 / 分）</label>
+                  <div style="display:flex;gap:8px;">
+                    <input id="mem-dream-hour" type="number" min="0" max="23" placeholder="4" aria-label="每日做梦时间（时）" />
+                    <input id="mem-dream-minute" type="number" min="0" max="59" placeholder="0" aria-label="每日做梦时间（分）" />
+                  </div>
+                </div>
+                <div class="field">
+                  <label class="field-label" for="mem-dream-model">Dreaming 覆写模型（可选）</label>
+                  <input id="mem-dream-model" type="text" placeholder="留空跟随引擎默认" />
+                </div>
+                <div class="field field-span-2">
+                  <label class="field-label sr-only" for="mem-dream-effort">Dreaming 思考强度</label>
+                  <select id="mem-dream-effort">
+                    <option value="">跟随默认</option>
+                    <option value="minimal">minimal</option>
+                    <option value="low">low</option>
+                    <option value="medium">medium</option>
+                    <option value="high">high</option>
+                  </select>
+                </div>
+              </div>
+
+              <details class="settings-disclosure">
+                <summary>容量与召回上限</summary>
+                <div class="disclosure-body">
+                  <div class="field-grid">
+                    <div class="field">
+                      <label class="field-label" for="mem-max-chat">单会话记忆上限条数</label>
+                      <input id="mem-max-chat" type="text" />
+                    </div>
+                    <div class="field">
+                      <label class="field-label" for="mem-max-global">全局核心记忆上限条数</label>
+                      <input id="mem-max-global" type="text" />
+                    </div>
+                    <div class="field">
+                      <label class="field-label" for="mem-core-inject">新会话注入核心记忆条数</label>
+                      <input id="mem-core-inject" type="text" />
+                    </div>
+                    <div class="field">
+                      <label class="field-label" for="mem-recall-k">每轮动态召回条数</label>
+                      <input id="mem-recall-k" type="text" />
+                    </div>
+                  </div>
+                </div>
+              </details>
             </div>
           </div>
 
+          <!-- 8. 会话与成员微调 -->
           <div id="sec-th-members" class="anchor-section" hidden>
             <div class="card">
               <div class="card-header">
                 <div>
-                  <h3 class="card-title">群聊单成员专属阈值</h3>
-                  <div class="subtext">可针对群聊内每位成员覆写 6 项概率阈值（留空则继承群级 / 全局）；同一批次多人发言时取有效阈值最低值（最易触发者）</div>
+                  <h3 class="card-title">会话与成员微调</h3>
+                  <div class="subtext">留空表示继承全局默认阈值；默认仅显示已自定义成员，避免长列表刷屏</div>
                 </div>
-                <div class="actions">
-                  <button type="button" id="btn-th-members-refresh">刷新群成员</button>
-                  <button type="button" class="primary btn-save-all-visual">保存阈值设置</button>
+                <div class="segmented" role="tablist" aria-label="覆盖维度切换">
+                  <button type="button" class="subtab active" role="tab" aria-selected="true" data-th-subtab="chats">单会话覆盖</button>
+                  <button type="button" class="subtab" role="tab" aria-selected="false" data-th-subtab="members">群聊单成员</button>
                 </div>
               </div>
-              <div class="member-th-toolbar">
-                <select id="th-member-group-select" aria-label="选择群聊" style="max-width:300px;"></select>
-                <input id="th-member-search" type="text" placeholder="搜索昵称 / 曾用名 / wxid..." style="max-width:240px;" />
-                <label class="check-row" style="min-height:40px;align-self:center;margin:0;padding:0 4px;">
-                  <input id="th-member-only-custom" type="checkbox" />
-                  <span>仅显示已自定义</span>
-                </label>
-              </div>
-              <div class="member-th-toolbar" style="padding-top:10px;border-top:1px solid var(--border);">
-                <input id="th-member-manual-id" type="text" placeholder="离线手动添加成员 wxid..." style="max-width:260px;" />
-                <input id="th-member-manual-name" type="text" placeholder="备注昵称（可选）" style="max-width:200px;" />
-                <button type="button" id="btn-th-member-add">添加成员</button>
-              </div>
-              <div id="th-members-list" class="member-th-list">
-                <div class="subtext" style="padding:12px;">请先选择监听中的群聊</div>
-              </div>
-            </div>
-          </div>
-        </div>
-      </div>
-    </section>
 
-    <!-- Tab 6: System & Security (sticky left anchor nav + right form stream) -->
-    <section id="tab-system" class="tab-pane" role="tabpanel" aria-labelledby="nav-system">
-      <div class="anchor-layout">
-        <nav class="anchor-nav" aria-label="系统与安全目录">
-          <div class="anchor-nav-title">目录导航</div>
-          <button type="button" class="anchor-link active" aria-current="page" data-anchor-target="sec-sys-wx">微信与媒体</button>
-          <button type="button" class="anchor-link" data-anchor-target="sec-sys-stickers">表情包库管理</button>
-          <button type="button" class="anchor-link" data-anchor-target="sec-sys-links">外链安全检测</button>
-          <button type="button" class="anchor-link" data-anchor-target="sec-sys-auth">认证与 Passkey</button>
-          <button type="button" class="anchor-link" data-anchor-target="sec-sys-restart">服务重启与维护</button>
-          <button type="button" class="anchor-link" data-anchor-target="sec-sys-json">settings.json 源码</button>
-          <div class="anchor-nav-action">
-            <button type="button" class="primary btn-save-all-visual" style="width:100%;">保存全部设置</button>
-          </div>
-        </nav>
-        <div class="anchor-content">
-          <div id="sec-sys-wx" class="anchor-section">
-            <!-- 6. 媒体识别 & 微信 / Bot / WebUI 基础配置 -->
-        <div class="card" >
-          <div class="card-header">
-            <div>
-              <h3 class="card-title">微信 (wx)、媒体识图与服务配置</h3>
-              <div class="subtext">修改 Web UI host/port 需重启生效，其余配置保存即热重载</div>
+              <div id="sec-th-chats" class="th-subpane" data-th-subpane="chats">
+                <div class="member-th-toolbar">
+                  <select id="th-chat-select" aria-label="选择监听会话" style="max-width:360px;"></select>
+                  <button type="button" class="compact" id="btn-th-chat-clear">清空该会话覆写</button>
+                </div>
+                <div class="field-grid" id="th-chat-form-grid">
+                  <div class="field">
+                    <label class="field-label" for="th-chat-active-win">被 @ 后活跃窗口（秒）</label>
+                    <input id="th-chat-active-win" type="text" placeholder="继承全局 (60)" />
+                  </div>
+                  <div class="field">
+                    <label class="field-label" for="th-chat-max-chime">活跃窗口最大插话次数</label>
+                    <input id="th-chat-max-chime" type="text" placeholder="继承全局 (3)" />
+                  </div>
+                  <div class="field">
+                    <label class="field-label" for="th-chat-debounce">消息防抖合并（毫秒）</label>
+                    <input id="th-chat-debounce" type="text" placeholder="群 2000 / 私 5000" />
+                  </div>
+                  <div class="field">
+                    <label class="field-label" for="th-chat-recent-ctx">近期上下文参考条数</label>
+                    <input id="th-chat-recent-ctx" type="text" placeholder="继承全局 (10)" />
+                  </div>
+                  <div class="field">
+                    <label class="field-label" for="th-chat-empty-mention-ctx">空 @ 消息前文条数</label>
+                    <input id="th-chat-empty-mention-ctx" type="text" placeholder="继承全局 (3)" />
+                  </div>
+                  <div class="field">
+                    <label class="field-label" for="th-chat-pc-interval">白天巡检间隔（秒）</label>
+                    <input id="th-chat-pc-interval" type="text" placeholder="继承全局" />
+                  </div>
+                  <div class="field">
+                    <label class="field-label" for="th-chat-pc-th">白天巡检接话阈值 (0~1)</label>
+                    <input id="th-chat-pc-th" type="text" placeholder="继承全局" />
+                  </div>
+                  <div class="field">
+                    <label class="field-label" for="th-chat-idle-min">空闲自动换新（分钟）</label>
+                    <input id="th-chat-idle-min" type="text" placeholder="继承全局" />
+                  </div>
+                  <div class="field">
+                    <label class="field-label" for="th-chat-idle-tok">空闲换新最小输入 Token</label>
+                    <input id="th-chat-idle-tok" type="text" placeholder="继承全局" />
+                  </div>
+                </div>
+              </div>
+
+              <div id="th-sub-members" class="th-subpane" data-th-subpane="members" hidden>
+                <div class="member-th-toolbar">
+                  <select id="th-member-group-select" aria-label="选择群聊" style="max-width:260px;"></select>
+                  <input id="th-member-search" type="text" placeholder="搜索昵称 / 曾用名 / wxid..." style="max-width:240px;" />
+                  <label class="check-row" style="min-height:38px;align-self:center;margin:0;padding:0 4px;">
+                    <input id="th-member-only-custom" type="checkbox" checked />
+                    <span>仅显示已自定义</span>
+                  </label>
+                  <button type="button" class="compact" id="btn-th-members-refresh">刷新群成员</button>
+                  <span id="th-members-summary" class="subtext"></span>
+                </div>
+                <details class="settings-disclosure" style="margin-top:0;margin-bottom:12px;">
+                  <summary>手动添加离线成员 wxid</summary>
+                  <div class="disclosure-body">
+                    <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center;">
+                      <input id="th-member-manual-id" type="text" placeholder="成员 wxid..." style="max-width:260px;" />
+                      <input id="th-member-manual-name" type="text" placeholder="备注昵称（可选）" style="max-width:200px;" />
+                      <button type="button" class="compact" id="btn-th-member-add">添加成员</button>
+                    </div>
+                  </div>
+                </details>
+                <div id="th-members-list" class="member-th-list">
+                  <div class="subtext" style="padding:12px;">请先选择监听中的群聊</div>
+                </div>
+              </div>
             </div>
-            <button class="primary" data-save-visual-msg="微信与基础服务配置已保存并热重载">保存基础配置</button>
           </div>
-          <div class="form-grid">
-            <div style="grid-column:span 2;"><div class="subtext" style="margin-bottom:4px;">wx 可执行文件路径 (wx.binPath)</div><input id="wx-bin-path" type="text"  readonly title="安全策略：可执行路径仅允许通过宿主机本地 settings.json 修改" /></div>
-            <div><div class="subtext" style="margin-bottom:4px;">wx 守护进程地址 (wx.serverUrl，本地 wx serve 监听地址)</div><input id="wx-server-url" type="text" /></div>
-            <div><div class="subtext" style="margin-bottom:4px;">wx 指定账号 (wx.account，可选)</div><input id="wx-account" type="text" /></div>
-            <div><div class="subtext" style="margin-bottom:4px;">断线重连间隔 ms (reconnectDelayMs)</div><input id="wx-reconnect" type="text" /></div>
-            <div><div class="subtext" style="margin-bottom:4px;">发送等待超时 秒 (sendWaitSeconds)</div><input id="wx-send-wait" type="text" /></div>
-            <div><div class="subtext" style="margin-bottom:4px;">Web UI 监听地址 (webUi.host)</div><input id="webui-host" type="text" /></div>
-            <div><div class="subtext" style="margin-bottom:4px;">Web UI 端口 (webUi.port)</div><input id="webui-port" type="text" /></div>
-            <div><div class="subtext" style="margin-bottom:4px;">远程登录有效期 秒（只读锁定，仅本地 settings.json 可改）</div><input id="auth-ttl" type="text" readonly title="安全策略锁定：仅允许通过宿主机本地 settings.json 修改" /></div>
-            <div><div class="subtext" style="margin-bottom:4px;">日志缓存条数 (bot.maxLogEntries)</div><input id="bot-max-logs" type="text" /></div>
-            <div class="check-row"><input id="bot-autostart" type="checkbox" /><label for="bot-autostart">启动时自动监听 (bot.autoStart)</label></div>
-            <div class="check-row"><input id="auth-enabled" type="checkbox" disabled title="安全策略锁定：仅允许通过宿主机本地 settings.json 修改" /><label for="auth-enabled">启用远程访问密码防护（仅本地可改）</label></div>
-            <div class="check-row"><input id="auth-bypass-local" type="checkbox" disabled title="安全策略锁定：仅允许通过宿主机本地 settings.json 修改" /><label for="auth-bypass-local">本地连接自动免密（仅本地可改）</label></div>
-            <div class="check-row"><input id="auth-passkey-2fa" type="checkbox" disabled title="安全策略锁定：仅允许通过宿主机本地 settings.json 修改" /><label for="auth-passkey-2fa">启用 Passkey 两步验证（仅本地可改）</label></div>
-          </div>
-          <div class="form-grid" style="margin-top:14px;padding-top:14px;border-top:1px solid var(--border);">
-            <div class="check-row"><input id="media-enabled" type="checkbox" /><label for="media-enabled">启用媒体识别总开关 (media.enabled)</label></div>
-            <div class="check-row"><input id="media-stickers" type="checkbox" /><label for="media-stickers">查看表情包 (enableStickers)</label></div>
-            <div class="check-row"><input id="media-images" type="checkbox" /><label for="media-images">查看图片 (enableImages)</label></div>
-            <div class="check-row"><input id="media-voice" type="checkbox" /><label for="media-voice">识别语音 (enableVoice)</label></div>
-            <div class="check-row"><input id="media-files" type="checkbox" /><label for="media-files">接收附件文件（仅沙箱内读取，自动拦截可执行文件）</label></div>
-            <div style="grid-column:span 2;"><div class="subtext" style="margin-bottom:4px;">ffmpeg 路径 (media.ffmpegPath)</div><input id="media-ffmpeg" type="text"  readonly title="安全策略：可执行路径仅允许通过宿主机本地 settings.json 修改" /></div>
-            <div><div class="subtext" style="margin-bottom:4px;">下载等待超时 秒 (downloadWaitSeconds)</div><input id="media-wait" type="text" /></div>
-            <div class="check-row"><button type="button" data-switch-tab="thresholds" data-anchor-target="sec-th-context">前往缓存保留阈值</button></div>
-          </div>
-        </div>
-          </div>
-          <div id="sec-sys-stickers" class="anchor-section" hidden>
+
+          <!-- 9. 微信与媒体接收 -->
+          <div id="sec-sys-wx" class="anchor-section" hidden>
             <div class="card">
               <div class="card-header">
                 <div>
-                  <h3 class="card-title">表情包库管理（混合模式 + 自动识图打标）</h3>
-                  <div class="subtext">可同步微信收藏表情或上传本地图片/GIF 入库；模型在对话中会克制地按 [sticker:ID] 自主发送</div>
+                  <h3 class="card-title">微信与媒体接收</h3>
+                  <div class="subtext">修改 Web UI host/port 需重启生效，其余配置保存即热重载</div>
+                </div>
+              </div>
+
+              <div class="settings-group">
+                <div class="settings-group-head">
+                  <div>
+                    <h4 class="settings-group-title">微信连接与基础服务</h4>
+                  </div>
+                </div>
+                <div class="toggle-list">
+                  <label class="toggle-row" for="bot-autostart">
+                    <span class="toggle-copy"><span class="toggle-title">启动时自动监听</span></span>
+                    <input id="bot-autostart" class="toggle-switch" type="checkbox" />
+                  </label>
+                </div>
+                <div class="field-grid">
+                  <div class="field">
+                    <label class="field-label" for="wx-server-url">wx 守护进程地址</label>
+                    <input id="wx-server-url" type="text" />
+                  </div>
+                  <div class="field">
+                    <label class="field-label" for="wx-account">wx 指定账号（可选）</label>
+                    <input id="wx-account" type="text" />
+                  </div>
+                  <div class="field">
+                    <label class="field-label" for="wx-reconnect">断线重连间隔（毫秒）</label>
+                    <input id="wx-reconnect" type="text" />
+                  </div>
+                  <div class="field">
+                    <label class="field-label" for="wx-send-wait">发送等待超时（秒）</label>
+                    <input id="wx-send-wait" type="text" />
+                  </div>
+                  <div class="field">
+                    <label class="field-label" for="webui-host">Web UI 监听地址</label>
+                    <input id="webui-host" type="text" />
+                  </div>
+                  <div class="field">
+                    <label class="field-label" for="webui-port">Web UI 端口</label>
+                    <input id="webui-port" type="text" />
+                  </div>
+                  <div class="field">
+                    <label class="field-label" for="bot-max-logs">日志缓存条数</label>
+                    <input id="bot-max-logs" type="text" />
+                  </div>
+                </div>
+              </div>
+
+              <div class="settings-group">
+                <div class="settings-group-head">
+                  <div>
+                    <h4 class="settings-group-title">媒体识图与附件接收</h4>
+                  </div>
+                </div>
+                <div class="toggle-list">
+                  <label class="toggle-row" for="media-enabled">
+                    <span class="toggle-copy"><span class="toggle-title">启用媒体识别总开关</span></span>
+                    <input id="media-enabled" class="toggle-switch" type="checkbox" />
+                  </label>
+                  <label class="toggle-row" for="media-stickers">
+                    <span class="toggle-copy"><span class="toggle-title">查看表情包</span></span>
+                    <input id="media-stickers" class="toggle-switch" type="checkbox" />
+                  </label>
+                  <label class="toggle-row" for="media-images">
+                    <span class="toggle-copy"><span class="toggle-title">查看图片</span></span>
+                    <input id="media-images" class="toggle-switch" type="checkbox" />
+                  </label>
+                  <label class="toggle-row" for="media-voice">
+                    <span class="toggle-copy"><span class="toggle-title">识别语音</span></span>
+                    <input id="media-voice" class="toggle-switch" type="checkbox" />
+                  </label>
+                  <label class="toggle-row" for="media-files">
+                    <span class="toggle-copy">
+                      <span class="toggle-title">接收附件文件</span>
+                      <span class="toggle-desc">仅沙箱内读取，自动拦截可执行文件</span>
+                    </span>
+                    <input id="media-files" class="toggle-switch" type="checkbox" />
+                  </label>
+                </div>
+                <div class="field-grid">
+                  <div class="field">
+                    <label class="field-label" for="media-wait">下载等待超时（秒）</label>
+                    <input id="media-wait" type="text" />
+                  </div>
+                </div>
+
+                <details class="settings-disclosure">
+                  <summary>安全锁定项（仅宿主机本地 settings.json 可改） <span class="lock-badge">只读锁定</span></summary>
+                  <div class="disclosure-body">
+                    <div class="field-grid">
+                      <div class="field">
+                        <label class="field-label" for="wx-bin-path">wx 可执行文件路径</label>
+                        <input id="wx-bin-path" type="text" readonly title="安全策略：仅允许通过宿主机本地 settings.json 修改" />
+                      </div>
+                      <div class="field">
+                        <label class="field-label" for="media-ffmpeg">ffmpeg 路径</label>
+                        <input id="media-ffmpeg" type="text" readonly title="安全策略：仅允许通过宿主机本地 settings.json 修改" />
+                      </div>
+                    </div>
+                  </div>
+                </details>
+              </div>
+            </div>
+          </div>
+
+          <!-- 10. 表情包库（独立保存） -->
+          <div id="sec-sys-stickers" class="anchor-section" data-standalone-settings="true" hidden>
+            <div class="card">
+              <div class="card-header">
+                <div>
+                  <h3 class="card-title">表情包库</h3>
+                  <div class="subtext">同步微信收藏或上传本地图片/GIF 入库；模型会克制地自主发送</div>
                 </div>
                 <div class="actions">
-                  <button type="button" id="btn-stk-sync">同步微信收藏</button>
-                  <button type="button" class="primary" id="btn-stk-save-cfg">保存表情包策略</button>
+                  <button type="button" class="compact" id="btn-stk-sync">同步微信收藏</button>
+                  <button type="button" class="primary compact" id="btn-stk-save-cfg">保存策略</button>
                 </div>
               </div>
-              <div class="form-grid" style="margin-bottom:14px;">
-                <div class="check-row"><input id="stk-enabled" type="checkbox" checked /><label for="stk-enabled">允许模型自主发表情包</label></div>
-                <div class="check-row"><input id="stk-autotag" type="checkbox" checked /><label for="stk-autotag">入库时自动识图生成语义标签</label></div>
-                <div><div class="subtext" style="margin-bottom:4px;">发送冷却秒数 (cooldownSeconds)</div><input id="stk-cooldown" type="number" min="0" max="3600" value="60" /></div>
-                <div><div class="subtext" style="margin-bottom:4px;">单次回复最多发送 (maxPerReply)</div><input id="stk-max-reply" type="number" min="1" max="3" value="1" /></div>
+              <div class="toggle-list">
+                <label class="toggle-row" for="stk-enabled">
+                  <span class="toggle-copy"><span class="toggle-title">允许模型自主发表情包</span></span>
+                  <input id="stk-enabled" class="toggle-switch" type="checkbox" checked />
+                </label>
+                <label class="toggle-row" for="stk-autotag">
+                  <span class="toggle-copy"><span class="toggle-title">入库时自动识图生成语义标签</span></span>
+                  <input id="stk-autotag" class="toggle-switch" type="checkbox" checked />
+                </label>
               </div>
-              <div class="quota-box" style="margin-bottom:14px;">
-                <div style="font-weight:600;font-size:13px;margin-bottom:8px;">上传本地图片 / GIF 入库</div>
-                <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center;">
-                  <input id="stk-upload-file" type="file" accept="image/png,image/jpeg,image/gif,image/webp" style="max-width:260px;" />
-                  <input id="stk-upload-desc" type="text" placeholder="描述（留空自动识图）" style="max-width:220px;" />
-                  <input id="stk-upload-tags" type="text" placeholder="标签，逗号分隔（可选）" style="max-width:200px;" />
-                  <button type="button" class="primary compact" id="btn-stk-upload">上传并入库</button>
+              <div class="field-grid">
+                <div class="field">
+                  <label class="field-label" for="stk-cooldown">发送冷却（秒）</label>
+                  <input id="stk-cooldown" type="number" min="0" max="3600" value="60" />
+                </div>
+                <div class="field">
+                  <label class="field-label" for="stk-max-reply">单次回复最多发送</label>
+                  <input id="stk-max-reply" type="number" min="1" max="3" value="1" />
                 </div>
               </div>
-              <div style="display:flex;gap:10px;align-items:center;margin-bottom:10px;flex-wrap:wrap;">
+              <details class="settings-disclosure">
+                <summary>上传本地图片 / GIF 入库</summary>
+                <div class="disclosure-body">
+                  <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center;">
+                    <input id="stk-upload-file" type="file" accept="image/png,image/jpeg,image/gif,image/webp" style="max-width:260px;" />
+                    <input id="stk-upload-desc" type="text" placeholder="描述（留空自动识图）" style="max-width:220px;" />
+                    <input id="stk-upload-tags" type="text" placeholder="标签，逗号分隔（可选）" style="max-width:200px;" />
+                    <button type="button" class="primary compact" id="btn-stk-upload">上传并入库</button>
+                  </div>
+                </div>
+              </details>
+              <div style="display:flex;gap:10px;align-items:center;margin:14px 0 10px;flex-wrap:wrap;">
                 <span class="subtext">测试发送目标会话：</span>
                 <select id="stk-test-chat" style="max-width:260px;"></select>
               </div>
@@ -3774,42 +5352,57 @@
               </div>
             </div>
           </div>
+
+          <!-- 11. 外链安全检测 -->
           <div id="sec-sys-links" class="anchor-section" hidden>
             <div class="card">
               <div class="card-header">
                 <div>
-                  <h3 class="card-title">外链安全检测 (grounding-api-redirect)</h3>
-                  <div class="subtext">发出的消息含 Google grounding-api-redirect 跳转链接时，先在降权沙箱子进程内用 curl 单跳提取 302 真实链接，并执行本地安全检测与可选外部威胁情报扫描</div>
+                  <h3 class="card-title">外链安全检测</h3>
+                  <div class="subtext">对 grounding-api-redirect 跳转链接在降权沙箱内单跳解析并执行本地与可选威胁情报扫描</div>
                 </div>
-                <button type="button" class="primary" data-save-visual-msg="外链安全检测配置已保存并热重载">保存外链配置</button>
               </div>
-              <div class="form-grid">
-                <div class="check-row"><input id="link-safety-enabled" type="checkbox" /><label for="link-safety-enabled">启用沙箱解析与安全检测 (linkSafety.enabled)</label></div>
-                <div><div class="subtext" style="margin-bottom:4px;">curl 解析超时 秒 (curlTimeoutSeconds)</div><input id="link-curl-timeout" type="text" value="8" /></div>
-                <div>
-                  <div class="subtext" style="margin-bottom:4px;">外部威胁情报引擎（第 2 层，超时自动降级至本地检测）</div>
+              <div class="toggle-list">
+                <label class="toggle-row" for="link-safety-enabled">
+                  <span class="toggle-copy"><span class="toggle-title">启用沙箱解析与安全检测</span></span>
+                  <input id="link-safety-enabled" class="toggle-switch" type="checkbox" />
+                </label>
+              </div>
+              <div class="field-grid">
+                <div class="field">
+                  <label class="field-label" for="link-curl-timeout">curl 解析超时（秒）</label>
+                  <input id="link-curl-timeout" type="text" value="8" />
+                </div>
+                <div class="field">
+                  <label class="field-label" for="link-scanner-provider">外部威胁情报引擎（第 2 层）</label>
                   <select id="link-scanner-provider">
                     <option value="none">仅本地第 1 层检测（零外部依赖）</option>
                     <option value="google_safe_browsing">Google Safe Browsing v4（低延迟）</option>
-                    <option value="cloudflare_url_scanner">Cloudflare URL Scanner v2（深度异步扫描）</option>
+                    <option value="cloudflare_url_scanner">Cloudflare URL Scanner v2（深度扫描）</option>
                   </select>
                 </div>
-                <div><div class="subtext" style="margin-bottom:4px;">外部扫描超时 秒 (scannerTimeoutSeconds)</div><input id="link-scanner-timeout" type="text" value="15" /></div>
-                <div style="grid-column:span 2;"><div class="subtext" style="margin-bottom:4px;">代理地址（留空自动复用 AI Studio / Decision 代理）</div><input id="link-proxy" type="text" placeholder="留空自动复用代理配置" /></div>
-                <div id="link-gsb-wrap" style="grid-column:span 2;">
-                  <div class="subtext" style="margin-bottom:4px;">Google Safe Browsing API Key</div>
+                <div class="field">
+                  <label class="field-label" for="link-scanner-timeout">外部扫描超时（秒）</label>
+                  <input id="link-scanner-timeout" type="text" value="15" />
+                </div>
+                <div class="field">
+                  <label class="field-label" for="link-proxy">代理地址（可选）</label>
+                  <input id="link-proxy" type="text" placeholder="留空自动复用 AI Studio / Decision 代理" />
+                </div>
+                <div class="field field-span-2" id="link-gsb-wrap">
+                  <label class="field-label" for="link-gsb-key">Google Safe Browsing API Key</label>
                   <input id="link-gsb-key" type="password" placeholder="填写 Safe Browsing Key 后自动启用第 2 层查库" />
                 </div>
-                <div id="link-cf-account-wrap">
-                  <div class="subtext" style="margin-bottom:4px;">Cloudflare Account ID</div>
+                <div class="field" id="link-cf-account-wrap">
+                  <label class="field-label" for="link-cf-account">Cloudflare Account ID</label>
                   <input id="link-cf-account" type="text" placeholder="Account ID" />
                 </div>
-                <div id="link-cf-token-wrap">
-                  <div class="subtext" style="margin-bottom:4px;">Cloudflare API Token</div>
+                <div class="field" id="link-cf-token-wrap">
+                  <label class="field-label" for="link-cf-token">Cloudflare API Token</label>
                   <input id="link-cf-token" type="password" placeholder="URL Scanner API Token" />
                 </div>
-                <div id="link-cf-vis-wrap">
-                  <div class="subtext" style="margin-bottom:4px;">Cloudflare 扫描可见性 (cloudflareVisibility)</div>
+                <div class="field" id="link-cf-vis-wrap">
+                  <label class="field-label" for="link-cf-vis">Cloudflare 扫描可见性</label>
                   <select id="link-cf-vis">
                     <option value="public">public（免费版默认）</option>
                     <option value="unlisted">unlisted（需要付费版）</option>
@@ -3818,72 +5411,115 @@
               </div>
             </div>
           </div>
-          <div id="sec-sys-auth" class="anchor-section" hidden>
-            <!-- 7. 访问密码与 Passkey 管理 -->
-        <div class="card" >
-          <div class="card-header">
-            <div>
-              <h3 class="card-title">Web UI 管理密码与 Passkey 绑定</h3>
-              <div class="subtext" id="sec-status-text">本地回环连接自动放行，远程连接需密码验证与 Passkey 两步校验，Token 有效期 3 小时</div>
-            </div>
-          </div>
-          <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:16px;">
-            <div class="quota-box">
-              <div style="font-weight:600;font-size:13px;margin-bottom:8px;">管理密码设置（scrypt 加盐哈希存储）</div>
-              <div style="display:flex;flex-direction:column;gap:8px;">
-                <input id="sec-cur-pwd" type="password" placeholder="当前密码（首次设置可留空）" />
-                <input id="sec-new-pwd" type="password" placeholder="新密码（至少 8 位）" />
-                <button id="btn-set-pwd" class="primary">设置 / 修改密码</button>
+
+          <!-- 12. 访问密码与 Passkey（独立操作） -->
+          <div id="sec-sys-auth" class="anchor-section" data-standalone-settings="true" hidden>
+            <div class="card">
+              <div class="card-header">
+                <div>
+                  <h3 class="card-title">访问密码与 Passkey</h3>
+                  <div class="subtext" id="sec-status-text">本地回环连接自动放行，远程连接需密码验证与 Passkey 两步校验</div>
+                </div>
               </div>
-            </div>
-            <div class="quota-box">
-              <div style="font-weight:600;font-size:13px;margin-bottom:8px;">Passkey 通行密钥（远程连接两步验证）</div>
-              <div class="inline-input-row">
-                <input id="sec-pk-name" type="text" placeholder="设备备注名（例如 我的笔记本）" />
-                <button id="btn-reg-passkey" class="primary" style="flex-shrink:0;">注册 Passkey</button>
+              <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:16px;">
+                <div class="quota-box">
+                  <div style="font-weight:600;font-size:13px;margin-bottom:8px;">管理密码设置（scrypt 加盐哈希存储）</div>
+                  <div style="display:flex;flex-direction:column;gap:8px;">
+                    <input id="sec-cur-pwd" type="password" placeholder="当前密码（首次设置可留空）" />
+                    <input id="sec-new-pwd" type="password" placeholder="新密码（至少 8 位）" />
+                    <button type="button" id="btn-set-pwd" class="primary">设置 / 修改密码</button>
+                  </div>
+                </div>
+                <div class="quota-box">
+                  <div style="font-weight:600;font-size:13px;margin-bottom:8px;">Passkey 通行密钥（两步验证）</div>
+                  <div class="inline-input-row">
+                    <input id="sec-pk-name" type="text" placeholder="设备备注名（例如 我的笔记本）" />
+                    <button type="button" id="btn-reg-passkey" class="primary" style="flex-shrink:0;">注册 Passkey</button>
+                  </div>
+                  <div id="passkey-list" style="margin-top:8px;"></div>
+                </div>
               </div>
-              <div id="passkey-list" style="margin-top:8px;"></div>
+
+              <details class="settings-disclosure">
+                <summary>安全锁定策略（仅宿主机本地 settings.json 可改） <span class="lock-badge">只读锁定</span></summary>
+                <div class="disclosure-body">
+                  <div class="field-grid" style="margin-bottom:12px;">
+                    <div class="field">
+                      <label class="field-label" for="auth-ttl">远程登录有效期（秒）</label>
+                      <input id="auth-ttl" type="text" readonly title="安全策略锁定：仅允许通过宿主机本地 settings.json 修改" />
+                    </div>
+                  </div>
+                  <div class="toggle-list">
+                    <label class="toggle-row" for="auth-enabled">
+                      <span class="toggle-copy"><span class="toggle-title">启用远程访问密码防护</span></span>
+                      <input id="auth-enabled" class="toggle-switch" type="checkbox" disabled />
+                    </label>
+                    <label class="toggle-row" for="auth-bypass-local">
+                      <span class="toggle-copy"><span class="toggle-title">本地连接自动免密</span></span>
+                      <input id="auth-bypass-local" class="toggle-switch" type="checkbox" disabled />
+                    </label>
+                    <label class="toggle-row" for="auth-passkey-2fa">
+                      <span class="toggle-copy"><span class="toggle-title">启用 Passkey 两步验证</span></span>
+                      <input id="auth-passkey-2fa" class="toggle-switch" type="checkbox" disabled />
+                    </label>
+                  </div>
+                </div>
+              </details>
             </div>
           </div>
-        </div>
-          </div>
-          <div id="sec-sys-restart" class="anchor-section" hidden>
+
+          <!-- 13. 服务重启与维护（独立操作） -->
+          <div id="sec-sys-restart" class="anchor-section" data-standalone-settings="true" hidden>
             <div class="card">
               <div class="card-header">
                 <div>
                   <h3 class="card-title">服务重启与维护</h3>
-                  <div class="subtext">已绑定 Passkey 时将强制执行 Passkey 二次验证；重启猫窝主程序期间页面会自动轮询并在恢复后刷新</div>
+                  <div class="subtext">已绑定 Passkey 时将强制执行二次验证；重启主程序期间页面会自动轮询并在恢复后刷新</div>
                 </div>
               </div>
               <div id="sys-restart-status" class="inset-band" style="display:none;margin-bottom:14px;"></div>
               <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:16px;">
                 <div class="quota-box">
                   <div style="font-weight:600;font-size:13px;margin-bottom:6px;">重启猫窝主程序 (gemini-wechat)</div>
-                  <div class="subtext" style="margin-bottom:12px;">优雅停机退出并由 supervisord 自动重新拉起，会短暂中断 SSE 连接与当前对话（约 5 到 10 秒）。</div>
+                  <div class="subtext" style="margin-bottom:12px;">优雅停机并由 supervisord 自动拉起，约 5 到 10 秒短暂中断连接。</div>
                   <button type="button" class="danger" id="btn-sys-restart-bot">重启猫窝主程序</button>
                 </div>
                 <div class="quota-box">
                   <div style="font-weight:600;font-size:13px;margin-bottom:6px;">重启微信守护进程 (wx-serve)</div>
-                  <div class="subtext" style="margin-bottom:12px;">通过 supervisorctl 重启底层 wx-serve 守护进程，并在完成后自动刷新微信连接状态与会话列表。</div>
+                  <div class="subtext" style="margin-bottom:12px;">重启底层 wx-serve 守护进程并自动刷新微信连接状态。</div>
                   <button type="button" id="btn-sys-restart-wx">重启 wx-serve</button>
                 </div>
               </div>
             </div>
           </div>
-          <div id="sec-sys-json" class="anchor-section" hidden>
+
+          <!-- 14. settings.json 源码（独立保存） -->
+          <div id="sec-sys-json" class="anchor-section" data-standalone-settings="true" hidden>
             <div class="card">
-          <div class="card-header">
-            <div>
-              <h3 class="card-title">直接编辑 settings.json 源码</h3>
-              <div class="subtext">完整配置文件源码，保存后会自动同步到可视化设置表单</div>
-            </div>
-            <div class="actions">
-              <button id="btn-format-json">格式化 JSON</button>
-              <button class="primary" id="btn-save-settings">保存 JSON 并热重载</button>
+              <div class="card-header">
+                <div>
+                  <h3 class="card-title">settings.json 源码</h3>
+                  <div class="subtext">完整配置文件源码，保存后自动同步回可视化设置表单</div>
+                </div>
+                <div class="actions">
+                  <button type="button" class="compact" id="btn-format-json">格式化 JSON</button>
+                  <button type="button" class="primary compact" id="btn-save-settings">保存 JSON 并热重载</button>
+                </div>
+              </div>
+              <textarea id="settings-editor" rows="32"></textarea>
             </div>
           </div>
-          <textarea id="settings-editor" rows="32"></textarea>
-        </div>
+
+          <!-- 统一脏状态底部保存栏 -->
+          <div id="settings-save-bar" class="settings-save-bar" role="region" aria-live="polite" aria-label="未保存的设置更改">
+            <span class="settings-save-status">
+              <span class="dot warn" aria-hidden="true"></span>
+              <span>有未保存的设置更改</span>
+            </span>
+            <div class="actions">
+              <button type="button" class="compact" id="btn-settings-discard">放弃更改</button>
+              <button type="button" class="primary compact" id="btn-settings-save-dirty">保存并热重载</button>
+            </div>
           </div>
         </div>
       </div>

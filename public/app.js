@@ -106,7 +106,7 @@ document.addEventListener('click', (ev) => {
       void window.runDreamingNow();
       break;
     case 'switch-mem-wiki-tab':
-      window.switchMemoryWikiTab(el.getAttribute('data-wiki-tab') || 'index');
+      window.switchMemoryWikiTab(btn.getAttribute('data-wiki-tab') || 'index');
       break;
     case 'revoke-scope-memories':
       void window.revokeScopeMemories();
@@ -124,24 +124,32 @@ document.addEventListener('change', (ev) => {
 
 window.switchSettingsMode = function(mode) {
   if (mode === 'json') {
-    switchTab('system');
+    switchTab('settings');
     if (currentSettings) {
       document.getElementById('settings-editor').value = JSON.stringify(currentSettings, null, 2);
     }
     window.scrollToAnchor('sec-sys-json');
   } else {
-    switchTab('engine');
+    switchTab('settings');
     window.scrollToAnchor('sec-eng-agy');
   }
 };
 
 window.activateAnchorSection = function(sectionId, btnEl) {
-  const target = document.getElementById(sectionId);
+  let resolvedId = sectionId;
+  let thSubtab = null;
+  if (resolvedId === 'sec-th-decision') resolvedId = 'sec-eng-decision';
+  else if (resolvedId === 'sec-th-memory') resolvedId = 'sec-mem-params';
+  else if (resolvedId === 'sec-th-chats') {
+    resolvedId = 'sec-th-members';
+    thSubtab = 'chats';
+  }
+  const target = document.getElementById(resolvedId);
   if (!target) return;
   const layout = target.closest('.anchor-layout');
   if (layout) {
     layout.querySelectorAll(':scope > .anchor-content > .anchor-section').forEach(sec => {
-      sec.hidden = sec.id !== sectionId;
+      sec.hidden = sec.id !== resolvedId;
     });
     const nav = btnEl ? btnEl.closest('.anchor-nav') : layout.querySelector('.anchor-nav');
     if (nav) {
@@ -150,7 +158,7 @@ window.activateAnchorSection = function(sectionId, btnEl) {
         a.removeAttribute('aria-current');
       });
       const activeBtn = btnEl || Array.from(nav.querySelectorAll('.anchor-link')).find(a =>
-        a.getAttribute('data-anchor-target') === sectionId
+        a.getAttribute('data-anchor-target') === resolvedId
       );
       if (activeBtn) {
         activeBtn.classList.add('active');
@@ -160,17 +168,28 @@ window.activateAnchorSection = function(sectionId, btnEl) {
   } else {
     target.hidden = false;
   }
-  if (sectionId === 'sec-th-members' && typeof window.loadThresholdMembers === 'function') {
-    window.loadThresholdMembers(false);
+  if (resolvedId === 'sec-th-members') {
+    if (thSubtab && typeof window.switchThresholdSubtab === 'function') {
+      window.switchThresholdSubtab(thSubtab);
+    }
+    if (typeof window.renderChatThresholdEditor === 'function') window.renderChatThresholdEditor();
+    if (typeof window.populateMemberGroupSelect === 'function') window.populateMemberGroupSelect();
+    if (typeof window.loadThresholdMembers === 'function') window.loadThresholdMembers(false);
   }
-  if (sectionId === 'sec-th-chats' && typeof window.renderChatThresholdEditor === 'function') {
-    window.renderChatThresholdEditor();
-  }
-  if (sectionId === 'sec-sys-stickers' && typeof window.loadStickers === 'function') {
+  if (resolvedId === 'sec-sys-stickers' && typeof window.loadStickers === 'function') {
     void window.loadStickers();
   }
-  if (sectionId === 'sec-eng-live' && typeof window.syncVoiceReplyForm === 'function') {
+  if (resolvedId === 'sec-eng-live' && typeof window.syncVoiceReplyForm === 'function') {
     window.syncVoiceReplyForm();
+  }
+  if (resolvedId === 'sec-sys-json' && currentSettings) {
+    const ed = document.getElementById('settings-editor');
+    if (ed && document.activeElement !== ed) {
+      ed.value = JSON.stringify(currentSettings, null, 2);
+    }
+  }
+  if (typeof window.syncSettingsSaveBarVisibility === 'function') {
+    window.syncSettingsSaveBarVisibility();
   }
 };
 window.scrollToAnchor = window.activateAnchorSection;
@@ -255,6 +274,629 @@ function getDefaultEffortForGroup(group, preferred) {
   return group.efforts[0];
 }
 
+const EFFORT_SHORT_LABELS = {
+  '': '默认',
+  none: '关闭',
+  minimal: '极低',
+  low: '低',
+  medium: '中',
+  high: '高',
+  xhigh: '极高',
+  max: '最高',
+};
+
+function makeSvgIcon(pathD, viewBox = '0 0 24 24', size = 18) {
+  const ns = 'http://www.w3.org/2000/svg';
+  const svg = document.createElementNS(ns, 'svg');
+  svg.setAttribute('width', String(size));
+  svg.setAttribute('height', String(size));
+  svg.setAttribute('viewBox', viewBox);
+  svg.setAttribute('fill', 'none');
+  svg.setAttribute('stroke', 'currentColor');
+  svg.setAttribute('stroke-width', '2');
+  svg.setAttribute('stroke-linecap', 'round');
+  svg.setAttribute('stroke-linejoin', 'round');
+  svg.setAttribute('aria-hidden', 'true');
+  const path = document.createElementNS(ns, 'path');
+  path.setAttribute('d', pathD);
+  svg.appendChild(path);
+  return svg;
+}
+
+function cleanModelOptionLabel(opt) {
+  if (!opt) return '';
+  const raw = String(opt.textContent || opt.value || '').trim();
+  return raw.replace(/\s*\([^()]+\)\s*$/, '').trim() || raw;
+}
+
+function getEffortShortLabel(opt) {
+  if (!opt) return '-';
+  const key = String(opt.value || '').toLowerCase();
+  if (Object.prototype.hasOwnProperty.call(EFFORT_SHORT_LABELS, key)) {
+    return EFFORT_SHORT_LABELS[key];
+  }
+  return String(opt.textContent || opt.value || '-').trim();
+}
+
+const codexPickerInstances = new WeakMap();
+const supportsNativePopover = typeof HTMLElement !== 'undefined' && 'showPopover' in HTMLElement.prototype;
+
+function closeCodexPopover(pop) {
+  if (!pop) return;
+  pop.classList.remove('is-open');
+  if (supportsNativePopover) {
+    try {
+      if (pop.matches(':popover-open')) pop.hidePopover();
+    } catch {}
+  }
+  const trig = pop._codexTrigger;
+  if (trig) trig.setAttribute('aria-expanded', 'false');
+}
+
+function closeAllCodexPopovers(exceptPop = null) {
+  document.querySelectorAll('.codex-popover').forEach((pop) => {
+    if (pop === exceptPop) return;
+    if (pop.classList.contains('is-open') || (supportsNativePopover && pop.matches(':popover-open'))) {
+      closeCodexPopover(pop);
+    }
+  });
+}
+
+function positionCodexPopover(triggerEl, popoverEl) {
+  if (!triggerEl || !popoverEl) return;
+  const r = triggerEl.getBoundingClientRect();
+  const margin = 12;
+  const popW = Math.min(280, Math.max(240, window.innerWidth - margin * 2));
+  popoverEl.style.width = popW + 'px';
+  // Measure actual height cleanly; open ABOVE trigger by default
+  const popH = popoverEl.offsetHeight || 140;
+  let left = r.right - popW;
+  left = Math.max(margin, Math.min(window.innerWidth - popW - margin, left));
+  let top = r.top - popH - 8;
+  if (top < margin && (window.innerHeight - r.bottom - margin) > (r.top - margin)) {
+    top = r.bottom + 8;
+  }
+  top = Math.max(margin, Math.min(window.innerHeight - popH - margin, top));
+  popoverEl.style.left = Math.round(left) + 'px';
+  popoverEl.style.top = Math.round(top) + 'px';
+}
+
+document.addEventListener('pointerdown', (ev) => {
+  const target = ev.target;
+  document.querySelectorAll('.codex-popover').forEach((pop) => {
+    const isOpen = pop.classList.contains('is-open') || (supportsNativePopover && pop.matches(':popover-open'));
+    if (!isOpen) return;
+    const trig = pop._codexTrigger;
+    if (pop.contains(target) || (trig && trig.contains(target))) return;
+    closeCodexPopover(pop);
+  });
+});
+
+document.addEventListener('keydown', (ev) => {
+  if (ev.key === 'Escape') {
+    const hasOpen = Array.from(document.querySelectorAll('.codex-popover')).some((pop) =>
+      pop.classList.contains('is-open') || (supportsNativePopover && pop.matches(':popover-open'))
+    );
+    if (hasOpen) {
+      ev.stopPropagation();
+      closeAllCodexPopovers();
+    }
+  }
+}, true);
+
+window.addEventListener('resize', () => closeAllCodexPopovers(), { passive: true });
+window.addEventListener('scroll', (ev) => {
+  const target = ev.target;
+  if (target instanceof Element && target.closest('.codex-popover')) return;
+  closeAllCodexPopovers();
+}, { capture: true, passive: true });
+
+window.mountCodexPicker = function({
+  modelSelect = null,
+  effortSelect,
+  customInput = null,
+  hostEl,
+  mode = 'row',
+  rowTitle = '',
+  rowDesc = '',
+  defaultEffort = 'low',
+  staticModelLabel = '',
+}) {
+  if (!effortSelect || !hostEl) return null;
+  let inst = codexPickerInstances.get(effortSelect);
+  if (!inst) {
+    effortSelect.classList.add('effort-select-native');
+    if (modelSelect) modelSelect.classList.add('effort-select-native');
+
+    const root = document.createElement('div');
+    root.className = mode === 'row' ? 'codex-setting-row' : 'codex-pill-wrap';
+
+    let rowTitleEl = null;
+    let rowDescEl = null;
+    if (mode === 'row') {
+      const copy = document.createElement('div');
+      copy.className = 'codex-setting-copy';
+      rowTitleEl = document.createElement('div');
+      rowTitleEl.className = 'codex-setting-title';
+      rowTitleEl.textContent = rowTitle || '模型与思考强度';
+      copy.appendChild(rowTitleEl);
+      if (rowDesc) {
+        rowDescEl = document.createElement('div');
+        rowDescEl.className = 'codex-setting-desc';
+        rowDescEl.textContent = rowDesc;
+        copy.appendChild(rowDescEl);
+      }
+      root.appendChild(copy);
+    }
+
+    const card = document.createElement('div');
+    card.className = 'codex-card';
+
+    // Main slider view
+    const mainView = document.createElement('div');
+    mainView.className = 'codex-main-view';
+
+    const top = document.createElement('div');
+    top.className = 'codex-top';
+
+    const boltBtn = document.createElement('button');
+    boltBtn.type = 'button';
+    boltBtn.className = 'codex-icon-btn';
+    boltBtn.title = '切换至最低思考强度';
+    boltBtn.setAttribute('aria-label', '最低思考强度');
+    boltBtn.appendChild(makeSvgIcon('M13 2 3 14h9l-1 8 10-12h-9l1-8z', '0 0 24 24', 15));
+
+    const titleEl = document.createElement('div');
+    titleEl.className = 'codex-effort-title';
+
+    const resetBtn = document.createElement('button');
+    resetBtn.type = 'button';
+    resetBtn.className = 'codex-icon-btn';
+    resetBtn.title = '恢复默认思考强度';
+    resetBtn.setAttribute('aria-label', '恢复默认思考强度');
+    resetBtn.appendChild(makeSvgIcon('M3 12a9 9 0 1 0 3-6.7L3 8M3 3v5h5', '0 0 24 24', 14));
+
+    top.append(boltBtn, titleEl, resetBtn);
+
+    const modelRow = document.createElement('div');
+    modelRow.className = 'codex-model-row';
+    let modelBtn = null;
+    let modelBtnText = null;
+    let modelStaticEl = null;
+    if (modelSelect || customInput) {
+      modelBtn = document.createElement('button');
+      modelBtn.type = 'button';
+      modelBtn.className = 'codex-model-btn';
+      modelBtnText = document.createElement('span');
+      modelBtn.append(modelBtnText, makeSvgIcon('m9 18 6-6-6-6', '0 0 24 24', 13));
+      modelRow.appendChild(modelBtn);
+    } else if (staticModelLabel) {
+      modelStaticEl = document.createElement('div');
+      modelStaticEl.className = 'codex-model-static';
+      modelStaticEl.textContent = staticModelLabel;
+      modelRow.appendChild(modelStaticEl);
+    }
+
+    const sliderRow = document.createElement('div');
+    sliderRow.className = 'codex-slider-row';
+
+    const track = document.createElement('div');
+    track.className = 'codex-track';
+    const fill = document.createElement('div');
+    fill.className = 'codex-track-fill';
+    const dotsWrap = document.createElement('div');
+    dotsWrap.className = 'codex-track-dots';
+    const thumb = document.createElement('button');
+    thumb.type = 'button';
+    thumb.className = 'codex-thumb';
+    thumb.setAttribute('role', 'slider');
+    thumb.setAttribute('aria-label', '思考强度滑块');
+    track.append(fill, dotsWrap, thumb);
+
+    const maxBtn = document.createElement('button');
+    maxBtn.type = 'button';
+    maxBtn.className = 'codex-max-btn';
+    maxBtn.title = '切换至最高思考强度';
+    maxBtn.setAttribute('aria-label', '最高思考强度');
+    maxBtn.appendChild(makeSvgIcon('M18.178 8c5.096 0 5.096 8 0 8-5.095 0-7.133-8-12.739-8-4.585 0-4.585 8 0 8 5.606 0 7.644-8 12.74-8z', '0 0 24 24', 15));
+
+    sliderRow.append(track, maxBtn);
+    mainView.append(top, modelRow, sliderRow);
+
+    // Inline model list view inside popover card (matching minimalist screenshot)
+    const modelPanel = document.createElement('div');
+    modelPanel.className = 'codex-model-panel';
+    const backBtn = document.createElement('button');
+    backBtn.type = 'button';
+    backBtn.className = 'codex-model-header-btn';
+    backBtn.title = '返回思考强度滑块';
+    backBtn.append(document.createTextNode('推荐模型'));
+    const modelList = document.createElement('div');
+    modelList.className = 'codex-model-list';
+    modelPanel.append(backBtn, modelList);
+
+    if (customInput) {
+      const customBox = document.createElement('div');
+      customBox.className = 'codex-custom-box';
+      const customLbl = document.createElement('label');
+      customLbl.className = 'codex-custom-label';
+      if (customInput.id) customLbl.setAttribute('for', customInput.id);
+      customLbl.textContent = '自定义模型 ID（可选）';
+      const customRow = document.createElement('div');
+      customRow.className = 'codex-custom-row';
+      const doneBtn = document.createElement('button');
+      doneBtn.type = 'button';
+      doneBtn.className = 'compact primary';
+      doneBtn.textContent = '完成';
+      doneBtn.addEventListener('click', () => {
+        card.classList.remove('is-picking-model');
+        inst.sync();
+        if (popoverEl && (popoverEl.classList.contains('is-open') || (supportsNativePopover && popoverEl.matches(':popover-open')))) {
+          positionCodexPopover(pillTrigger, popoverEl);
+        }
+      });
+      customRow.append(customInput, doneBtn);
+      customBox.append(customLbl, customRow);
+      modelPanel.appendChild(customBox);
+
+      customInput.addEventListener('input', () => {
+        inst.sync();
+      });
+      customInput.addEventListener('keydown', (ev) => {
+        if (ev.key === 'Enter') {
+          ev.preventDefault();
+          card.classList.remove('is-picking-model');
+          inst.sync();
+        }
+      });
+    }
+
+    card.append(mainView, modelPanel);
+
+    const pillTrigger = document.createElement('button');
+    pillTrigger.type = 'button';
+    pillTrigger.className = 'codex-pill-trigger';
+    pillTrigger.setAttribute('aria-expanded', 'false');
+    const pillModelEl = document.createElement('span');
+    pillModelEl.className = 'codex-pill-model';
+    const pillEffortEl = document.createElement('span');
+    pillEffortEl.className = 'codex-pill-effort';
+    pillTrigger.append(pillModelEl, pillEffortEl, makeSvgIcon('m6 9 6 6 6-6', '0 0 24 24', 14));
+
+    const popoverEl = document.createElement('div');
+    popoverEl.className = 'codex-popover';
+    if (supportsNativePopover) {
+      popoverEl.setAttribute('popover', 'manual');
+    }
+    popoverEl._codexTrigger = pillTrigger;
+    popoverEl.appendChild(card);
+
+    pillTrigger.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      const isOpen = popoverEl.classList.contains('is-open') || (supportsNativePopover && popoverEl.matches(':popover-open'));
+      closeAllCodexPopovers(popoverEl);
+      if (isOpen) {
+        closeCodexPopover(popoverEl);
+        return;
+      }
+      card.classList.remove('is-picking-model');
+      inst.sync();
+      popoverEl.classList.add('is-open');
+      if (supportsNativePopover) {
+        try { popoverEl.showPopover(); } catch {}
+      }
+      pillTrigger.setAttribute('aria-expanded', 'true');
+      positionCodexPopover(pillTrigger, popoverEl);
+      requestAnimationFrame(() => positionCodexPopover(pillTrigger, popoverEl));
+    });
+
+    if (mode === 'row') {
+      const rightWrap = document.createElement('div');
+      rightWrap.className = 'codex-pill-wrap';
+      rightWrap.append(pillTrigger, popoverEl);
+      root.appendChild(rightWrap);
+    } else {
+      root.append(pillTrigger, popoverEl);
+    }
+
+    hostEl.appendChild(root);
+
+    const getOptions = () => Array.from(effortSelect.options);
+
+    const getDisplayedModelName = () => {
+      const customVal = customInput ? String(customInput.value || '').trim() : '';
+      if (customVal) return customVal;
+      if (modelSelect) {
+        const mOpt = modelSelect.options[Math.max(0, modelSelect.selectedIndex)];
+        return cleanModelOptionLabel(mOpt) || '选择模型';
+      }
+      return inst.staticModelLabel || '模型';
+    };
+
+    const setGeometry = (fraction, totalCount, previewIdx) => {
+      const f = Math.max(0, Math.min(1, fraction));
+      const pct = `calc(15px + (100% - 30px) * ${f})`;
+      thumb.style.left = pct;
+      fill.style.width = `calc(${pct} + 15px)`;
+      dotsWrap.querySelectorAll('.codex-dot').forEach((d, i) => {
+        const dotF = totalCount <= 1 ? 0.5 : i / (totalCount - 1);
+        d.classList.toggle('is-covered', dotF <= f + 0.001);
+      });
+      const opts = getOptions();
+      const idx = previewIdx !== undefined ? previewIdx : effortSelect.selectedIndex;
+      const curOpt = opts[Math.max(0, Math.min(opts.length - 1, idx))];
+      const label = curOpt ? getEffortShortLabel(curOpt) : '-';
+      titleEl.textContent = label;
+      maxBtn.classList.toggle('is-active', opts.length > 0 && idx === opts.length - 1);
+      const hasCustom = Boolean(customInput && String(customInput.value || '').trim());
+      pillEffortEl.textContent = opts.length > 0 && !hasCustom ? label : (hasCustom && !modelSelect ? label : '');
+    };
+
+    const commitIndex = (idx) => {
+      const opts = getOptions();
+      if (!opts.length || effortSelect.disabled) return;
+      const clamped = Math.max(0, Math.min(opts.length - 1, idx));
+      const nextVal = opts[clamped].value;
+      if (effortSelect.value !== nextVal) {
+        effortSelect.value = nextVal;
+        effortSelect.dispatchEvent(new Event('change', { bubbles: true }));
+      } else {
+        inst.sync();
+      }
+    };
+
+    const fractionFromClientX = (clientX) => {
+      const r = track.getBoundingClientRect();
+      const usable = Math.max(1, r.width - 30);
+      return Math.max(0, Math.min(1, (clientX - r.left - 15) / usable));
+    };
+
+    let dragging = false;
+    const onPointerDown = (ev) => {
+      const opts = getOptions();
+      if (effortSelect.disabled || opts.length <= 1) return;
+      ev.preventDefault();
+      dragging = true;
+      track.classList.add('is-dragging');
+      try { track.setPointerCapture(ev.pointerId); } catch {}
+      const f = fractionFromClientX(ev.clientX);
+      const nearest = Math.round(f * (opts.length - 1));
+      setGeometry(f, opts.length, nearest);
+    };
+    const onPointerMove = (ev) => {
+      if (!dragging) return;
+      const opts = getOptions();
+      if (opts.length <= 1) return;
+      const f = fractionFromClientX(ev.clientX);
+      const nearest = Math.round(f * (opts.length - 1));
+      setGeometry(f, opts.length, nearest);
+    };
+    const onPointerUp = (ev) => {
+      if (!dragging) return;
+      dragging = false;
+      track.classList.remove('is-dragging');
+      try { track.releasePointerCapture(ev.pointerId); } catch {}
+      const opts = getOptions();
+      if (opts.length <= 1) return;
+      const f = fractionFromClientX(ev.clientX);
+      const nearest = Math.round(f * (opts.length - 1));
+      commitIndex(nearest);
+      inst.sync();
+    };
+    track.addEventListener('pointerdown', onPointerDown);
+    track.addEventListener('pointermove', onPointerMove);
+    track.addEventListener('pointerup', onPointerUp);
+    track.addEventListener('pointercancel', onPointerUp);
+
+    thumb.addEventListener('keydown', (ev) => {
+      const opts = getOptions();
+      if (effortSelect.disabled || opts.length <= 1) return;
+      const cur = Math.max(0, effortSelect.selectedIndex);
+      if (ev.key === 'ArrowRight' || ev.key === 'ArrowUp') { ev.preventDefault(); commitIndex(cur + 1); }
+      else if (ev.key === 'ArrowLeft' || ev.key === 'ArrowDown') { ev.preventDefault(); commitIndex(cur - 1); }
+      else if (ev.key === 'Home') { ev.preventDefault(); commitIndex(0); }
+      else if (ev.key === 'End') { ev.preventDefault(); commitIndex(opts.length - 1); }
+    });
+
+    boltBtn.addEventListener('click', () => commitIndex(0));
+    maxBtn.addEventListener('click', () => {
+      const opts = getOptions();
+      if (opts.length) commitIndex(opts.length - 1);
+    });
+    resetBtn.addEventListener('click', () => {
+      const opts = getOptions();
+      if (!opts.length) return;
+      let idx = opts.findIndex((o) => o.value === inst.defaultEffort);
+      if (idx < 0) idx = opts.findIndex((o) => o.value === '');
+      if (idx < 0) idx = 0;
+      commitIndex(idx);
+    });
+
+    if (modelBtn && (modelSelect || customInput)) {
+      modelBtn.addEventListener('click', () => {
+        inst.rebuildModelList();
+        card.classList.add('is-picking-model');
+        requestAnimationFrame(() => positionCodexPopover(pillTrigger, popoverEl));
+      });
+      backBtn.addEventListener('click', () => {
+        card.classList.remove('is-picking-model');
+        requestAnimationFrame(() => positionCodexPopover(pillTrigger, popoverEl));
+      });
+      if (modelSelect) {
+        modelSelect.addEventListener('change', () => inst.sync());
+      }
+    }
+    effortSelect.addEventListener('change', () => inst.sync());
+
+    inst = {
+      root,
+      card,
+      defaultEffort,
+      staticModelLabel,
+      rowTitleEl,
+      rowDescEl,
+      rebuildModelList() {
+        modelList.textContent = '';
+        if (!modelSelect) return;
+        const hasCustom = Boolean(customInput && String(customInput.value || '').trim());
+        Array.from(modelSelect.options).forEach((opt) => {
+          const btn = document.createElement('button');
+          btn.type = 'button';
+          const isSel = !hasCustom && opt.value === modelSelect.value;
+          btn.className = 'codex-model-option' + (isSel ? ' is-selected' : '');
+          btn.title = opt.value;
+          const lbl = document.createElement('span');
+          lbl.className = 'codex-model-opt-label';
+          lbl.textContent = cleanModelOptionLabel(opt);
+          btn.appendChild(lbl);
+          if (isSel) {
+            const check = makeSvgIcon('M20 6 9 17l-5-5', '0 0 24 24', 15);
+            btn.appendChild(check);
+          }
+          btn.addEventListener('click', () => {
+            if (customInput && customInput.value) {
+              customInput.value = '';
+              customInput.dispatchEvent(new Event('input', { bubbles: true }));
+            }
+            if (modelSelect.value !== opt.value) {
+              modelSelect.value = opt.value;
+              modelSelect.dispatchEvent(new Event('change', { bubbles: true }));
+            }
+            card.classList.remove('is-picking-model');
+            inst.sync();
+            requestAnimationFrame(() => positionCodexPopover(pillTrigger, popoverEl));
+          });
+          modelList.appendChild(btn);
+        });
+      },
+      sync() {
+        const opts = getOptions();
+        const count = opts.length;
+        const disabled = Boolean(effortSelect.disabled || count <= 1);
+        thumb.disabled = Boolean(effortSelect.disabled || count === 0);
+        boltBtn.disabled = disabled;
+        maxBtn.disabled = disabled;
+        resetBtn.disabled = Boolean(effortSelect.disabled || count === 0);
+
+        const sig = opts.map((o) => `${o.value}:${o.textContent}`).join('|');
+        if (dotsWrap.dataset.sig !== sig) {
+          dotsWrap.dataset.sig = sig;
+          dotsWrap.textContent = '';
+          if (count > 1) {
+            for (let i = 0; i < count; i++) {
+              const d = document.createElement('span');
+              d.className = 'codex-dot';
+              const dotF = i / (count - 1);
+              d.style.left = `calc(15px + (100% - 30px) * ${dotF})`;
+              dotsWrap.appendChild(d);
+            }
+          }
+        }
+
+        const idx = count > 0 ? Math.max(0, effortSelect.selectedIndex) : 0;
+        const f = count <= 1 ? 0.5 : idx / (count - 1);
+        setGeometry(f, count, idx);
+        thumb.setAttribute('aria-valuemin', '0');
+        thumb.setAttribute('aria-valuemax', String(Math.max(0, count - 1)));
+        thumb.setAttribute('aria-valuenow', String(idx));
+        const curOpt = opts[idx];
+        thumb.setAttribute('aria-valuetext', curOpt ? getEffortShortLabel(curOpt) : '-');
+
+        const mName = getDisplayedModelName();
+        pillModelEl.textContent = mName;
+        if (modelBtnText) modelBtnText.textContent = mName;
+        if (modelStaticEl && inst.staticModelLabel) modelStaticEl.textContent = inst.staticModelLabel;
+      },
+    };
+    codexPickerInstances.set(effortSelect, inst);
+  }
+  if (staticModelLabel) inst.staticModelLabel = staticModelLabel;
+  if (rowDesc && inst.rowDescEl) inst.rowDescEl.textContent = rowDesc;
+  inst.sync();
+  return inst;
+};
+
+window.syncEffortSegmented = function(selectEl) {
+  if (!selectEl || selectEl.tagName !== 'SELECT') return;
+  const host = selectEl.parentElement;
+  if (!host) return;
+  const id = selectEl.id;
+  if (id === 'agy-effort') {
+    window.mountCodexPicker({
+      modelSelect: document.getElementById('agy-model-select'),
+      effortSelect: selectEl,
+      customInput: document.getElementById('agy-model-custom'),
+      hostEl: document.getElementById('agy-codex-mount') || host,
+      mode: 'row',
+      rowTitle: '基座模型',
+      defaultEffort: 'low',
+    });
+    return;
+  }
+  if (id === 'live-thinking') {
+    window.mountCodexPicker({
+      modelSelect: document.getElementById('live-model-preset'),
+      effortSelect: selectEl,
+      customInput: document.getElementById('live-model-custom'),
+      hostEl: document.getElementById('live-codex-mount') || host,
+      mode: 'row',
+      rowTitle: 'Gemini Live 模型',
+      defaultEffort: 'minimal',
+    });
+    return;
+  }
+  if (id === 'wb-cfg-default-effort') {
+    window.mountCodexPicker({
+      modelSelect: document.getElementById('wb-cfg-default-model'),
+      effortSelect: selectEl,
+      hostEl: document.getElementById('wb-cfg-codex-mount') || host,
+      mode: 'row',
+      rowTitle: '审批预填默认模型',
+      rowDesc: '打开审批弹窗时默认选中的模型与思考强度',
+      defaultEffort: 'low',
+    });
+    return;
+  }
+  if (id === 'mem-dream-effort') {
+    const prov = document.getElementById('mem-dream-provider')?.value === 'agy' ? 'Antigravity CLI 副槽位' : 'AI Studio API';
+    const customM = (document.getElementById('mem-dream-model')?.value || '').trim();
+    window.mountCodexPicker({
+      effortSelect: selectEl,
+      hostEl: host,
+      mode: 'row',
+      rowTitle: 'Dreaming 思考强度',
+      defaultEffort: '',
+      staticModelLabel: customM || prov,
+    });
+    return;
+  }
+  const staticLbl = id === 'ais-thinking'
+    ? (document.getElementById('ais-model')?.value || 'AI Studio API')
+    : '';
+  window.mountCodexPicker({
+    effortSelect: selectEl,
+    hostEl: host,
+    mode: 'row',
+    rowTitle: '思考强度',
+    defaultEffort: 'low',
+    staticModelLabel: staticLbl,
+  });
+};
+
+window.syncAllEffortPickers = function() {
+  ['agy-effort', 'ais-thinking', 'live-thinking', 'mem-dream-effort', 'wb-cfg-default-effort'].forEach((id) => {
+    const el = document.getElementById(id);
+    if (el) window.syncEffortSegmented(el);
+  });
+};
+
+['ais-model', 'mem-dream-provider', 'mem-dream-model'].forEach((id) => {
+  const el = document.getElementById(id);
+  if (!el) return;
+  el.addEventListener('input', () => window.syncAllEffortPickers());
+  el.addEventListener('change', () => window.syncAllEffortPickers());
+});
+
 function syncAgyEffortSelect(preferredEffort) {
   const sel = document.getElementById('agy-model-select');
   const effSel = document.getElementById('agy-effort');
@@ -278,6 +920,7 @@ function syncAgyEffortSelect(preferredEffort) {
     }
     effSel.value = chosen;
     if (effWrap) effWrap.style.display = '';
+    window.syncEffortSegmented(effSel);
   }
   updateAgyResolvedPreview();
 }
@@ -347,7 +990,7 @@ async function loadAgyModels(force = false) {
     if (data.ok && Array.isArray(data.items)) {
       agyModels = data.items.filter(m => !isOrchestratorModel(m));
       renderAgyModelOptions(currentSettings?.agy?.model, currentSettings?.agy?.effort);
-      if (force) toast(`已刷新 ${agyModels.length} 个 AGY 可用模型`);
+      if (force) toast(`已刷新 ${agyModels.length} 个 Antigravity CLI 可用模型`);
     } else if (force) {
       toast('刷新模型列表失败: ' + (data.error || '未知错误'));
     }
@@ -393,6 +1036,14 @@ function escapeHtml(s) {
     .replace(/"/g, '&quot;')
     .replace(/'/g, '&#39;')
     .replace(/`/g, '&#96;');
+}
+
+function formatDisplayName(name, fallbackId) {
+  const raw = String(name ?? '');
+  const stripped = raw.replace(/[\s\u200B-\u200F\u202A-\u202E\u2060-\u206F\u3164\uFEFF\uFFA0]+/g, '');
+  if (stripped.length > 0) return raw.trim();
+  const id = String(fallbackId ?? '').trim();
+  return id ? `空白昵称 (${id.slice(0, 12)})` : '空白昵称';
 }
 
 function fmtTime(ts) {
@@ -589,6 +1240,10 @@ if (mainTabsContainer) {
 
 function switchTab(name, focusSelected = false) {
   if (!name) return;
+  let legacyAnchor = null;
+  if (name === 'engine') { name = 'settings'; legacyAnchor = 'sec-eng-agy'; }
+  else if (name === 'thresholds') { name = 'settings'; legacyAnchor = 'sec-eng-decision'; }
+  else if (name === 'system') { name = 'settings'; legacyAnchor = 'sec-sys-wx'; }
   mainTabButtons.forEach(b => {
     const isSel = b.dataset.tab === name;
     b.classList.toggle('active', isSel);
@@ -624,18 +1279,23 @@ function switchTab(name, focusSelected = false) {
       void window.refreshStatsTab(true);
     }
   }
-  if (name === 'thresholds') {
+  if (name === 'settings') {
+    if (legacyAnchor) window.activateAnchorSection(legacyAnchor);
     if (typeof window.renderChatThresholdEditor === 'function') window.renderChatThresholdEditor();
     if (typeof window.populateMemberGroupSelect === 'function') window.populateMemberGroupSelect();
     const memSec = document.getElementById('sec-th-members');
     if (memSec && !memSec.hidden && typeof window.loadThresholdMembers === 'function') {
       window.loadThresholdMembers(false);
     }
-  }
-  if (name === 'system' && currentSettings) {
-    const ed = document.getElementById('settings-editor');
-    if (ed && document.activeElement !== ed) {
-      ed.value = JSON.stringify(currentSettings, null, 2);
+    const jsonSec = document.getElementById('sec-sys-json');
+    if (jsonSec && !jsonSec.hidden && currentSettings) {
+      const ed = document.getElementById('settings-editor');
+      if (ed && document.activeElement !== ed) {
+        ed.value = JSON.stringify(currentSettings, null, 2);
+      }
+    }
+    if (typeof window.syncSettingsSaveBarVisibility === 'function') {
+      window.syncSettingsSaveBarVisibility();
     }
   }
 }
@@ -647,8 +1307,6 @@ mainTabButtons.forEach((btn, idx) => {
     let nextIdx = -1;
     if (e.key === 'ArrowRight') nextIdx = (idx + 1) % mainTabButtons.length;
     else if (e.key === 'ArrowLeft') nextIdx = (idx - 1 + mainTabButtons.length) % mainTabButtons.length;
-    else if (e.key === 'Home') nextIdx = 0;
-    else if (e.key === 'End') nextIdx = mainTabButtons.length - 1;
     if (nextIdx >= 0) {
       e.preventDefault();
       const target = mainTabButtons[nextIdx];
@@ -749,10 +1407,10 @@ function renderHeader() {
   const backend = snapshot.activeBackend || 'agy';
   dotBackend.className = 'dot ' + (backend === 'dsh' ? 'warn' : 'ok');
   document.getElementById('txt-model').textContent = backend === 'dsh'
-    ? `替班中 (dsh-tui): ${snapshot.activeModelLabel}`
+    ? `替班中 (DeepSeek Harness): ${snapshot.activeModelLabel}`
     : backend === 'aistudio'
       ? `AI Studio API: ${snapshot.activeModelLabel}`
-      : `agy: ${snapshot.agyModel} ${snapshot.agySandbox ? '(Sandbox 禁终端)' : ''}`;
+      : `Antigravity CLI: ${snapshot.agyModel} ${snapshot.agySandbox ? '(Sandbox 禁终端)' : ''}`;
 
   const selBackend = document.getElementById('backend-select');
   if (selBackend && document.activeElement !== selBackend) {
@@ -1262,7 +1920,7 @@ function renderSessions() {
     titleWrap.style.minWidth = '0';
     const h3 = document.createElement('h3');
     h3.className = 'session-title';
-    h3.textContent = s.chatName || '';
+    h3.textContent = formatDisplayName(s.chatName, s.chatId);
     const subId = document.createElement('div');
     subId.className = 'subtext mono';
     subId.textContent = s.chatId;
@@ -1507,7 +2165,7 @@ function renderSessions() {
       btn.className = 'carousel-marker';
       btn.dataset.index = String(idx);
       btn.setAttribute('aria-current', isCurrent ? 'true' : 'false');
-      btn.title = `切换到 ${s.chatName || ''}`;
+      btn.title = `切换到 ${formatDisplayName(s.chatName, s.chatId)}`;
       btn.addEventListener('click', () => scrollToSessionIndex(idx, true));
 
       const dotEl = document.createElement('span');
@@ -1515,7 +2173,7 @@ function renderSessions() {
       if (s.busy) dotEl.style.background = 'var(--blue)';
       const nameEl = document.createElement('span');
       nameEl.className = 'marker-name';
-      nameEl.textContent = s.chatName || s.chatId;
+      nameEl.textContent = formatDisplayName(s.chatName, s.chatId);
       const idxEl = document.createElement('span');
       idxEl.className = 'marker-idx';
       idxEl.textContent = `${idx + 1}/${totalCount}`;
@@ -1950,6 +2608,10 @@ function syncDecisionFormFromSettings(settings) {
   initThresholdDraftsFromSettings(settings);
   window.renderChatThresholdEditor();
   window.populateMemberGroupSelect();
+  if (typeof window.syncVoiceReplyForm === 'function') window.syncVoiceReplyForm();
+  if (typeof window.syncAllRangeSliders === 'function') window.syncAllRangeSliders();
+  if (typeof window.syncAllEffortPickers === 'function') window.syncAllEffortPickers();
+  if (typeof window.setSettingsDirty === 'function') window.setSettingsDirty(false);
 }
 
 function parseLines(id) {
@@ -2220,6 +2882,21 @@ window.saveVisualSettings = async function(successMsg) {
       cloudflareApiToken: (document.getElementById('link-cf-token')?.value || '').trim(),
       cloudflareVisibility: document.getElementById('link-cf-vis')?.value === 'unlisted' ? 'unlisted' : 'public',
     };
+
+    const vrProvEl = document.getElementById('vr-provider');
+    if (vrProvEl) {
+      base.voiceReply = {
+        ...(base.voiceReply || {}),
+        enabled: Boolean(document.getElementById('vr-enabled')?.checked),
+        sendTranscriptText: Boolean(document.getElementById('vr-send-transcript')?.checked),
+        provider: vrProvEl.value || 'gemini_live',
+        ttsModel: document.getElementById('vr-tts-model')?.value || 'gemini-3.8-flash-lite-tts',
+        ttsVoice: (document.getElementById('vr-tts-voice')?.value || 'Kore').trim(),
+        ttsStyle: (document.getElementById('vr-tts-style')?.value || '').trim(),
+        maxChars: Number(document.getElementById('vr-max-chars')?.value) || 180,
+        keepAliveMinutes: Number(document.getElementById('vr-keepalive')?.value) || 30,
+      };
+    }
 
     // 合并单会话覆盖阈值与群聊单成员阈值草稿
     const chatThError = applyThresholdDraftsToSettings(base);
@@ -2517,7 +3194,7 @@ document.getElementById('btn-switch-backend').addEventListener('click', async ()
     renderHeader();
     renderUsage();
     renderSessions();
-    const label = target === 'dsh' ? 'dsh-tui 替班' : target === 'aistudio' ? 'AI Studio API' : 'agy (Gemini)';
+    const label = target === 'dsh' ? 'DeepSeek Harness' : target === 'aistudio' ? 'AI Studio API' : 'Antigravity CLI';
     toast(`已切换至 ${label}，上下文已压缩迁移`);
   } catch (err) {
     toast('切换失败: ' + err.message);
@@ -2707,7 +3384,7 @@ window.renderChatThresholdEditor = function() {
   for (const c of chats) {
     const opt = document.createElement('option');
     opt.value = c.chatId;
-    opt.textContent = `${c.name || c.chatId} (${c.type === 'group' ? '群聊' : '私聊'})`;
+    opt.textContent = `${formatDisplayName(c.name, c.chatId)} (${c.type === 'group' ? '群聊' : '私聊'})`;
     sel.appendChild(opt);
   }
   if (prev && chats.some(c => c.chatId === prev)) sel.value = prev;
@@ -2769,7 +3446,7 @@ window.populateMemberGroupSelect = function() {
   for (const g of groups) {
     const opt = document.createElement('option');
     opt.value = g.chatId;
-    opt.textContent = g.name || g.chatId;
+    opt.textContent = formatDisplayName(g.name, g.chatId);
     sel.appendChild(opt);
   }
   if (prev && groups.some(g => g.chatId === prev)) sel.value = prev;
@@ -2797,11 +3474,18 @@ function renderThresholdMembersList() {
     }
   }
 
-  const items = Array.from(mergedMap.values()).map(m => {
+  const allItems = Array.from(mergedMap.values()).map(m => {
     const ov = drafts[m.id] || {};
     const hasOverride = MEMBER_TH_FIELDS.some(f => ov[f.key] !== undefined && String(ov[f.key]).trim() !== '');
     return { ...m, ov, hasOverride };
-  }).filter(item => {
+  });
+  const customCount = allItems.filter(i => i.hasOverride).length;
+  const summaryEl = document.getElementById('th-members-summary');
+  if (summaryEl) {
+    summaryEl.textContent = `已自定义 ${customCount} 人 | 群成员共 ${allItems.length} 人`;
+  }
+
+  const items = allItems.filter(item => {
     if (onlyCustom && !item.hasOverride) return false;
     if (!query) return true;
     const hay = [item.displayName, item.id, ...(item.aliases || [])].join(' ').toLowerCase();
@@ -2810,7 +3494,7 @@ function renderThresholdMembersList() {
 
   items.sort((a, b) => {
     if (a.hasOverride !== b.hasOverride) return a.hasOverride ? -1 : 1;
-    return a.displayName.localeCompare(b.displayName, 'zh-CN');
+    return formatDisplayName(a.displayName, a.id).localeCompare(formatDisplayName(b.displayName, b.id), 'zh-CN');
   });
 
   container.textContent = '';
@@ -2819,15 +3503,15 @@ function renderThresholdMembersList() {
     empty.className = 'subtext';
     empty.style.padding = '12px';
     empty.textContent = onlyCustom
-      ? '暂无已自定义阈值的成员'
-      : '未匹配到群成员（可点击「刷新群成员」或手动输入 wxid 添加）';
+      ? '暂无已自定义阈值的成员，可取消勾选「仅显示已自定义」或搜索昵称添加覆盖'
+      : '未匹配到群成员（可点击「刷新群成员」或展开上方手动添加 wxid）';
     container.appendChild(empty);
     return;
   }
 
   for (const item of items) {
     const row = document.createElement('div');
-    row.className = 'member-th-row' + (item.hasOverride ? ' has-override' : '');
+    row.className = 'member-th-row member-th-row-compact' + (item.hasOverride ? ' has-override' : '');
     row.dataset.uid = item.id;
 
     const head = document.createElement('div');
@@ -2835,7 +3519,7 @@ function renderThresholdMembersList() {
     const info = document.createElement('div');
     const nameSpan = document.createElement('span');
     nameSpan.className = 'member-th-name';
-    nameSpan.textContent = item.displayName || item.id;
+    nameSpan.textContent = formatDisplayName(item.displayName, item.id);
     info.appendChild(nameSpan);
     if (item.aliases && item.aliases.length) {
       const aliasSpan = document.createElement('span');
@@ -3031,15 +3715,15 @@ document.getElementById('btn-toggle-key').addEventListener('click', () => {
   }
 });
 
-document.getElementById('btn-save-decision').addEventListener('click', () => {
+document.getElementById('btn-save-decision')?.addEventListener('click', () => {
   void saveVisualSettings('Gemini Decision 配置已保存并热重载');
 });
 
-document.getElementById('btn-save-aistudio').addEventListener('click', () => {
+document.getElementById('btn-save-aistudio')?.addEventListener('click', () => {
   void saveVisualSettings('AI Studio API 配置已保存并热重载');
 });
 
-document.getElementById('btn-save-live').addEventListener('click', () => {
+document.getElementById('btn-save-live')?.addEventListener('click', () => {
   void saveVisualSettings('Gemini Live 预留配置已保存并热重载');
 });
 
@@ -3617,7 +4301,7 @@ window.loadDreamingLogs = async function() {
       hdr.style.marginBottom = '8px';
       const title = document.createElement('strong');
       title.style.fontSize = 'var(--text-sm)';
-      title.textContent = `${run.startedAt} · ${run.trigger === 'manual' ? '手动触发' : '定时巩固'} · ${run.provider}${run.model ? ` (${run.model})` : ''}`;
+      title.textContent = `${run.startedAt} | ${run.trigger === 'manual' ? '手动触发' : '定时巩固'} | ${run.provider}${run.model ? ` (${run.model})` : ''}`;
       const idEl = document.createElement('span');
       idEl.className = 'subtext mono';
       idEl.textContent = run.runId;
@@ -3713,7 +4397,7 @@ window.loadMemoryScopes = async function(refreshTab = true) {
     const banner = document.getElementById('mem-status-banner');
     if (btn) {
       btn.textContent = currentMemoryEnabled ? '暂停长期记忆' : '启用长期记忆';
-      btn.className = currentMemoryEnabled ? 'danger' : 'primary';
+      btn.className = currentMemoryEnabled ? 'compact' : 'compact primary';
     }
     if (banner) {
       const apprText = currentMemoryRequireApproval ? '审批：开' : '审批：关';
@@ -3776,7 +4460,7 @@ window.loadPendingMemories = async function() {
       const opBadge = document.createElement('span');
       opBadge.className = op === 'DELETE' ? 'log-tag error' : op === 'UPDATE' ? 'log-tag compaction' : 'log-tag warn';
       opBadge.style.marginRight = '6px';
-      opBadge.textContent = `${op} · ${c.scopeLabel || c.scope}`;
+      opBadge.textContent = `${op} | ${c.scopeLabel || c.scope}`;
       line1.append(opBadge, document.createTextNode(c.content || ''));
 
       if (c.previousContent && (op === 'UPDATE' || op === 'DELETE')) {
@@ -4169,7 +4853,7 @@ function createWorkbenchTaskBar(item, isActive = false) {
 
   const title = document.createElement('span');
   title.className = 'wb-task-bar-title';
-  title.textContent = `[${stLabel}]${timeStr} ·${chatName}·${modelLabel} (${thinkingCount}思维链/${commandCount}命令)`;
+  title.textContent = `[${stLabel}] ${timeStr} | ${formatDisplayName(chatName, item.chatId)} | ${modelLabel} (${thinkingCount} 思维链 / ${commandCount} 命令)`;
   main.appendChild(title);
 
   const meta = document.createElement('div');
@@ -4338,7 +5022,7 @@ function syncWorkbenchTraceRunSelect() {
     const opt = document.createElement('option');
     opt.value = m.runId;
     const st = statusTextMap[m.status] || m.status;
-    opt.textContent = `[${st}] ${fmtTime(m.startedAt)} · ${m.chatName} · ${m.model} (${m.thinkingCount || 0}思维链 / ${m.commandCount || 0}命令)`;
+    opt.textContent = `[${st}] ${fmtTime(m.startedAt)} | ${formatDisplayName(m.chatName, m.chatId)} | ${m.model} (${m.thinkingCount || 0} 思维链 / ${m.commandCount || 0} 命令)`;
     if (m.runId === selectedWorkbenchRunId) opt.selected = true;
     sel.appendChild(opt);
   }
@@ -4372,7 +5056,7 @@ function renderWorkbenchTraceViewer(run) {
   };
   const stLabel =
     run.status === 'running'
-      ? '运行中 · 实时流式'
+      ? '运行中 | 实时流式'
       : run.status === 'completed'
         ? '已完成'
         : run.status === 'aborted'
@@ -4489,7 +5173,7 @@ function renderWorkbenchTraceViewer(run) {
     if (typeof s.durationMs === 'number') {
       metaParts.push(`${(s.durationMs / 1000).toFixed(2)}s`);
     }
-    right.textContent = metaParts.join(' · ');
+    right.textContent = metaParts.join(' | ');
 
     summary.append(left, right);
     details.appendChild(summary);
@@ -4600,18 +5284,30 @@ function populateWorkbenchModelEffortPair(modelSel, effortSel, initialFullModel,
       opt.value = '';
       opt.textContent = '固定强度';
       effortSel.appendChild(opt);
-      return;
+    } else {
+      effortSel.disabled = false;
+      const chosen = getDefaultEffortForGroup(grp, preferred);
+      for (const ef of efforts) {
+        const opt = document.createElement('option');
+        opt.value = ef;
+        opt.textContent = AGY_EFFORT_LABELS[ef] || ef;
+        if (ef === chosen) opt.selected = true;
+        effortSel.appendChild(opt);
+      }
+      effortSel.value = chosen;
     }
-    effortSel.disabled = false;
-    const chosen = getDefaultEffortForGroup(grp, preferred);
-    for (const ef of efforts) {
-      const opt = document.createElement('option');
-      opt.value = ef;
-      opt.textContent = AGY_EFFORT_LABELS[ef] || ef;
-      if (ef === chosen) opt.selected = true;
-      effortSel.appendChild(opt);
+    const isInlineWbCfg = effortSel.id === 'wb-cfg-default-effort';
+    if (typeof window.mountCodexPicker === 'function') {
+      window.mountCodexPicker({
+        modelSelect: modelSel,
+        effortSelect: effortSel,
+        hostEl: isInlineWbCfg ? (document.getElementById('wb-cfg-codex-mount') || effortSel.parentElement) : effortSel.parentElement,
+        mode: isInlineWbCfg ? 'row' : 'pill',
+        rowTitle: '审批预填默认模型',
+        rowDesc: '打开审批弹窗时默认选中的模型与思考强度',
+        defaultEffort: currentSettings?.workbench?.defaultEffort || 'low',
+      });
     }
-    effortSel.value = chosen;
   };
 
   syncEfforts(initialEffort || parsed.effort || currentSettings?.workbench?.defaultEffort || 'low');
@@ -4761,8 +5457,8 @@ function renderWorkbench() {
       if (pending.length > 0) {
         const first = pending[0];
         bannerTitle.style.color = 'var(--accent)';
-        bannerTitle.textContent = `工作台授权提醒（${pending.length} 条待审批${recentErrors.length > 0 ? ` · ${recentErrors.length} 条异常` : ''}）`;
-        bannerDesc.textContent = `私聊「${first.chatName}」(${first.senderName})：${first.triggerSummary || '请求工作台处理文件'} · Decision 外网建议：${first.networkRecommended ? '开' : '关'} (${Math.round((first.networkProb || 0) * 100)}%)`;
+        bannerTitle.textContent = `工作台授权提醒（${pending.length} 条待审批${recentErrors.length > 0 ? ` | ${recentErrors.length} 条异常` : ''}）`;
+        bannerDesc.textContent = `私聊「${formatDisplayName(first.chatName, first.chatId)}」(${first.senderName})：${first.triggerSummary || '请求工作台处理文件'} | Decision 外网建议：${first.networkRecommended ? '开' : '关'} (${Math.round((first.networkProb || 0) * 100)}%)`;
       } else if (recentErrors.length > 0) {
         const err0 = recentErrors[0];
         bannerTitle.style.color = 'var(--red)';
@@ -4841,7 +5537,7 @@ function renderWorkbench() {
 
         const titleWrap = document.createElement('div');
         const strong = document.createElement('strong');
-        strong.textContent = `私聊「${req.chatName}」 · ${req.senderName}`;
+        strong.textContent = `私聊「${formatDisplayName(req.chatName, req.chatId)}」 | ${req.senderName}`;
         titleWrap.appendChild(strong);
 
         const pills = document.createElement('div');
@@ -5053,7 +5749,7 @@ function renderWorkbench() {
         const meta = document.createElement('div');
         meta.className = 'subtext';
         meta.style.marginTop = '4px';
-        meta.textContent = `模型：${g.model} (${g.effort}) · 受控外网：${g.allowNetwork ? '开' : '关'} · 轮数：${g.usedTurns}/${g.maxTurns} · 剩余时间：${formatRemainingDuration(g.expiresAt)}`;
+        meta.textContent = `模型：${g.model} (${g.effort}) | 受控外网：${g.allowNetwork ? '开' : '关'} | 轮数：${g.usedTurns}/${g.maxTurns} | 剩余时间：${formatRemainingDuration(g.expiresAt)}`;
         left.appendChild(meta);
 
         if (activeRun) {
@@ -5061,7 +5757,7 @@ function renderWorkbench() {
           runLine.style.marginTop = '4px';
           runLine.style.fontSize = 'var(--text-xs)';
           runLine.style.color = 'var(--accent)';
-          runLine.textContent = `运行中（已执行 ${activeRun.commandCount} 条沙箱命令）${activeRun.currentCommand ? ` · 当前：${activeRun.currentCommand}` : ''}`;
+          runLine.textContent = `运行中（已执行 ${activeRun.commandCount} 条沙箱命令）${activeRun.currentCommand ? ` | 当前：${activeRun.currentCommand}` : ''}`;
           left.appendChild(runLine);
         }
 
@@ -5221,7 +5917,7 @@ function renderWorkbench() {
         const sub = document.createElement('div');
         sub.className = 'subtext';
         sub.style.marginTop = '4px';
-        sub.textContent = `文件数：${sb.fileCount} · 总大小：${formatBytesHuman(sb.totalBytes)} · 状态：${sb.busy ? '使用中' : '空闲'} · 计划清理剩余：${formatRemainingDuration(sb.pendingExpiryNotice && sb.graceExpiresAt ? sb.graceExpiresAt : sb.expiresAt)}`;
+        sub.textContent = `文件数：${sb.fileCount} | 总大小：${formatBytesHuman(sb.totalBytes)} | 状态：${sb.busy ? '使用中' : '空闲'} | 计划清理剩余：${formatRemainingDuration(sb.pendingExpiryNotice && sb.graceExpiresAt ? sb.graceExpiresAt : sb.expiresAt)}`;
         left.appendChild(sub);
 
         const acts = document.createElement('div');
@@ -5420,12 +6116,14 @@ function fillWorkbenchSettingsForm() {
         chk.dataset.wbChatId = c.chatId;
         chk.checked = c.workbenchEnabled !== false;
         const txt = document.createElement('span');
-        txt.textContent = c.name || c.chatId;
+        txt.textContent = formatDisplayName(c.name, c.chatId);
         lbl.append(chk, txt);
         chatWrap.appendChild(lbl);
       }
     }
   }
+  if (typeof window.syncAllRangeSliders === 'function') window.syncAllRangeSliders();
+  if (typeof window.syncAllEffortPickers === 'function') window.syncAllEffortPickers();
 }
 
 async function saveWorkbenchSettings() {
@@ -5990,7 +6688,7 @@ function renderStatsCharts(data) {
       dataZoom: commonZoom,
       series: [
         { name: '总平均', type: 'line', smooth: 0.25, connectNulls: false, showSymbol: false, lineStyle: { width: 2.5, color: pal.accent }, itemStyle: { color: pal.accent }, data: pts.map((p) => p.avgReplySec) },
-        { name: 'AGY', type: 'line', smooth: 0.25, connectNulls: false, showSymbol: false, lineStyle: { width: 1.8, type: 'dashed', color: pal.blue }, itemStyle: { color: pal.blue }, data: pts.map((p) => p.agyAvgReplySec) },
+        { name: 'Antigravity CLI', type: 'line', smooth: 0.25, connectNulls: false, showSymbol: false, lineStyle: { width: 1.8, type: 'dashed', color: pal.blue }, itemStyle: { color: pal.blue }, data: pts.map((p) => p.agyAvgReplySec) },
         { name: 'AI Studio', type: 'line', smooth: 0.25, connectNulls: false, showSymbol: false, lineStyle: { width: 1.8, color: pal.violet }, itemStyle: { color: pal.violet }, data: pts.map((p) => p.aiStudioAvgReplySec) },
         { name: 'DSH', type: 'line', smooth: 0.25, connectNulls: false, showSymbol: false, lineStyle: { width: 1.8, color: pal.amber }, itemStyle: { color: pal.amber }, data: pts.map((p) => p.dshAvgReplySec) },
       ],
@@ -6047,7 +6745,7 @@ function renderStatsCharts(data) {
       yAxis: { type: 'value', name: '次', minInterval: 1, nameTextStyle: { color: pal.muted }, ...commonAxis },
       dataZoom: commonZoom,
       series: [
-        { name: 'AGY 调用', type: 'bar', stack: 'calls', itemStyle: { color: pal.accent }, data: pts.map((p) => p.agyCalls) },
+        { name: 'Antigravity CLI 调用', type: 'bar', stack: 'calls', itemStyle: { color: pal.accent }, data: pts.map((p) => p.agyCalls) },
         { name: 'AI Studio', type: 'bar', stack: 'calls', itemStyle: { color: pal.violet }, data: pts.map((p) => p.aiStudioCalls) },
         { name: 'DSH 替班', type: 'bar', stack: 'calls', itemStyle: { color: pal.amber }, data: pts.map((p) => p.dshCalls) },
         { name: 'Decision 判定', type: 'bar', stack: 'calls', itemStyle: { color: pal.blue }, data: pts.map((p) => p.decisionCalls) },
@@ -6116,7 +6814,7 @@ function populateStickerTestChats() {
   for (const c of chats) {
     const opt = document.createElement('option');
     opt.value = c.chatId;
-    opt.textContent = `${c.name} (${c.type === 'group' ? '群聊' : '私聊'})`;
+    opt.textContent = `${formatDisplayName(c.name, c.chatId)} (${c.type === 'group' ? '群聊' : '私聊'})`;
     sel.appendChild(opt);
   }
   if (prev && chats.some((c) => c.chatId === prev)) sel.value = prev;
@@ -6398,7 +7096,7 @@ window.syncVoiceReplyForm = function () {
     for (const c of chats) {
       const opt = document.createElement('option');
       opt.value = c.chatId;
-      opt.textContent = `${c.name} (${c.type === 'group' ? '群聊' : '私聊'})`;
+      opt.textContent = `${formatDisplayName(c.name, c.chatId)} (${c.type === 'group' ? '群聊' : '私聊'})`;
       sel.appendChild(opt);
     }
     if (prev && chats.some((c) => c.chatId === prev)) sel.value = prev;
@@ -6458,5 +7156,157 @@ document.getElementById('btn-vr-test-send')?.addEventListener('click', async (ev
   }
 });
 
+// --- 统一设置中心：脏状态保存栏、滑块同步、搜索与子弹窗切换 ---
+let settingsDirty = false;
+
+window.syncSettingsSaveBarVisibility = function() {
+  const bar = document.getElementById('settings-save-bar');
+  if (!bar) return;
+  const activeSec = document.querySelector('#tab-settings .anchor-section:not([hidden])');
+  const isStandalone = activeSec?.getAttribute('data-standalone-settings') === 'true';
+  bar.classList.toggle('is-dirty', Boolean(settingsDirty && !isStandalone));
+};
+
+window.setSettingsDirty = function(dirty) {
+  settingsDirty = Boolean(dirty);
+  window.syncSettingsSaveBarVisibility();
+};
+
+window.syncAllRangeSliders = function() {
+  document.querySelectorAll('input[type="range"][data-range-for]').forEach((slider) => {
+    const targetId = slider.getAttribute('data-range-for');
+    if (!targetId) return;
+    const numEl = document.getElementById(targetId);
+    const pctEl = document.querySelector(`[data-pct-for="${targetId}"]`);
+    if (!numEl) return;
+    const v = Number(numEl.value);
+    if (Number.isFinite(v)) {
+      const clamped = Math.max(Number(slider.min || 0), Math.min(Number(slider.max || 1), v));
+      slider.value = String(clamped);
+      if (pctEl) pctEl.textContent = `${Math.round(clamped * 100)}%`;
+    }
+  });
+};
+
+document.querySelectorAll('input[type="range"][data-range-for]').forEach((slider) => {
+  const targetId = slider.getAttribute('data-range-for');
+  if (!targetId) return;
+  const numEl = document.getElementById(targetId);
+  const pctEl = document.querySelector(`[data-pct-for="${targetId}"]`);
+  slider.addEventListener('input', () => {
+    if (numEl) {
+      numEl.value = slider.value;
+      numEl.dispatchEvent(new Event('input', { bubbles: true }));
+    }
+    if (pctEl) pctEl.textContent = `${Math.round(Number(slider.value) * 100)}%`;
+  });
+  numEl?.addEventListener('input', () => {
+    const v = Number(numEl.value);
+    if (Number.isFinite(v)) {
+      const clamped = Math.max(Number(slider.min || 0), Math.min(Number(slider.max || 1), v));
+      slider.value = String(clamped);
+      if (pctEl) pctEl.textContent = `${Math.round(clamped * 100)}%`;
+    }
+  });
+});
+
+(function bindSettingsDirtyTracking() {
+  const root = document.getElementById('tab-settings');
+  if (!root) return;
+  const ignoredIds = new Set([
+    'settings-search-input',
+    'th-member-search',
+    'th-member-only-custom',
+    'th-member-group-select',
+    'th-member-manual-id',
+    'th-member-manual-name',
+    'th-chat-select',
+    'vr-test-chat',
+    'vr-test-text',
+    'stk-test-chat',
+  ]);
+  const onEdit = (ev) => {
+    const el = ev.target instanceof Element ? ev.target : null;
+    if (!el) return;
+    if (el.id && ignoredIds.has(el.id)) return;
+    if (el.closest('[data-standalone-settings="true"]')) return;
+    if (!el.matches('input, select, textarea')) return;
+    window.setSettingsDirty(true);
+  };
+  root.addEventListener('input', onEdit);
+  root.addEventListener('change', onEdit);
+})();
+
+document.getElementById('btn-settings-save-dirty')?.addEventListener('click', () => {
+  void window.saveVisualSettings('设置已保存并热重载');
+});
+
+document.getElementById('btn-settings-discard')?.addEventListener('click', () => {
+  if (!currentSettings) return;
+  syncDecisionFormFromSettings(currentSettings);
+  window.setSettingsDirty(false);
+  toast('已撤销未保存的更改');
+});
+
+document.getElementById('btn-th-chat-clear')?.addEventListener('click', () => {
+  window.setSettingsDirty(true);
+});
+
+// 统一设置侧边栏搜索过滤
+document.getElementById('settings-search-input')?.addEventListener('input', (ev) => {
+  const q = String(ev.target?.value || '').trim().toLowerCase();
+  const nav = document.querySelector('#tab-settings .anchor-nav');
+  if (!nav) return;
+  const groupHasVisible = new Map();
+  nav.querySelectorAll('.anchor-link[data-anchor-target]').forEach((btn) => {
+    const targetId = btn.getAttribute('data-anchor-target');
+    const group = btn.getAttribute('data-nav-group') || '';
+    const secEl = targetId ? document.getElementById(targetId) : null;
+    const text = (btn.textContent || '') + ' ' + (secEl?.textContent || '');
+    const match = !q || text.toLowerCase().includes(q);
+    btn.hidden = !match;
+    if (match && group) groupHasVisible.set(group, true);
+  });
+  nav.querySelectorAll('.anchor-group-label[data-nav-group]').forEach((lbl) => {
+    const group = lbl.getAttribute('data-nav-group') || '';
+    lbl.hidden = Boolean(q && !groupHasVisible.get(group));
+  });
+});
+
+// 会话与成员微调分段切换
+window.switchThresholdSubtab = function(tabName) {
+  const target = tabName === 'members' ? 'members' : 'chats';
+  document.querySelectorAll('#sec-th-members [data-th-subtab]').forEach((btn) => {
+    const isSel = btn.getAttribute('data-th-subtab') === target;
+    btn.classList.toggle('active', isSel);
+    btn.setAttribute('aria-selected', isSel ? 'true' : 'false');
+  });
+  document.querySelectorAll('#sec-th-members [data-th-subpane]').forEach((pane) => {
+    pane.hidden = pane.getAttribute('data-th-subpane') !== target;
+  });
+  if (target === 'members' && typeof window.loadThresholdMembers === 'function') {
+    void window.loadThresholdMembers(false);
+  }
+};
+document.querySelectorAll('#sec-th-members [data-th-subtab]').forEach((btn) => {
+  btn.addEventListener('click', () => window.switchThresholdSubtab(btn.getAttribute('data-th-subtab')));
+});
+
+// 工作台设置弹窗内部 3 分段 Tab 切换
+document.querySelectorAll('#wb-settings-dialog [data-wb-cfg-tab]').forEach((btn) => {
+  btn.addEventListener('click', () => {
+    const target = btn.getAttribute('data-wb-cfg-tab');
+    document.querySelectorAll('#wb-settings-dialog [data-wb-cfg-tab]').forEach((b) => {
+      const isSel = b.getAttribute('data-wb-cfg-tab') === target;
+      b.classList.toggle('active', isSel);
+      b.setAttribute('aria-selected', isSel ? 'true' : 'false');
+    });
+    document.querySelectorAll('#wb-settings-dialog [data-wb-cfg-pane]').forEach((pane) => {
+      pane.classList.toggle('active', pane.getAttribute('data-wb-cfg-pane') === target);
+    });
+  });
+});
+
+window.syncAllEffortPickers();
 bootstrap();
 
