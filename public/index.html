@@ -2983,18 +2983,27 @@
             <div class="sheet">
         <div class="sheet-header">
           <div>
-            <h2 class="sheet-title">长期记忆日记管理 (diary.md)</h2>
-            <div class="subtext" id="mem-status-banner">本地路径: data/memory/.../diary.md | 支持按会话隔离与全局核心记忆增删改查</div>
+            <h2 class="sheet-title">分层记忆 Wiki 管理 (index / people / topics / recent)</h2>
+            <div class="subtext" id="mem-status-banner">本地路径: data/memory/... | Markdown 为唯一真相源，支持混合语义检索与夜间 Dreaming</div>
           </div>
           <div class="actions">
+            <button type="button" id="btn-mem-dream-now" data-action="run-dreaming-now">立即做梦 (Dreaming)</button>
             <button type="button" data-action="load-memory-scopes">刷新记忆库</button>
             <button type="button" id="btn-mem-toggle" class="primary" data-action="toggle-memory-global">启用长期记忆</button>
           </div>
         </div>
-        <div style="display:flex;gap:12px;align-items:center;flex-wrap:wrap;margin-bottom:14px;">
+        <div style="display:flex;gap:12px;align-items:center;flex-wrap:wrap;margin-bottom:12px;">
           <select id="mem-scope-select" aria-label="选择记忆作用域" style="max-width:340px;" data-action="change-memory-scope"></select>
           <span class="subtext mono" id="mem-file-path"></span>
         </div>
+        <div id="mem-wiki-tabs" style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:14px;">
+          <button type="button" class="compact primary" data-action="switch-mem-wiki-tab" data-wiki-tab="index">总览索引 (index.md)</button>
+          <button type="button" class="compact" data-action="switch-mem-wiki-tab" data-wiki-tab="person">人物档案 (people)</button>
+          <button type="button" class="compact" data-action="switch-mem-wiki-tab" data-wiki-tab="topic">话题背景 (topics)</button>
+          <button type="button" class="compact" data-action="switch-mem-wiki-tab" data-wiki-tab="recent">近期动态 (recent)</button>
+          <button type="button" class="compact" data-action="switch-mem-wiki-tab" data-wiki-tab="dreaming">做梦记录与回滚 (Dreaming)</button>
+        </div>
+        <div id="mem-wiki-page-chips" style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:12px;"></div>
         <div class="mem-add-grid">
           <input id="mem-add-content" type="text" aria-label="长期记忆正文" placeholder="手动新增一条长期记忆内容..." />
           <input id="mem-add-subject" type="text" aria-label="相关人名" placeholder="相关人名（可选）" />
@@ -3016,7 +3025,7 @@
           <div class="sheet-header" style="margin-bottom:10px;">
             <div>
               <strong id="mem-approval-title" style="font-size:var(--text-sm);">待审记忆候选队列（审批：开）</strong>
-              <div class="subtext" id="mem-approval-subtext">自动提炼结果需管理员确认后才写入 diary.md；全局记忆仅允许管理员手工添加</div>
+              <div class="subtext" id="mem-approval-subtext">自动提炼结果需管理员确认后才写入 Wiki；全局记忆与疑似指令风险永远硬拦截</div>
             </div>
             <div class="actions">
               <button type="button" id="btn-mem-approval-toggle" class="compact primary" data-action="toggle-memory-approval">审批：开</button>
@@ -3026,13 +3035,14 @@
           </div>
           <div id="mem-pending-list"></div>
         </div>
+        <div id="mem-dreaming-panel" hidden style="margin-bottom:18px;"></div>
         <div id="mem-entries-list" style="margin-bottom:18px;"></div>
-        <div style="border-top:1px solid var(--border);padding-top:14px;">
+        <div id="mem-raw-wrap" style="border-top:1px solid var(--border);padding-top:14px;">
           <div class="sheet-header" style="margin-bottom:10px;">
-            <div class="subtext">原始 diary.md 文件编辑（可直接修改并保存）</div>
-            <button type="button" class="primary compact" data-action="save-raw-diary">保存 diary.md 原文</button>
+            <div class="subtext" id="mem-raw-title">原始 Markdown 页面编辑（可直接修改并保存）</div>
+            <button type="button" class="primary compact" data-action="save-raw-diary">保存当前页面</button>
           </div>
-          <textarea id="mem-raw-editor" rows="12" aria-label="diary.md 原文编辑器"></textarea>
+          <textarea id="mem-raw-editor" rows="12" aria-label="Markdown 页面编辑器"></textarea>
         </div>
       </div>
           </div>
@@ -3050,14 +3060,51 @@
           </div>
           <div class="form-grid">
             <div class="check-row"><input id="mem-enabled" type="checkbox" /><label for="mem-enabled">启用长期记忆功能总开关 (memory.enabled)</label></div>
-            <div class="check-row"><input id="mem-daily-organize" type="checkbox" /><label for="mem-daily-organize">新一天启动时自动整理 diary.md (dailyOrganizeEnabled)</label></div>
-            <div class="check-row"><input id="mem-require-approval" type="checkbox" /><label for="mem-require-approval">自动提炼记忆需要管理员审批 (requireApprovalForAutoExtract，关闭后私聊普通事实直写本会话 diary.md；疑似指令仍强制待审)</label></div>
-            <div class="check-row"><input id="mem-allow-group-auto" type="checkbox" /><label for="mem-allow-group-auto">群聊允许免审直写管理员记忆 (allowGroupAutoMemory，需同时关闭审批；关闭时群聊始终进入待审)</label></div>
+            <div class="check-row"><input id="mem-daily-organize" type="checkbox" /><label for="mem-daily-organize">启用每日离线 Dreaming 睡眠巩固 (dreamingEnabled)</label></div>
+            <div class="check-row"><input id="mem-require-approval" type="checkbox" /><label for="mem-require-approval">在线提取需要管理员审批 (requireApprovalForAutoExtract，私聊与群聊统一跟随；疑似指令与 global 永远强制拦截)</label></div>
+            <div class="check-row"><input id="mem-allow-group-auto" type="checkbox" /><label for="mem-allow-group-auto">群聊保留兼容标记 (allowGroupAutoMemory)</label></div>
+            <div class="check-row"><input id="mem-embedding-enabled" type="checkbox" /><label for="mem-embedding-enabled">启用 Gemini Embedding 语义混合检索 (embeddingEnabled，失败自动降级到词法+实体直查)</label></div>
+            <div class="check-row"><input id="mem-allow-cross-group" type="checkbox" /><label for="mem-allow-cross-group">私聊允许单向只读穿透参考好友的群档案 (allowDirectCrossGroupRead；群聊永远禁止穿透)</label></div>
             <div>
-              <div class="subtext" style="margin-bottom:4px;">后台提炼引擎 (autoExtractProvider)</div>
+              <div class="subtext" style="margin-bottom:4px;">在线提炼引擎 (autoExtractProvider)</div>
               <select id="mem-provider">
                 <option value="aistudio_first">优先 AI Studio 快速提炼（未配置回退 AGY 副槽位）</option>
                 <option value="agy_only">仅使用 AGY 副槽位提炼</option>
+              </select>
+            </div>
+            <div>
+              <div class="subtext" style="margin-bottom:4px;">私聊短静默聚合触发秒数 (directIdleExtractSeconds)</div>
+              <input id="mem-direct-idle-sec" type="number" min="15" max="600" placeholder="75" />
+            </div>
+            <div>
+              <div class="subtext" style="margin-bottom:4px;">Dreaming 执行引擎 (dreamingProvider)</div>
+              <select id="mem-dream-provider">
+                <option value="aistudio">AI Studio API（推荐，低延迟低成本）</option>
+                <option value="agy">AGY 副槽位（可指定模型与思考强度）</option>
+              </select>
+            </div>
+            <div style="display:flex;gap:8px;">
+              <div style="flex:1;">
+                <div class="subtext" style="margin-bottom:4px;">每日做梦时间 · 时 (0~23)</div>
+                <input id="mem-dream-hour" type="number" min="0" max="23" placeholder="4" />
+              </div>
+              <div style="flex:1;">
+                <div class="subtext" style="margin-bottom:4px;">分 (0~59)</div>
+                <input id="mem-dream-minute" type="number" min="0" max="59" placeholder="0" />
+              </div>
+            </div>
+            <div>
+              <div class="subtext" style="margin-bottom:4px;">Dreaming 覆写模型 (留空跟随引擎默认)</div>
+              <input id="mem-dream-model" type="text" placeholder="如 gemini-4-hydrogen / gemini-helium-low" />
+            </div>
+            <div>
+              <div class="subtext" style="margin-bottom:4px;">Dreaming 思考强度覆写</div>
+              <select id="mem-dream-effort">
+                <option value="">跟随默认</option>
+                <option value="minimal">minimal</option>
+                <option value="low">low</option>
+                <option value="medium">medium</option>
+                <option value="high">high</option>
               </select>
             </div>
           </div>

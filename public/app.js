@@ -102,6 +102,12 @@ document.addEventListener('click', (ev) => {
     case 'load-pending-memories':
       void window.loadPendingMemories();
       break;
+    case 'run-dreaming-now':
+      void window.runDreamingNow();
+      break;
+    case 'switch-mem-wiki-tab':
+      window.switchMemoryWikiTab(el.getAttribute('data-wiki-tab') || 'index');
+      break;
     case 'revoke-scope-memories':
       void window.revokeScopeMemories();
       break;
@@ -1848,11 +1854,27 @@ function syncDecisionFormFromSettings(settings) {
 
   const mem = settings?.memory || {};
   document.getElementById('mem-enabled').checked = mem.enabled === true;
-  document.getElementById('mem-daily-organize').checked = mem.dailyOrganizeEnabled !== false;
+  document.getElementById('mem-daily-organize').checked = mem.dreamingEnabled !== undefined ? mem.dreamingEnabled : mem.dailyOrganizeEnabled !== false;
   const memReqApprEl = document.getElementById('mem-require-approval');
   if (memReqApprEl) memReqApprEl.checked = mem.requireApprovalForAutoExtract !== false;
   const memAllowGroupEl = document.getElementById('mem-allow-group-auto');
   if (memAllowGroupEl) memAllowGroupEl.checked = mem.allowGroupAutoMemory === true;
+  const memEmbEl = document.getElementById('mem-embedding-enabled');
+  if (memEmbEl) memEmbEl.checked = mem.embeddingEnabled !== false;
+  const memCrossEl = document.getElementById('mem-allow-cross-group');
+  if (memCrossEl) memCrossEl.checked = mem.allowDirectCrossGroupRead !== false;
+  const memDreamHourEl = document.getElementById('mem-dream-hour');
+  if (memDreamHourEl) memDreamHourEl.value = String(mem.dreamingHour ?? 4);
+  const memDreamMinEl = document.getElementById('mem-dream-minute');
+  if (memDreamMinEl) memDreamMinEl.value = String(mem.dreamingMinute ?? 0);
+  const memDreamProvEl = document.getElementById('mem-dream-provider');
+  if (memDreamProvEl) memDreamProvEl.value = mem.dreamingProvider || 'aistudio';
+  const memDreamModelEl = document.getElementById('mem-dream-model');
+  if (memDreamModelEl) memDreamModelEl.value = mem.dreamingModel || '';
+  const memDreamEffortEl = document.getElementById('mem-dream-effort');
+  if (memDreamEffortEl) memDreamEffortEl.value = mem.dreamingEffort || '';
+  const memDirectIdleEl = document.getElementById('mem-direct-idle-sec');
+  if (memDirectIdleEl) memDirectIdleEl.value = String(mem.directIdleExtractSeconds ?? 75);
   currentMemoryRequireApproval = mem.requireApprovalForAutoExtract !== false;
   currentMemoryAllowGroupAuto = mem.allowGroupAutoMemory === true;
   if (typeof updateMemoryApprovalUi === 'function') updateMemoryApprovalUi();
@@ -2119,12 +2141,25 @@ window.saveVisualSettings = async function(successMsg) {
       ...(base.memory || {}),
       enabled: document.getElementById('mem-enabled').checked,
       dailyOrganizeEnabled: document.getElementById('mem-daily-organize').checked,
+      dreamingEnabled: document.getElementById('mem-daily-organize').checked,
       requireApprovalForAutoExtract: document.getElementById('mem-require-approval')
         ? document.getElementById('mem-require-approval').checked
         : base.memory?.requireApprovalForAutoExtract !== false,
       allowGroupAutoMemory: document.getElementById('mem-allow-group-auto')
         ? document.getElementById('mem-allow-group-auto').checked
         : base.memory?.allowGroupAutoMemory === true,
+      embeddingEnabled: document.getElementById('mem-embedding-enabled')
+        ? document.getElementById('mem-embedding-enabled').checked
+        : base.memory?.embeddingEnabled !== false,
+      allowDirectCrossGroupRead: document.getElementById('mem-allow-cross-group')
+        ? document.getElementById('mem-allow-cross-group').checked
+        : base.memory?.allowDirectCrossGroupRead !== false,
+      dreamingHour: Math.max(0, Math.min(23, Math.floor(numOr('mem-dream-hour', 4)))),
+      dreamingMinute: Math.max(0, Math.min(59, Math.floor(numOr('mem-dream-minute', 0)))),
+      dreamingProvider: (document.getElementById('mem-dream-provider')?.value === 'agy' ? 'agy' : 'aistudio'),
+      dreamingModel: (document.getElementById('mem-dream-model')?.value || '').trim() || undefined,
+      dreamingEffort: (document.getElementById('mem-dream-effort')?.value || '').trim(),
+      directIdleExtractSeconds: Math.max(15, Math.min(600, Math.floor(numOr('mem-direct-idle-sec', 75)))),
       scanIntervalSeconds: Math.max(15, Math.floor(numOr('mem-scan-interval', 120))),
       memorizeThreshold: memHighThreshold,
       secondaryMemorizeThreshold: memLowThreshold,
@@ -3397,6 +3432,10 @@ let currentMemoryScope = 'global';
 let currentMemoryEnabled = false;
 let currentMemoryRequireApproval = true;
 let currentMemoryAllowGroupAuto = false;
+let currentMemoryWikiTab = 'index';
+let currentMemoryWikiKey = 'index';
+let currentMemoryPages = [];
+let currentMemoryAllEntries = [];
 
 function updateMemoryApprovalUi() {
   const titleEl = document.getElementById('mem-approval-title');
@@ -3404,16 +3443,14 @@ function updateMemoryApprovalUi() {
   const btn = document.getElementById('btn-mem-approval-toggle');
   if (titleEl) {
     titleEl.textContent = currentMemoryRequireApproval
-      ? '待审记忆候选队列（自动提炼审批：开）'
-      : '待审记忆候选队列（自动提炼审批：关）';
+      ? '待审记忆候选队列（在线提取审批：开）'
+      : '待审记忆候选队列（在线提取审批：关）';
   }
   if (subEl) {
     if (currentMemoryRequireApproval) {
-      subEl.textContent = '已开启审批：自动提炼候选需管理员确认后才写入 diary.md；全局记忆仅允许管理员手工添加';
-    } else if (currentMemoryAllowGroupAuto) {
-      subEl.textContent = '已关闭审批：私聊普通事实与群聊管理员普通事实直写本会话 diary.md；疑似指令与非管理员群聊消息仍进入待审（禁止写全局）';
+      subEl.textContent = '已开启审批：私聊与群聊在线提取均需管理员确认（可查看 ADD/UPDATE/DELETE Diff）；疑似指令与 global 永远硬拦截';
     } else {
-      subEl.textContent = '已关闭审批：私聊普通事实直写本会话 diary.md；群聊（未开启 allowGroupAutoMemory）及疑似指令风险候选仍进入待审（禁止写全局）';
+      subEl.textContent = '已关闭审批：私聊与群聊普通事实按 Mem0 规则直写本会话 Wiki；命中疑似指令注入风险与 global 仍永远强制拦截';
     }
   }
   if (btn) {
@@ -3421,12 +3458,250 @@ function updateMemoryApprovalUi() {
     btn.className = currentMemoryRequireApproval ? 'compact primary' : 'compact';
     btn.setAttribute('aria-pressed', currentMemoryRequireApproval ? 'true' : 'false');
     btn.title = currentMemoryRequireApproval
-      ? '点击关闭自动提炼记忆审批'
-      : '点击开启自动提炼记忆审批';
+      ? '点击关闭在线记忆提取审批'
+      : '点击开启在线记忆提取审批';
   }
 }
 
-window.loadMemoryScopes = async function() {
+window.switchMemoryWikiTab = function(tab) {
+  currentMemoryWikiTab = tab || 'index';
+  const tabsWrap = document.getElementById('mem-wiki-tabs');
+  if (tabsWrap) {
+    for (const btn of tabsWrap.querySelectorAll('button[data-wiki-tab]')) {
+      const isCur = btn.getAttribute('data-wiki-tab') === currentMemoryWikiTab;
+      btn.className = isCur ? 'compact primary' : 'compact';
+    }
+  }
+  const chipsWrap = document.getElementById('mem-wiki-page-chips');
+  const entriesList = document.getElementById('mem-entries-list');
+  const rawWrap = document.getElementById('mem-raw-wrap');
+  const dreamPanel = document.getElementById('mem-dreaming-panel');
+
+  if (currentMemoryWikiTab === 'dreaming') {
+    if (chipsWrap) chipsWrap.textContent = '';
+    if (entriesList) entriesList.hidden = true;
+    if (rawWrap) rawWrap.hidden = true;
+    if (dreamPanel) dreamPanel.hidden = false;
+    void window.loadDreamingLogs();
+    return;
+  }
+
+  if (dreamPanel) dreamPanel.hidden = true;
+  if (entriesList) entriesList.hidden = false;
+  if (rawWrap) rawWrap.hidden = false;
+
+  if (currentMemoryWikiTab === 'index') {
+    currentMemoryWikiKey = 'index';
+    if (chipsWrap) chipsWrap.textContent = '';
+    void window.loadWikiPage('index', 'index');
+    return;
+  }
+  if (currentMemoryWikiTab === 'recent') {
+    currentMemoryWikiKey = 'recent';
+    if (chipsWrap) chipsWrap.textContent = '';
+    void window.loadWikiPage('recent', 'recent');
+    return;
+  }
+
+  const matched = currentMemoryPages.filter((p) => p.kind === currentMemoryWikiTab);
+  if (chipsWrap) {
+    chipsWrap.textContent = '';
+    if (matched.length === 0) {
+      const empty = document.createElement('span');
+      empty.className = 'subtext';
+      empty.textContent = currentMemoryWikiTab === 'person' ? '当前会话暂无人物档案页面。' : '当前会话暂无话题背景页面。';
+      chipsWrap.appendChild(empty);
+    } else {
+      if (!matched.some((p) => p.key === currentMemoryWikiKey)) {
+        currentMemoryWikiKey = matched[0].key;
+      }
+      for (const p of matched) {
+        const chip = document.createElement('button');
+        chip.type = 'button';
+        chip.className = p.key === currentMemoryWikiKey ? 'compact primary' : 'compact';
+        chip.textContent = `${p.title} (${p.entryCount})`;
+        chip.addEventListener('click', () => {
+          currentMemoryWikiKey = p.key;
+          window.switchMemoryWikiTab(currentMemoryWikiTab);
+        });
+        chipsWrap.appendChild(chip);
+      }
+      void window.loadWikiPage(currentMemoryWikiTab, currentMemoryWikiKey);
+      return;
+    }
+  }
+  renderMemoryEntriesList(currentMemoryAllEntries);
+  const rawEl = document.getElementById('mem-raw-editor');
+  if (rawEl) rawEl.value = '';
+  const rawTitle = document.getElementById('mem-raw-title');
+  if (rawTitle) rawTitle.textContent = '当前分类暂无 Markdown 页面';
+};
+
+window.loadWikiPage = async function(kind, key) {
+  try {
+    const res = await fetch(
+      `/api/memory/${encodeURIComponent(currentMemoryScope)}/page/${encodeURIComponent(kind)}/${encodeURIComponent(key)}`,
+    );
+    const data = await res.json();
+    if (!data.ok) {
+      toast('读取 Wiki 页面失败: ' + data.error);
+      return;
+    }
+    const pathEl = document.getElementById('mem-file-path');
+    if (pathEl) pathEl.textContent = data.filePath || '';
+    const rawEl = document.getElementById('mem-raw-editor');
+    if (rawEl) rawEl.value = data.rawMarkdown || '';
+    const rawTitle = document.getElementById('mem-raw-title');
+    if (rawTitle) {
+      rawTitle.textContent = `原始 Markdown 编辑：${kind}/${key}.md`;
+    }
+    if (kind === 'index') {
+      renderMemoryEntriesList(currentMemoryAllEntries);
+    } else {
+      renderMemoryEntriesList(data.entries || [], data.relations || []);
+    }
+  } catch (e) {
+    toast('读取 Wiki 页面失败: ' + e.message);
+  }
+};
+
+window.runDreamingNow = async function() {
+  const btn = document.getElementById('btn-mem-dream-now');
+  if (btn) btn.disabled = true;
+  try {
+    const scope = currentMemoryScope === 'global' ? undefined : currentMemoryScope;
+    toast(scope ? '正在执行当前会话 Dreaming 巩固...' : '正在执行全会话 Dreaming 巩固...');
+    const res = await fetch('/api/memory/dreaming/run', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(scope ? { scope } : {}),
+    });
+    const data = await res.json();
+    if (data.ok) {
+      toast('Dreaming 巩固已完成');
+      window.switchMemoryWikiTab('dreaming');
+      await window.loadMemoryScopes(false);
+    } else {
+      toast('Dreaming 失败: ' + data.error);
+    }
+  } catch (e) {
+    toast('Dreaming 异常: ' + e.message);
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+};
+
+window.loadDreamingLogs = async function() {
+  const panel = document.getElementById('mem-dreaming-panel');
+  if (!panel) return;
+  try {
+    const res = await fetch('/api/memory/dreaming/logs?limit=20');
+    const data = await res.json();
+    if (!data.ok) return;
+    const runs = data.runs || [];
+    panel.textContent = '';
+    if (!runs.length) {
+      const empty = document.createElement('div');
+      empty.className = 'subtext';
+      empty.textContent = '暂无 Dreaming 做梦巩固记录，可点击右上角「立即做梦 (Dreaming)」手动执行一次。';
+      panel.appendChild(empty);
+      return;
+    }
+    for (const run of runs) {
+      const card = document.createElement('div');
+      card.className = 'card';
+      card.style.marginBottom = '12px';
+
+      const hdr = document.createElement('div');
+      hdr.className = 'sheet-header';
+      hdr.style.marginBottom = '8px';
+      const title = document.createElement('strong');
+      title.style.fontSize = 'var(--text-sm)';
+      title.textContent = `${run.startedAt} · ${run.trigger === 'manual' ? '手动触发' : '定时巩固'} · ${run.provider}${run.model ? ` (${run.model})` : ''}`;
+      const idEl = document.createElement('span');
+      idEl.className = 'subtext mono';
+      idEl.textContent = run.runId;
+      hdr.append(title, idEl);
+      card.appendChild(hdr);
+
+      for (const s of run.scopes || []) {
+        const sRow = document.createElement('div');
+        sRow.className = 'list-row';
+        sRow.style.flexDirection = 'column';
+        sRow.style.alignItems = 'stretch';
+        sRow.style.gap = '6px';
+
+        const top = document.createElement('div');
+        top.style.display = 'flex';
+        top.style.justifyContent = 'space-between';
+        top.style.alignItems = 'center';
+        top.style.gap = '8px';
+        const info = document.createElement('div');
+        info.style.fontSize = 'var(--text-body)';
+        info.textContent = `${s.scopeLabel} | 审阅 ${s.historyMessagesReviewed} 条 | +${s.added} ~${s.updated} -${s.deleted} ↑${s.promoted} 过期${s.expiredPurged} 拦截${s.pendingFlagged}`;
+        const right = document.createElement('div');
+        if (s.rolledBackAt) {
+          const rbBadge = document.createElement('span');
+          rbBadge.className = 'subtext';
+          rbBadge.textContent = `已于 ${s.rolledBackAt} 回滚`;
+          right.appendChild(rbBadge);
+        } else {
+          const rbBtn = document.createElement('button');
+          rbBtn.type = 'button';
+          rbBtn.className = 'danger compact';
+          rbBtn.textContent = '一键回滚';
+          rbBtn.addEventListener('click', () => void window.rollbackDreamingScope(run.runId, s.scope, s.scopeLabel));
+          right.appendChild(rbBtn);
+        }
+        top.append(info, right);
+        sRow.appendChild(top);
+
+        if (s.changes && s.changes.length > 0) {
+          const det = document.createElement('details');
+          const sum = document.createElement('summary');
+          sum.className = 'subtext';
+          sum.style.cursor = 'pointer';
+          sum.textContent = `展开变更明细（${s.changes.length} 项）`;
+          det.appendChild(sum);
+          const ul = document.createElement('ul');
+          ul.style.margin = '6px 0 0 18px';
+          ul.style.padding = '0';
+          ul.style.fontSize = 'var(--text-xs, 12px)';
+          for (const ch of s.changes) {
+            const li = document.createElement('li');
+            li.textContent = `[${ch.op}] ${ch.summary}`;
+            ul.appendChild(li);
+          }
+          det.appendChild(ul);
+          sRow.appendChild(det);
+        }
+        card.appendChild(sRow);
+      }
+      panel.appendChild(card);
+    }
+  } catch (e) {
+    toast('加载 Dreaming 记录失败: ' + e.message);
+  }
+};
+
+window.rollbackDreamingScope = async function(runId, scope, label) {
+  if (!window.confirm(`确定要将「${label}」的 Wiki 记忆回滚到此次 Dreaming (${runId}) 执行前的快照吗？`)) return;
+  const res = await fetch(`/api/memory/dreaming/${encodeURIComponent(runId)}/rollback`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ scope }),
+  });
+  const data = await res.json();
+  if (data.ok) {
+    toast(`已将「${label}」回滚至做梦前快照`);
+    await window.loadDreamingLogs();
+    await window.loadMemoryScopes(false);
+  } else {
+    toast('回滚失败: ' + data.error);
+  }
+};
+
+window.loadMemoryScopes = async function(refreshTab = true) {
   try {
     const res = await fetch('/api/memory/scopes');
     const data = await res.json();
@@ -3442,7 +3717,7 @@ window.loadMemoryScopes = async function() {
     }
     if (banner) {
       const apprText = currentMemoryRequireApproval ? '审批：开' : '审批：关';
-      banner.textContent = `当前状态: ${currentMemoryEnabled ? '运行中（Decision 自动判定归档）' : '已暂停（不读写、不注入）'} | ${apprText} | 本地日记格式: diary.md`;
+      banner.textContent = `当前状态: ${currentMemoryEnabled ? '运行中（分层 Wiki + 混合检索 + Dreaming）' : '已暂停（不读写、不注入）'} | ${apprText}`;
     }
     updateMemoryApprovalUi();
     const sel = document.getElementById('mem-scope-select');
@@ -3451,7 +3726,7 @@ window.loadMemoryScopes = async function() {
     for (const s of scopes) {
       const lt = typeof s.longTermCount === 'number' ? s.longTermCount : s.count;
       const sec = typeof s.secondaryCount === 'number' ? s.secondaryCount : 0;
-      const countText = sec > 0 ? `长期 ${lt} / 二级 ${sec}` : `${s.count} 条`;
+      const countText = sec > 0 ? `长期 ${lt} / 近期 ${sec}` : `${s.count} 条`;
       const opt = document.createElement('option');
       opt.value = s.scope;
       opt.textContent = `${s.label} [${countText}]`;
@@ -3461,7 +3736,9 @@ window.loadMemoryScopes = async function() {
       currentMemoryScope = 'global';
     }
     sel.value = currentMemoryScope;
-    await window.loadMemoryScope(currentMemoryScope);
+    if (refreshTab) {
+      await window.loadMemoryScope(currentMemoryScope);
+    }
     await window.loadPendingMemories();
   } catch (e) {
     toast('加载记忆库失败: ' + e.message);
@@ -3481,8 +3758,8 @@ window.loadPendingMemories = async function() {
       const empty = document.createElement('div');
       empty.className = 'subtext';
       empty.textContent = currentMemoryRequireApproval
-        ? '当前暂无待管理员审批的自动提炼记忆候选。'
-        : '当前已关闭自动提炼审批，暂无待审候选（仅疑似指令风险或受限群聊候选会进入此处）。';
+        ? '当前暂无待管理员审批的记忆候选。'
+        : '当前已关闭在线提取审批，暂无待审候选（仅命中疑似指令风险的候选会进入此处）。';
       box.appendChild(empty);
       return;
     }
@@ -3492,15 +3769,27 @@ window.loadPendingMemories = async function() {
       const info = document.createElement('div');
       info.style.flex = '1';
 
+      const op = c.operation || 'ADD';
       const line1 = document.createElement('div');
       line1.style.fontSize = 'var(--text-body)';
       line1.style.lineHeight = '1.5';
-      const badge = document.createElement('span');
-      badge.className = 'log-tag warn';
-      badge.style.marginRight = '6px';
-      badge.textContent = `待审 · ${c.scopeLabel || c.scope}`;
-      const txt = document.createTextNode(c.content || '');
-      line1.append(badge, txt);
+      const opBadge = document.createElement('span');
+      opBadge.className = op === 'DELETE' ? 'log-tag error' : op === 'UPDATE' ? 'log-tag compaction' : 'log-tag warn';
+      opBadge.style.marginRight = '6px';
+      opBadge.textContent = `${op} · ${c.scopeLabel || c.scope}`;
+      line1.append(opBadge, document.createTextNode(c.content || ''));
+
+      if (c.previousContent && (op === 'UPDATE' || op === 'DELETE')) {
+        const diffEl = document.createElement('div');
+        diffEl.className = 'subtext';
+        diffEl.style.marginTop = '4px';
+        diffEl.textContent = op === 'DELETE'
+          ? `拟删除原记忆：${c.previousContent}`
+          : `原记忆：${c.previousContent} → 新记忆：${c.content}`;
+        info.append(line1, diffEl);
+      } else {
+        info.append(line1);
+      }
 
       const line2 = document.createElement('div');
       line2.className = 'subtext';
@@ -3509,7 +3798,7 @@ window.loadPendingMemories = async function() {
       if (c.authorId) metaParts.push(`发送者: ${c.authorId}`);
       if (c.tags && c.tags.length) metaParts.push(`标签: ${c.tags.join(', ')}`);
       line2.textContent = metaParts.filter(Boolean).join(' | ');
-      info.append(line1, line2);
+      info.append(line2);
 
       const btns = document.createElement('div');
       btns.style.display = 'flex';
@@ -3519,7 +3808,7 @@ window.loadPendingMemories = async function() {
       const approveBtn = document.createElement('button');
       approveBtn.type = 'button';
       approveBtn.className = 'primary compact';
-      approveBtn.textContent = '批准入库';
+      approveBtn.textContent = op === 'DELETE' ? '批准删除' : '批准生效';
       approveBtn.addEventListener('click', () => void window.approvePendingMemory(c.id));
 
       const rejectBtn = document.createElement('button');
@@ -3546,7 +3835,7 @@ window.approvePendingMemory = async function(pendingId) {
   const data = await res.json();
   if (data.ok) {
     await window.loadMemoryScopes();
-    toast('已批准该候选记忆并写入 diary.md');
+    toast('已批准该候选变更并应用到 Wiki');
   } else {
     toast('批准失败: ' + data.error);
   }
@@ -3581,23 +3870,23 @@ window.revokeScopeMemories = async function() {
   }
 };
 
-window.loadMemoryScope = async function(scope) {
-  currentMemoryScope = scope || 'global';
-  const res = await fetch(`/api/memory/${encodeURIComponent(currentMemoryScope)}`);
-  const data = await res.json();
-  if (!data.ok) {
-    toast('读取 diary.md 失败: ' + data.error);
-    return;
-  }
-  document.getElementById('mem-file-path').textContent = data.filePath || '';
-  document.getElementById('mem-raw-editor').value = data.rawMarkdown || '';
+function renderMemoryEntriesList(entries, relations) {
   const list = document.getElementById('mem-entries-list');
-  const entries = data.entries || [];
+  if (!list) return;
   list.textContent = '';
-  if (!entries.length) {
+
+  if (Array.isArray(relations) && relations.length > 0) {
+    const relCard = document.createElement('div');
+    relCard.className = 'subtext';
+    relCard.style.marginBottom = '10px';
+    relCard.textContent = '关系网络：' + relations.map((r) => `与 ${r.targetName}：${r.relation}`).join(' ｜ ');
+    list.appendChild(relCard);
+  }
+
+  if (!entries || !entries.length) {
     const empty = document.createElement('div');
     empty.className = 'subtext';
-    empty.textContent = '当前作用域 diary.md 暂无长期记忆条目。';
+    empty.textContent = '当前视图暂无记忆条目。';
     list.appendChild(empty);
     return;
   }
@@ -3615,7 +3904,7 @@ window.loadMemoryScope = async function(scope) {
     const tierBadge = document.createElement('span');
     tierBadge.className = isSecondary ? 'log-tag compaction' : 'log-tag message';
     tierBadge.style.marginRight = '6px';
-    tierBadge.textContent = isSecondary ? '二级记忆' : '长期记忆';
+    tierBadge.textContent = isSecondary ? '近期' : (e.pageKind === 'person' ? '人物' : '话题');
     contentDiv.append(tierBadge, document.createTextNode(e.content || ''));
 
     const metaDiv = document.createElement('div');
@@ -3627,11 +3916,10 @@ window.loadMemoryScope = async function(scope) {
     metaDiv.appendChild(idSpan);
     const metaRest = [
       `权重 ${e.weight}`,
-      `命中 ${e.hits} 次`,
       e.updatedAt || '',
       isSecondary && e.expiresAt ? `有效期至 ${e.expiresAt}` : '',
       e.subject ? `对象: ${e.subject}` : '',
-      e.approvedBy ? `审批: ${e.approvedBy}` : '',
+      e.approvedBy ? `来源: ${e.approvedBy}` : '',
       e.tags && e.tags.length ? `标签: ${e.tags.join(', ')}` : '',
     ].filter(Boolean).join(' | ');
     metaDiv.appendChild(document.createTextNode(' | ' + metaRest));
@@ -3661,6 +3949,21 @@ window.loadMemoryScope = async function(scope) {
     row.append(info, btns);
     list.appendChild(row);
   }
+}
+
+window.loadMemoryScope = async function(scope) {
+  currentMemoryScope = scope || 'global';
+  const res = await fetch(`/api/memory/${encodeURIComponent(currentMemoryScope)}`);
+  const data = await res.json();
+  if (!data.ok) {
+    toast('读取记忆 Wiki 失败: ' + data.error);
+    return;
+  }
+  currentMemoryPages = Array.isArray(data.pages) ? data.pages : [];
+  currentMemoryAllEntries = Array.isArray(data.entries) ? data.entries : [];
+  document.getElementById('mem-file-path').textContent = data.filePath || '';
+  document.getElementById('mem-raw-editor').value = data.rawMarkdown || '';
+  window.switchMemoryWikiTab(currentMemoryWikiTab);
 };
 
 window.toggleMemoryGlobal = async function() {
@@ -3767,7 +4070,15 @@ window.deleteMemoryEntry = async function(entryId) {
 
 window.saveRawDiary = async function() {
   const rawMarkdown = document.getElementById('mem-raw-editor').value;
-  const res = await fetch(`/api/memory/${encodeURIComponent(currentMemoryScope)}/raw`, {
+  let url = `/api/memory/${encodeURIComponent(currentMemoryScope)}/raw`;
+  if (currentMemoryWikiTab === 'index') {
+    url = `/api/memory/${encodeURIComponent(currentMemoryScope)}/page/index/index`;
+  } else if (currentMemoryWikiTab === 'recent') {
+    url = `/api/memory/${encodeURIComponent(currentMemoryScope)}/page/recent/recent`;
+  } else if ((currentMemoryWikiTab === 'person' || currentMemoryWikiTab === 'topic') && currentMemoryWikiKey) {
+    url = `/api/memory/${encodeURIComponent(currentMemoryScope)}/page/${encodeURIComponent(currentMemoryWikiTab)}/${encodeURIComponent(currentMemoryWikiKey)}`;
+  }
+  const res = await fetch(url, {
     method: 'PUT',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ rawMarkdown }),
@@ -3775,7 +4086,7 @@ window.saveRawDiary = async function() {
   const data = await res.json();
   if (data.ok) {
     await window.loadMemoryScopes();
-    toast('diary.md 已保存');
+    toast('当前 Wiki 页面已保存');
   } else {
     toast('保存失败: ' + data.error);
   }

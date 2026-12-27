@@ -23,7 +23,8 @@
   - `npm run test:security`：`node --test tests/security.regression.test.mjs`（15 项安全、R-01~R-08、密钥轮换同步与 Gemini Live 回归测试）
 - `node --test tests/workbench.security.test.mjs`（9 项工作台模型规范化、工具白名单、外网拦截、cwd 防穿越、交付文件 diff、系统提示词限长隔离、UDS token 鉴权、轨迹去重/上限与 V-01 禁止内置 `search_web` 测试）
 - `node --test tests/audit_2026_12_26.regression.test.mjs`（8 项 MiniMax M4 审计修复回归测试：记忆分层与动态 TTL、办公附件判定、Punycode 同形字、DNS fail-closed、外链大小写/尾点与裸 URL、可执行文件扩展/魔数与 AMR 放行、免审直通强制断网、登录 CSRF/Origin、改密校验旧密码、账户锁定 DoS 豁免、待审记忆审批作用域限制）
-- `node --test tests/mention.utils.test.mjs` / `tests/wx.file_upload.test.mjs`：@ 提及与文件上传相关测试（合计 39 项）
+- `node --test tests/memory.v2.test.mjs`（6 项记忆模块 V2 回归测试：旧版 `diary.md` 无损迁移、分层 Wiki 晋升与 Mem0 UPDATE/DELETE 待审 Diff、混合检索/1-Hop 关系/私聊单向穿透/降级/召回零写盘、Dreaming 快照巩固/指令拦截/一键回滚、`msgId` 水位去重与 HTTP Wiki/Dreaming 路由防穿越、Mem0 ADD→UPDATE 在线流程）
+- `node --test tests/mention.utils.test.mjs` / `tests/wx.file_upload.test.mjs`：@ 提及与文件上传相关测试（合计 45 项）
 
 ## 2. 模块结构（`src/`）
 
@@ -34,7 +35,7 @@
 | `src/botEngine.ts` | 主引擎：管理 `wx watch` 事件流、按会话 `worker_threads`（`chatWorker`）、独立记忆巡检线程（`memoryWorker`）、`AgyFastReplyPool` 快反副槽位、额度轮询、每日 `00:20` 沙箱缓存清理，以及工作台审批补跑与执行编排 |
 | `src/chatWorker.ts` | 单会话独立工作线程：防抖合并、私聊附件合并等待（默认 3s，可配）、私聊繁忙严格追加（`queuedDirectBatch` / `directEvalInFlight`，**默认不进入备用快反线程**）、工作台门控（命中待审批时本轮不回复）、上下文压缩/换新、媒体预处理、安全附件回传与工作台结果摘要回写 |
 | `src/decisionWorker.ts` | 独立 `Decision` 子线程：不阻塞主生成线程完成群聊插话、联网与记忆判定 |
-| `src/memoryWorker.ts` | 独立记忆理顺与工作台识别线程：按周期扫描历史提炼记忆，并支持私聊事件即时唤醒（`check_workbench`），在单次 `gemini-decision-2` 调用中同时评估「工作台需求」与「受控外网建议」 |
+| `src/memoryWorker.ts` | 独立记忆与工作台识别线程：接管全部在线记忆提取（群聊被 `@` 实时触发、私聊短静默聚合触发、群聊定时巡检补漏）、离线 Dreaming 定时（默认 `04:00`）与手动触发 RPC，并保留私聊即时唤醒工作台识别（`check_workbench`） |
 
 ### 2.2 模型与外部客户端
 | 文件 | 职责 |
@@ -61,7 +62,10 @@
 | `src/config.ts` | `ConfigManager`：`settings.json` 加载校验、`prompts/` 边界检查（含 `workbenchSystemPromptFile` -> `prompts/workbench-system.md`）、外部密钥合并、`resolveEffectiveWorkbenchSettings()`、`getWorkbenchSystemPrompt()` |
 | `src/authManager.ts` | 控制面鉴权：scrypt 密码、Passkey WebAuthn 登录 2FA、账户级指数退避锁定、Host 白名单与同源 Origin/Referer 校验、CSRF 双提交 Cookie、`jti` 登出撤销，以及**工作台审批专用单次消费 Passkey 二次验证（`createStepUpPasskeyOptions` / `verifyStepUpPasskey`）** |
 | `src/securityUtils.ts` | 路径防穿越、递归 `lstat` 清洗符号链接/FIFO/设备节点、按会话隔离沙箱目录、被动出站附件白名单 + Magic Bytes 校验、前端配置脱敏与只读路径锁定、`data/.env.secrets` 加载 |
-| `src/memoryStore.ts` | `diary.md` 长期记忆与二级记忆管理、待审候选队列（F-03）、管理员 `senderId` 校验与批量撤销 |
+| `src/memoryStore.ts` | **V2 分层 Wiki 记忆存储**（Markdown 唯一真相源：`index.md`、`people/<uid>.md` 含关系行、`topics/<slug>.md`、`recent.md`），启动自动备份并无损迁移旧版 `diary.md`；支持待审队列 `ADD/UPDATE/DELETE` Diff、Dreaming 快照与一键回滚、私聊单向穿透群档案，召回过程零写盘 |
+| `src/memoryEmbedding.ts` | Gemini Embedding（`gemini-embedding-001`、768 维 L2 归一化、复用 AI Studio API Key 与 `undici` 代理）+ 本地临时目录可重建向量缓存（避开 NAS NFSv3 锁）+ 混合检索器（语义 + 词法 + `senderId` 直查 + 1-Hop 关系联想 + 失败平滑降级） |
+| `src/memoryExtractor.ts` | 统一在线 Mem0 提取与冲突裁决引擎：持久化 `msgId` 水位去重表（`extract-watermarks.json`），Stage 1 抽取客观事实/关系，Stage 2 写前混合检索 Top-8 比对并裁决 `ADD/UPDATE/DELETE/NOOP` |
+| `src/memoryDreamer.ts` | 离线 Dreaming 睡眠巩固引擎：先打快照、清理过期 `recent.md`、回看 `history/*.json` 核验纠错/去重/状态演进/晋升长期并重建精简 `index.md`；支持 AI Studio 或 AGY 引擎切换，命中指令注入风险的变更一律拦截转 `pending.json` |
 | `src/identityStore.ts` / `src/stateStore.ts` / `src/thresholdResolver.ts` / `src/linkSafety.ts` / `src/mentionUtils.ts` / `src/cacheCleaner.ts` / `src/logger.ts` / `src/types.ts` | 成员改名追踪、会话状态与用量持久化、成员级阈值覆写、出站 grounding 链接安全校验、@ 判定、过期缓存清理、日志事件总线与全局类型定义 |
 | `src/server.ts` | Express 5 Web 控制面与 SSE（`/api/events`，含 `state`、`log`、`workbench_trace` 事件）：严格 CSP（`script-src 'self'`，零内联脚本/事件）、记忆管理接口（含 `/api/memory/scopes` 返回审批状态与 `/api/memory/approval-toggle` 一键开/关）、全套 `/api/workbench/*`（含 `/api/workbench/system-prompt`、`/api/workbench/passkey/options`、`/api/workbench/runs`、`/api/workbench/runs/:runId`、`/api/workbench/errors/clear`、沙箱文件浏览/下载/续期/清空） |
 
@@ -83,7 +87,7 @@
   - **V-01 工作台联网约束**：工作台策略（`isToolAllowedInWorkbench`）与 `buildWorkbenchPermissionsInlineJson` 均禁止内置 `search_web`（并写入 `permissions.deny`），因为 agy 主进程共享宿主网络、内置搜索不会经过 `allowNetwork` 开关与 `WorkbenchEgressProxy` 审计；工作台联网调研必须通过 `workbench_exec` 子沙箱和受控外网代理。聊天模式仍保留 `search_web`。
   - **注**：`agy 1.6.4` 的 `init.tools` 固定广播 60 个内置工具名，代码默认 `enforceStrictToolAllowlist !== false`（fail-closed），线上 `settings.json` 因版本限制显式置 `false` 并由 `permissions.deny` + 宿主拦截 + 降权隔离兜底。
 - **审批与配置强保护**：工作台「批准并执行」「主动授权」「续期授权」「续期沙箱」全部强制通过服务端 Passkey 二次验证（用途单次绑定消费）；`allowAdminAutoApprove` 开启时强制断网 `allowNetwork=false`；`/api/settings` 锁定 `agy` 安全开关、`webUi.auth.*` 与 `security.adminIds`；`verifySessionToken` 拒绝无 `jti` / `v !== 2` 的旧 Token。
-- **记忆归因与出站附件**：群聊自动提炼永远进入待审队列（`evaluateAutoMemoryPolicy`）；自动回传附件移除 `.rtf`，文本全文件扫描、PDF 全文件 + FlateDecode 解压扫描、OOXML ZIP 中央目录与外部关系校验。
+- **记忆归因与出站附件**：V2 在线提取私聊与群聊统一跟随面板 `requireApprovalForAutoExtract` 开关，但**命中指令注入风险（`detectInstructionLikeMemory`）与写入 `global` 永远由宿主硬拦截**；`authorIsAdmin` 仍严格按 `senderId` 判定并防止混合群批借模型选管理员 `sourceMessageIds` 提权；跨会话边界为**单向穿透**（私聊可只读参考好友在各群的已批准人物档案，群聊绝对禁止穿透读取私聊或他群）。自动回传附件移除 `.rtf`，文本全文件扫描、PDF 全文件 + FlateDecode 解压扫描、OOXML ZIP 中央目录与外部关系校验。
 - **私聊并发语义**：私聊生成或判定期间收到新消息，严格追加到当前主会话队列（`queuedDirectBatch` / `directEvalInFlight`），默认不进入备用快反槽位；识别到需工作台且待审批时，主动通知私聊用户并跳过本轮普通回复；工作台异常不扣减授权轮数且后台弹出异常报告。
 - **模型后缀规则**：`agy` 模型 ID 最后一个 `-` 后即思考强度（如 `gemini-helium-low`、`gemini-4-neon-medium`），不得出现 `--model xxx-low --effort medium` 冲突。
 

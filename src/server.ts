@@ -863,6 +863,129 @@ export function createServer(
     }
   });
 
+  // 离线 Dreaming 巩固日志、手动触发与一键回滚（必须放在 /api/memory/:scope 之前）
+  app.get('/api/memory/dreaming/logs', (req: Request, res: Response) => {
+    const limitRaw = Number(req.query.limit ?? 30);
+    const limit = Number.isFinite(limitRaw) && limitRaw > 0 ? Math.min(100, Math.floor(limitRaw)) : 30;
+    const memStore = engine.getMemoryStore();
+    res.json({
+      ok: true,
+      runs: memStore.listDreamingRuns(limit),
+    });
+  });
+
+  app.post('/api/memory/dreaming/run', async (req: Request, res: Response) => {
+    try {
+      const targetScope =
+        typeof req.body?.scope === 'string' && req.body.scope.trim() && req.body.scope.trim() !== 'all'
+          ? req.body.scope.trim()
+          : undefined;
+      if (targetScope && targetScope.toLowerCase() === 'global') {
+        res.status(400).json({ ok: false, error: 'global 核心记忆由管理员手工维护，不参与自动 Dreaming' });
+        return;
+      }
+      if (typeof engine.runMemoryDreaming !== 'function') {
+        res.status(503).json({ ok: false, error: '当前引擎实例不支持手动触发 Dreaming' });
+        return;
+      }
+      const summary = await engine.runMemoryDreaming(targetScope);
+      res.json({
+        ok: true,
+        summary,
+        runs: engine.getMemoryStore().listDreamingRuns(30),
+      });
+    } catch (err) {
+      res.status(500).json({ ok: false, error: (err as Error).message });
+    }
+  });
+
+  app.post('/api/memory/dreaming/:runId/rollback', (req: Request, res: Response) => {
+    try {
+      const runId = decodeURIComponent(String(req.params.runId || ''));
+      const scope = String(req.body?.scope || '').trim();
+      if (!runId || !scope) {
+        res.status(400).json({ ok: false, error: '缺少 runId 或 scope 参数' });
+        return;
+      }
+      const memStore = engine.getMemoryStore();
+      memStore.rollbackDreamingScope(runId, scope);
+      res.json({
+        ok: true,
+        runs: memStore.listDreamingRuns(30),
+        pages: memStore.listScopePages(scope),
+        entries: memStore.getEntries(scope),
+      });
+    } catch (err) {
+      res.status(400).json({ ok: false, error: (err as Error).message });
+    }
+  });
+
+  app.get('/api/memory/:scope/page/:kind/:key', (req: Request, res: Response) => {
+    try {
+      const scope = decodeURIComponent(String(req.params.scope || 'global'));
+      const kind = String(req.params.kind || '').trim() as 'index' | 'person' | 'topic' | 'recent';
+      if (kind !== 'index' && kind !== 'person' && kind !== 'topic' && kind !== 'recent') {
+        res.status(400).json({ ok: false, error: '非法的 Wiki 页面类型' });
+        return;
+      }
+      const key = decodeURIComponent(String(req.params.key || kind));
+      const detail = engine.getMemoryStore().getPageDetail(scope, kind, key);
+      res.json({ ok: true, scope, ...detail });
+    } catch (err) {
+      res.status(400).json({ ok: false, error: (err as Error).message });
+    }
+  });
+
+  app.put('/api/memory/:scope/page/:kind/:key', (req: Request, res: Response) => {
+    try {
+      const scope = decodeURIComponent(String(req.params.scope || 'global'));
+      const kind = String(req.params.kind || '').trim() as 'index' | 'person' | 'topic' | 'recent';
+      if (kind !== 'index' && kind !== 'person' && kind !== 'topic' && kind !== 'recent') {
+        res.status(400).json({ ok: false, error: '非法的 Wiki 页面类型' });
+        return;
+      }
+      const key = decodeURIComponent(String(req.params.key || kind));
+      const rawMarkdown = String(req.body?.rawMarkdown ?? '');
+      const label = resolveMemoryScopeLabel(scope);
+      const saved = engine.getMemoryStore().savePageMarkdown(scope, kind, key, rawMarkdown, label);
+      res.json({
+        ok: true,
+        scope,
+        kind,
+        key,
+        ...saved,
+        pages: engine.getMemoryStore().listScopePages(scope),
+      });
+    } catch (err) {
+      res.status(400).json({ ok: false, error: (err as Error).message });
+    }
+  });
+
+  app.delete('/api/memory/:scope/page/:kind/:key', (req: Request, res: Response) => {
+    try {
+      const scope = decodeURIComponent(String(req.params.scope || 'global'));
+      const kind = String(req.params.kind || '').trim() as 'index' | 'person' | 'topic' | 'recent';
+      if (kind !== 'person' && kind !== 'topic') {
+        res.status(400).json({ ok: false, error: '仅允许删除人物页或话题页' });
+        return;
+      }
+      const key = decodeURIComponent(String(req.params.key || ''));
+      const label = resolveMemoryScopeLabel(scope);
+      const removed = engine.getMemoryStore().deletePage(scope, kind, key, label);
+      if (!removed) {
+        res.status(404).json({ ok: false, error: '未找到该 Wiki 页面' });
+        return;
+      }
+      res.json({
+        ok: true,
+        pages: engine.getMemoryStore().listScopePages(scope),
+        entries: engine.getMemoryStore().getEntries(scope),
+      });
+    } catch (err) {
+      res.status(400).json({ ok: false, error: (err as Error).message });
+    }
+  });
+
   app.get('/api/memory/:scope', (req: Request, res: Response) => {
     const scope = decodeURIComponent(String(req.params.scope || 'global'));
     const label = resolveMemoryScopeLabel(scope);
@@ -872,6 +995,7 @@ export function createServer(
       scope,
       label,
       filePath: memStore.getDiaryFilePath(scope),
+      pages: memStore.listScopePages(scope),
       entries: memStore.getEntries(scope),
       rawMarkdown: memStore.getRawDiary(scope, label),
     });

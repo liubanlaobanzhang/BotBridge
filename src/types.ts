@@ -216,6 +216,56 @@ export interface ConcurrencySettings {
 export type MemoryTier = 'long_term' | 'secondary';
 export type MemoryFactKind = 'fact' | 'preference' | 'event';
 export type MemoryApprovalStatus = 'approved' | 'pending' | 'rejected';
+export type MemoryPageKind = 'index' | 'person' | 'topic' | 'recent';
+export type MemoryActionKind = 'ADD' | 'UPDATE' | 'DELETE' | 'NOOP';
+
+export interface MemoryRelation {
+  targetId?: string;
+  targetName: string;
+  relation: string;
+  note?: string;
+}
+
+export interface MemoryWikiPageMeta {
+  kind: MemoryPageKind;
+  key: string;
+  title: string;
+  filePath: string;
+  entryCount: number;
+  updatedAt: string;
+  relations?: MemoryRelation[];
+}
+
+export interface DreamingScopeChange {
+  op: 'ADD' | 'UPDATE' | 'DELETE' | 'PROMOTE' | 'EXPIRE' | 'FLAG_PENDING' | 'INDEX';
+  summary: string;
+}
+
+export interface DreamingScopeResult {
+  scope: string;
+  scopeLabel: string;
+  backupDir: string;
+  historyMessagesReviewed: number;
+  added: number;
+  updated: number;
+  deleted: number;
+  promoted: number;
+  expiredPurged: number;
+  pendingFlagged: number;
+  indexUpdated: boolean;
+  changes: DreamingScopeChange[];
+  rolledBackAt?: string;
+}
+
+export interface DreamingRunSummary {
+  runId: string;
+  startedAt: string;
+  finishedAt: string;
+  trigger: 'scheduled' | 'manual';
+  provider: 'aistudio' | 'agy';
+  model?: string;
+  scopes: DreamingScopeResult[];
+}
 
 export interface MemorySettings {
   enabled: boolean;
@@ -229,10 +279,34 @@ export interface MemorySettings {
   coreInjectCount: number;
   recallTopK: number;
   autoExtractProvider: 'aistudio_first' | 'agy_only';
-  /** 群聊自动提炼长期记忆开关（默认 false，仅进入待审队列且强制本群 secondary） */
+  /** 群聊自动提炼长期记忆开关（保留向后兼容字段，审批由 requireApprovalForAutoExtract 统一控制） */
   allowGroupAutoMemory?: boolean;
-  /** 自动提炼结果是否必须经过管理员审批才写入 diary.md（默认 true） */
+  /** 自动提炼结果是否必须经过管理员审批才写入 Wiki（默认 true，私聊与群聊统一跟随；疑似指令与 global 永远强制拦截） */
   requireApprovalForAutoExtract?: boolean;
+  /** 私聊短静默聚合触发秒数（默认 75s） */
+  directIdleExtractSeconds?: number;
+  /** 私聊未处理消息达到此数量时立即触发提取（默认 20） */
+  directMaxBatchMessages?: number;
+  /** 是否启用 Gemini Embedding 混合检索（默认 true，失败自动降级到词法+实体检索） */
+  embeddingEnabled?: boolean;
+  /** Embedding 模型名称（默认 gemini-embedding-001） */
+  embeddingModel?: string;
+  /** 是否启用离线 Dreaming 每日巩固（默认跟随 dailyOrganizeEnabled !== false） */
+  dreamingEnabled?: boolean;
+  /** 每日定时 Dreaming 小时（0~23，默认 4） */
+  dreamingHour?: number;
+  /** 每日定时 Dreaming 分钟（0~59，默认 0） */
+  dreamingMinute?: number;
+  /** Dreaming 执行引擎（'aistudio' | 'agy'，默认 'aistudio'） */
+  dreamingProvider?: 'aistudio' | 'agy';
+  /** Dreaming 覆写模型名称 */
+  dreamingModel?: string;
+  /** Dreaming 思考强度覆写 */
+  dreamingEffort?: EffortLevel | 'minimal' | '';
+  /** 常驻 index.md 最大注入行数（默认 120） */
+  maxIndexLines?: number;
+  /** 私聊回复时是否单向只读穿透参考该好友在各群的已批准人物档案（默认 true；群聊永远禁止穿透） */
+  allowDirectCrossGroupRead?: boolean;
 }
 
 export interface MemoryEntry {
@@ -255,6 +329,11 @@ export interface MemoryEntry {
   authorId?: string;
   approvedBy?: string;
   approvalStatus?: MemoryApprovalStatus;
+  // V2 分层 Wiki 元数据
+  pageKind?: MemoryPageKind;
+  pageKey?: string;
+  topicTitle?: string;
+  relations?: MemoryRelation[];
 }
 
 export interface PendingMemoryCandidate {
@@ -275,6 +354,14 @@ export interface PendingMemoryCandidate {
   status: MemoryApprovalStatus;
   reviewedBy?: string;
   reviewedAt?: string;
+  // V2 Mem0 操作与 Diff 审批字段
+  operation?: 'ADD' | 'UPDATE' | 'DELETE';
+  targetEntryId?: string;
+  previousContent?: string;
+  pageKind?: MemoryPageKind;
+  pageKey?: string;
+  topicTitle?: string;
+  relations?: MemoryRelation[];
 }
 
 export interface SecuritySettings {

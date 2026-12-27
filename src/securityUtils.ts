@@ -1722,6 +1722,13 @@ export function mergeClientSettingsUpdate(current: Settings, incomingRaw: unknow
   if (incoming.memory && typeof incoming.memory === 'object') {
     const inMem = incoming.memory as Record<string, unknown>;
     const curMem = next.memory || ({} as Record<string, unknown>);
+    const clampInt = (v: unknown, min: number, max: number, fallback: number): number => {
+      const n = Number(v);
+      if (!Number.isFinite(n)) return fallback;
+      return Math.max(min, Math.min(max, Math.floor(n)));
+    };
+    const validEfforts = new Set(['', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']);
+    const rawEffort = typeof inMem.dreamingEffort === 'string' ? inMem.dreamingEffort.trim() : undefined;
     next.memory = {
       ...curMem,
       ...inMem,
@@ -1733,6 +1740,54 @@ export function mergeClientSettingsUpdate(current: Settings, incomingRaw: unknow
         typeof inMem.allowGroupAutoMemory === 'boolean'
           ? inMem.allowGroupAutoMemory
           : curMem.allowGroupAutoMemory === true,
+      directIdleExtractSeconds:
+        inMem.directIdleExtractSeconds !== undefined
+          ? clampInt(inMem.directIdleExtractSeconds, 15, 600, 75)
+          : curMem.directIdleExtractSeconds,
+      directMaxBatchMessages:
+        inMem.directMaxBatchMessages !== undefined
+          ? clampInt(inMem.directMaxBatchMessages, 3, 100, 20)
+          : curMem.directMaxBatchMessages,
+      embeddingEnabled:
+        typeof inMem.embeddingEnabled === 'boolean'
+          ? inMem.embeddingEnabled
+          : curMem.embeddingEnabled !== false,
+      embeddingModel:
+        typeof inMem.embeddingModel === 'string' && inMem.embeddingModel.trim()
+          ? inMem.embeddingModel.trim()
+          : curMem.embeddingModel,
+      dreamingEnabled:
+        typeof inMem.dreamingEnabled === 'boolean'
+          ? inMem.dreamingEnabled
+          : curMem.dreamingEnabled,
+      dreamingHour:
+        inMem.dreamingHour !== undefined
+          ? clampInt(inMem.dreamingHour, 0, 23, 4)
+          : curMem.dreamingHour,
+      dreamingMinute:
+        inMem.dreamingMinute !== undefined
+          ? clampInt(inMem.dreamingMinute, 0, 59, 0)
+          : curMem.dreamingMinute,
+      dreamingProvider:
+        inMem.dreamingProvider === 'agy' || inMem.dreamingProvider === 'aistudio'
+          ? inMem.dreamingProvider
+          : curMem.dreamingProvider,
+      dreamingModel:
+        typeof inMem.dreamingModel === 'string'
+          ? inMem.dreamingModel.trim() || undefined
+          : curMem.dreamingModel,
+      dreamingEffort:
+        rawEffort !== undefined && validEfforts.has(rawEffort)
+          ? (rawEffort as NonNullable<Settings['memory']>['dreamingEffort'])
+          : curMem.dreamingEffort,
+      maxIndexLines:
+        inMem.maxIndexLines !== undefined
+          ? clampInt(inMem.maxIndexLines, 20, 300, 120)
+          : curMem.maxIndexLines,
+      allowDirectCrossGroupRead:
+        typeof inMem.allowDirectCrossGroupRead === 'boolean'
+          ? inMem.allowDirectCrossGroupRead
+          : curMem.allowDirectCrossGroupRead !== false,
     } as Settings['memory'];
   }
   // security.adminIds 与 webUi.auth.* 已在上方锁定为只读安全字段（禁止 Web API 修改）

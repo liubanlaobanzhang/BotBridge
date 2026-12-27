@@ -104,10 +104,19 @@ export class BotEngine extends EventEmitter {
   private cmdSeq = 0;
   private alertSeq = 0;
   private wbCheckSeq = 0;
+  private dreamReqSeq = 0;
   private pendingWbChecks = new Map<
     string,
     {
       resolve: (val: { needWorkbench: boolean; payload?: Record<string, unknown> }) => void;
+      timer: NodeJS.Timeout;
+    }
+  >();
+  private pendingDreamChecks = new Map<
+    string,
+    {
+      resolve: (val: import('./types.js').DreamingRunSummary) => void;
+      reject: (err: Error) => void;
       timer: NodeJS.Timeout;
     }
   >();
@@ -155,6 +164,28 @@ export class BotEngine extends EventEmitter {
 
   getWorkbenchManager(): WorkbenchManager {
     return this.workbench;
+  }
+
+  async runMemoryDreaming(scope?: string): Promise<import('./types.js').DreamingRunSummary> {
+    if (!this.memoryWorker) {
+      this.spawnMemoryWorker();
+    }
+    if (!this.memoryWorker) {
+      throw new Error('记忆工作线程未就绪');
+    }
+    const reqId = `drm_${Date.now()}_${++this.dreamReqSeq}`;
+    return await new Promise<import('./types.js').DreamingRunSummary>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pendingDreamChecks.delete(reqId);
+        reject(new Error('Dreaming 执行超时 (180s)'));
+      }, 180_000);
+      this.pendingDreamChecks.set(reqId, { resolve, reject, timer });
+      this.memoryWorker!.postMessage({
+        type: 'run_dreaming_now',
+        reqId,
+        ...(scope ? { scope } : {}),
+      });
+    });
   }
 
   getMemoryStore(): DiaryMemoryStore {
@@ -400,6 +431,21 @@ export class BotEngine extends EventEmitter {
                 ? (msg.payload as Record<string, unknown>)
                 : undefined,
           });
+        }
+        break;
+      }
+
+      case 'dreaming_reply': {
+        const reqId = String(msg.reqId || '');
+        const pending = this.pendingDreamChecks.get(reqId);
+        if (pending) {
+          this.pendingDreamChecks.delete(reqId);
+          clearTimeout(pending.timer);
+          if (msg.ok && msg.summary) {
+            pending.resolve(msg.summary as import('./types.js').DreamingRunSummary);
+          } else {
+            pending.reject(new Error(String(msg.error || 'Dreaming 执行失败')));
+          }
         }
         break;
       }
@@ -677,6 +723,30 @@ export class BotEngine extends EventEmitter {
         break;
       }
 
+      case 'memory_trigger_mention': {
+        if (!this.memoryWorker) {
+          this.spawnMemoryWorker();
+        }
+        this.memoryWorker?.postMessage({
+          type: 'trigger_mention_extract',
+          chatId: String(msg.chatId || handle.chatId),
+          messageIds: Array.isArray(msg.messageIds) ? msg.messageIds : [],
+        });
+        break;
+      }
+
+      case 'memory_notify_direct_activity': {
+        if (!this.memoryWorker) {
+          this.spawnMemoryWorker();
+        }
+        this.memoryWorker?.postMessage({
+          type: 'notify_direct_activity',
+          chatId: String(msg.chatId || handle.chatId),
+          messageIds: Array.isArray(msg.messageIds) ? msg.messageIds : [],
+        });
+        break;
+      }
+
       case 'direct_message_for_workbench': {
         const wbCfg = this.config.getWorkbenchSettings();
         if (!wbCfg.enabled) break;
@@ -866,6 +936,21 @@ export class BotEngine extends EventEmitter {
                 ? (msg.payload as Record<string, unknown>)
                 : undefined,
           });
+        }
+        break;
+      }
+
+      case 'dreaming_reply': {
+        const reqId = String(msg.reqId || '');
+        const pending = this.pendingDreamChecks.get(reqId);
+        if (pending) {
+          this.pendingDreamChecks.delete(reqId);
+          clearTimeout(pending.timer);
+          if (msg.ok && msg.summary) {
+            pending.resolve(msg.summary as import('./types.js').DreamingRunSummary);
+          } else {
+            pending.reject(new Error(String(msg.error || 'Dreaming 执行失败')));
+          }
         }
         break;
       }
