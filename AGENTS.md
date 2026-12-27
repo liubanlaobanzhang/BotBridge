@@ -71,9 +71,10 @@
 
 ### 2.5 前端与提示词
 - `public/index.html`、`public/app.js`、`public/theme-init.js`、`public/logo.jpg`：
-  - 主导航标签：`总览`、`监听会话`、`工作台`、`实时日志`、`记忆与人设`、`引擎与策略`、`阈值设置`、`系统与安全`。
-  - 工作台页面采用左右两栏布局（`<980px` 自动单栏）：左栏为「生效中授权窗口 & 运行中任务」（任务横条格式 `[状态]HH:MM:SS ·会话名·模型 (N思维链/M命令)`，点击弹出原生 `<dialog id="wb-trace-dialog">` 悬浮窗查看 **Agent 思维链与命令执行实时视图**：SSE 实时更新 + 运行历史切换 + 类型筛选 + 单条思维链/工具调用参数/工具返回/沙箱命令及 `stdout/stderr` 均默认折叠并记忆展开状态）与「实时命令与外网安检审计流」；右栏为「待审批工作台授权队列」（复用监听会话同款分组模型/思考强度选择器、Passkey 二次验证审批、Decision 外网建议预选）与「6 小时独立隔离沙箱文件管理」。已移除工作台选项卡下的独立「工作台系统提示词（agy）」板块；「工作台参数、护栏与外部提醒推送」改为顶部按钮打开高度占屏幕 70% 的悬浮窗（`<dialog id="wb-settings-dialog">`，符合 `DESIGN.md` 悬浮窗高度不超过窗口 70% 规范）。
-  - 「记忆与人设」页面含：`diary.md` 记忆库增删改查、待审记忆候选队列（含一键 `审批：开/关` 切换按钮）、记忆参数区 `requireApprovalForAutoExtract` 与 `allowGroupAutoMemory` 开关。
+  - 主导航标签整合为 7 项：`总览`、`监听会话`、`工作台`、`统计`、`实时日志`、`记忆与人设`、`设置`（保留旧 tab 名称兼容跳转映射）；已移除被 CSP 阻断的 Google Fonts 外链 `<link>`，并修复 `<= 920px` 窄屏顶栏标题截断与零 `·` (`U+00B7`) 规范。
+  - **统一设置中心（`#tab-settings`）**：左侧带 `<search>` 即时搜索与 4 组目录导航（`模型与引擎`：`Antigravity CLI` / `Gemini Decision` / `AI Studio API` / `语音回复与 Live` / `DeepSeek Harness`；`对话与智能`；`微信与内容`；`安全与运维`），内部统一采用 `.toggle-list`（桌面端自适应 2 列独立开关卡片、宽度不足自动回落单栏 + 胶囊拨动开关）、`.field-grid`（2 列纯输入网格）、`.range-field`（概率滑块与数字/百分比双向同步）、`.codex-setting-row`（左侧标题 + 右侧高对比胶囊按钮 `[ 模型名  强度 ⌄ ]`，点击后经 Top Layer `popover="manual"` + 视口自适应定位弹出 `.codex-card`：`⚡` 最低 / `↺` 恢复默认 / 可点击 `模型名 ›` 进入列表并内嵌 `自定义模型 ID（可选）` 输入框 / 粗胶囊圆点滑块拖拽吸附 / 右侧 `∞` 最高按钮，双向同步原生 `<select>`）、`.settings-disclosure`（折叠收起 `安全锁定项`、高级微调参数与测试工具）；取消各卡片重复的绿色保存按钮，改为底部粘性脏状态保存栏 `#settings-save-bar`（有未保存更改时出现 `放弃更改` / `保存并热重载`，并将 `voiceReply` 纳入统一保存；独立操作页标 `data-standalone-settings="true"`）。「会话与成员微调」合并为分段切换，`群聊单成员` 默认勾选 `仅显示已自定义` 并展示统计计数与紧凑行布局。
+  - 工作台页面采用统一顶部标题栏 + 左右两栏布局（`<980px` 自动单栏）：左栏为「生效中授权窗口 & 运行中任务」（修复状态圆点换行问题，任务横条格式 `[状态] HH:MM:SS | 会话名 | 模型 (N 思维链 / M 命令)`，点击弹出原生 `<dialog id="wb-trace-dialog">` 查看实时轨迹）与「实时命令与外网安检审计流」；右栏为「待审批工作台授权队列」与「6 小时独立隔离沙箱文件管理」。「工作台设置」弹窗（`<dialog id="wb-settings-dialog">`，高度上限 `70dvh`）拆分为 3 个分段 Tab（`基础与触发`、`资源护栏与外网`、`私聊开关与推送`）并配备底部固定操作栏。
+  - 「记忆与人设」页面精简为 `记忆 Wiki` 与 `人设提示词`（侧边栏提供 `记忆策略与阈值 ↗` 快捷跳转）；修复 `switch-mem-wiki-tab` 点击报 `ReferenceError: el is not defined` 的 bug，修正 `btn-mem-toggle` 启用态按钮样式，并新增 `formatDisplayName()` 处理空白填充字符昵称。
 - `prompts/`：`persona.md`（主班 `agy`，线上较新）、`persona-dsh.md`（替班 `dsh-tui`）、`workbench-system.md`（工作台 `agy` 专用系统提示词，Antigravity 风格工程与沙箱协作规范）。
 
 ---
