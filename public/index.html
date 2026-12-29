@@ -4023,7 +4023,7 @@
             <button type="button" class="compact" id="btn-stats-refresh">刷新统计</button>
           </div>
         </div>
-        <div id="stats-kpi-strip" class="runtime-strip" style="grid-template-columns:repeat(4,minmax(0,1fr));margin-bottom:16px;">
+        <div id="stats-kpi-strip" class="runtime-strip" style="grid-template-columns:repeat(5,minmax(0,1fr));margin-bottom:16px;">
           <div class="runtime-cell">
             <div class="subtext">区间平均回复用时</div>
             <div id="stats-kpi-reply" style="font-size:1.25rem;font-weight:700;font-variant-numeric:tabular-nums;">-</div>
@@ -4039,6 +4039,10 @@
           <div class="runtime-cell">
             <div class="subtext">区间总调用量</div>
             <div id="stats-kpi-total-calls" style="font-size:1.25rem;font-weight:700;font-variant-numeric:tabular-nums;">0</div>
+          </div>
+          <div class="runtime-cell">
+            <div class="subtext">今日图片生成</div>
+            <div id="stats-kpi-image-gen" style="font-size:1.25rem;font-weight:700;font-variant-numeric:tabular-nums;">0</div>
           </div>
         </div>
         <div style="display:grid;grid-template-columns:1fr;gap:16px;">
@@ -5254,6 +5258,18 @@
                     <label class="field-label" for="th-chat-idle-tok">空闲换新最小输入 Token</label>
                     <input id="th-chat-idle-tok" type="text" placeholder="继承全局" />
                   </div>
+                  <div class="field">
+                    <label class="field-label" for="th-chat-image-gen-enabled">图片生成开关</label>
+                    <select id="th-chat-image-gen-enabled">
+                      <option value="">继承全局</option>
+                      <option value="true">强制开启</option>
+                      <option value="false">禁用生图</option>
+                    </select>
+                  </div>
+                  <div class="field">
+                    <label class="field-label" for="th-chat-image-gen-limit">每日生图上限（0 = 无限）</label>
+                    <input id="th-chat-image-gen-limit" type="number" min="0" step="1" placeholder="跟随默认（群5 / 私聊0）" />
+                  </div>
                 </div>
               </div>
 
@@ -5305,6 +5321,13 @@
                   <label class="toggle-row" for="bot-autostart">
                     <span class="toggle-copy"><span class="toggle-title">启动时自动监听</span></span>
                     <input id="bot-autostart" class="toggle-switch" type="checkbox" />
+                  </label>
+                  <label class="toggle-row" for="wx-auto-start-daemon">
+                    <span class="toggle-copy">
+                      <span class="toggle-title">启动时自动调起本地 wx-cli 守护进程</span>
+                      <span class="toggle-desc">关闭时仅探测已有 wx 服务，不自动拉起 wx daemon/serve</span>
+                    </span>
+                    <input id="wx-auto-start-daemon" class="toggle-switch" type="checkbox" />
                   </label>
                 </div>
                 <div class="field-grid">
@@ -5374,6 +5397,71 @@
                   <div class="field">
                     <label class="field-label" for="media-wait">下载等待超时（秒）</label>
                     <input id="media-wait" type="text" />
+                  </div>
+                </div>
+              </div>
+
+              <div class="settings-group">
+                <div class="settings-group-head">
+                  <div>
+                    <h4 class="settings-group-title">图片生成（.generate_image 独立临时沙箱）</h4>
+                  </div>
+                </div>
+                <div class="toggle-list">
+                  <label class="toggle-row" for="ig-enabled">
+                    <span class="toggle-copy">
+                      <span class="toggle-title">启用图片生成</span>
+                      <span class="toggle-desc">使用一次性隔离沙箱调用 agy generate_image，不放开主聊天工具权限</span>
+                    </span>
+                    <input id="ig-enabled" class="toggle-switch" type="checkbox" />
+                  </label>
+                </div>
+                <div class="range-field">
+                  <div class="range-head">
+                    <label class="field-label" for="ig-detect-threshold">生图判定阈值 (Decision)</label>
+                    <input id="ig-detect-threshold" type="number" min="0.05" max="0.99" step="0.01" class="range-num" />
+                  </div>
+                  <input id="ig-detect-threshold-range" type="range" min="0.05" max="0.99" step="0.01" data-range-for="ig-detect-threshold" />
+                </div>
+                <div class="field-grid">
+                  <div class="field">
+                    <label class="field-label" for="ig-model-override">驱动模型覆写（可选）</label>
+                    <input id="ig-model-override" type="text" placeholder="留空则跟随当前主聊天模型" />
+                  </div>
+                  <div class="field">
+                    <label class="field-label" for="ig-effort-override">思考强度覆写</label>
+                    <select id="ig-effort-override">
+                      <option value="">跟随主聊天模型</option>
+                      <option value="none">none</option>
+                      <option value="low">low</option>
+                      <option value="medium">medium</option>
+                      <option value="high">high</option>
+                      <option value="xhigh">xhigh</option>
+                      <option value="max">max</option>
+                    </select>
+                  </div>
+                  <div class="field">
+                    <label class="field-label" for="ig-timeout-seconds">单次超时（秒）</label>
+                    <input id="ig-timeout-seconds" type="number" min="30" max="600" step="10" />
+                  </div>
+                  <div class="field">
+                    <label class="field-label" for="ig-max-concurrent">全局最大并发</label>
+                    <input id="ig-max-concurrent" type="number" min="1" max="8" step="1" />
+                  </div>
+                  <div class="field">
+                    <label class="field-label" for="ig-quality">微信发送画质</label>
+                    <select id="ig-quality">
+                      <option value="standard">标准压缩图 (standard)</option>
+                      <option value="original">原图 (original)</option>
+                    </select>
+                  </div>
+                  <div class="field">
+                    <label class="field-label" for="ig-default-group-limit">群聊默认每日上限（0 = 无限）</label>
+                    <input id="ig-default-group-limit" type="number" min="0" max="10000" step="1" />
+                  </div>
+                  <div class="field">
+                    <label class="field-label" for="ig-default-direct-limit">私聊默认每日上限（0 = 无限）</label>
+                    <input id="ig-default-direct-limit" type="number" min="0" max="10000" step="1" />
                   </div>
                 </div>
 

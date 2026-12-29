@@ -5,12 +5,18 @@ import path from 'node:path';
 import { Worker } from 'node:worker_threads';
 import { AgyFastReplyPool, DisallowedToolCallError, type AgyClient } from './agyClient.js';
 import type { AiStudioClient } from './aiStudioClient.js';
-import { cleanExpiredSandboxCache, msUntilNextLocalTime, type CacheCleanupResult } from './cacheCleaner.js';
+import {
+  cleanExpiredSandboxCache,
+  cleanOrphanedImageGenSandboxes,
+  msUntilNextLocalTime,
+  type CacheCleanupResult,
+} from './cacheCleaner.js';
 import type { ConfigManager } from './config.js';
 import type { GeminiDecisionClient } from './decisionClient.js';
 import type { DshClient } from './dshClient.js';
 import type { GeminiLiveClient } from './geminiLiveClient.js';
 import { IdentityStore } from './identityStore.js';
+import { ImageGenCoordinator } from './imageGenClient.js';
 import { sanitizeOutboundGroundingLinks } from './linkSafety.js';
 import type { BotLogger } from './logger.js';
 import { DiaryMemoryStore, isConfiguredAdmin } from './memoryStore.js';
@@ -48,6 +54,7 @@ import {
   snapshotWorkbenchWorkspace,
 } from './workbenchManager.js';
 import { WxClient, type IncomingWxEvent } from './wxClient.js';
+import { WxUpdateChecker } from './wxUpdateChecker.js';
 
 function parseHmMinutes(hhmm: string, fallbackMinutes: number): number {
   const m = /^(\d{1,2}):(\d{2})$/.exec((hhmm || '').trim());
@@ -79,7 +86,9 @@ export class BotEngine extends EventEmitter {
   private readonly fastReplyPool: AgyFastReplyPool;
   private readonly memoryStore: DiaryMemoryStore;
   private readonly identityStore: IdentityStore;
+  private readonly imageGen: ImageGenCoordinator;
   private readonly workbench: WorkbenchManager;
+  private readonly wxUpdateChecker: WxUpdateChecker;
 
   private running = false;
   private wxConnected = false;
@@ -147,7 +156,27 @@ export class BotEngine extends EventEmitter {
     this.fastReplyPool = new AgyFastReplyPool(agy, config, logger, () => this.emitState());
     this.memoryStore = new DiaryMemoryStore(config.rootDir);
     this.identityStore = new IdentityStore(config.rootDir);
+    this.imageGen = new ImageGenCoordinator({
+      config,
+      store,
+      agy,
+      wx,
+      logger,
+      getMe: () => this.me,
+      emitState: () => this.emitState(),
+      emitSecurityAlert: (kind, message, extra) => {
+        this.recordSecurityAlert(kind, message, extra);
+      },
+      onGeneratedImageHistory: (chatId, record) => {
+        this.store.appendHistory(record);
+        const workerHandle = this.workers.get(chatId);
+        if (workerHandle) {
+          workerHandle.worker.postMessage({ type: 'reload_history' });
+        }
+      },
+    });
     this.workbench = new WorkbenchManager(config.rootDir, config, logger);
+    this.wxUpdateChecker = new WxUpdateChecker(config, logger, () => this.emitState());
     // 正常的工作台授权申请和到期续期提醒仅通过工作台专属横幅与面板展示，不污染安全告警栏；
     // 仅在检测到提示词注入/越权调用终端工具/沙箱符号链接违例/高危附件时才记入安全告警。
     this.workbench.on('change', () => {
@@ -222,6 +251,15 @@ export class BotEngine extends EventEmitter {
     void this.refreshAccountUsage();
     this.startUsagePoller();
     this.startCacheCleanupScheduler();
+    this.wxUpdateChecker.start();
+  }
+
+  getWxUpdateStatus(): import('./types.js').WxUpdateStatus {
+    return this.wxUpdateChecker.getStatus();
+  }
+
+  async checkWxUpdateNow(): Promise<import('./types.js').WxUpdateStatus> {
+    return this.wxUpdateChecker.checkNow();
   }
 
   private startCacheCleanupScheduler(fromDate = new Date()): void {
@@ -229,6 +267,7 @@ export class BotEngine extends EventEmitter {
       clearTimeout(this.cacheCleanupTimer);
       this.cacheCleanupTimer = null;
     }
+    this.wxUpdateChecker.stop();
     const waitMs = msUntilNextLocalTime(0, 20, fromDate);
     this.cacheCleanupTimer = setTimeout(() => {
       this.cacheCleanupTimer = null;
@@ -277,6 +316,12 @@ export class BotEngine extends EventEmitter {
         // ignore
       }
     }
+
+    // 清理遗留的过期 `.generate_image` 临时沙箱与私有 HOME
+    const igRes = cleanOrphanedImageGenSandboxes(this.config.rootDir);
+    total.deletedFiles += igRes.deletedFiles;
+    total.deletedDirs += igRes.deletedDirs;
+    total.freedBytes += igRes.freedBytes;
 
     return { ...total, retentionDays, sandboxDir: isolatedRoots[0] };
   }
@@ -827,6 +872,37 @@ export class BotEngine extends EventEmitter {
               payload.quoteMessageId ? String(payload.quoteMessageId) : undefined,
             );
             result = sendRes;
+          } else if (method === 'check_image_gen_status') {
+            const watchCfg = this.resolvedChats.get(handle.chatId);
+            if (!watchCfg) {
+              result = { status: 'disabled', used: 0, limit: 0, exempt: false };
+            } else {
+              const senderId = typeof payload.senderId === 'string' ? payload.senderId : undefined;
+              result = this.imageGen.checkAvailability(handle.chatId, watchCfg, senderId);
+            }
+          } else if (method === 'submit_image_gen_task') {
+            const watchCfg = this.resolvedChats.get(handle.chatId);
+            if (!watchCfg) {
+              throw new Error(`未找到会话配置: ${handle.chatId}`);
+            }
+            const prompt = String(payload.prompt || '').trim();
+            if (!prompt) {
+              throw new Error('生图 prompt 不能为空');
+            }
+            result = this.imageGen.submitTask({
+              chatId: handle.chatId,
+              chatCfg: watchCfg,
+              senderId: String(payload.senderId || ''),
+              prompt,
+              aspectRatio: typeof payload.aspectRatio === 'string' ? payload.aspectRatio : undefined,
+              useReferenceImages: Boolean(payload.useReferenceImages),
+              referenceImagePaths: Array.isArray(payload.referenceImagePaths)
+                ? payload.referenceImagePaths.map((p) => String(p)).filter(Boolean)
+                : undefined,
+              quoteMessageId: payload.quoteMessageId ? String(payload.quoteMessageId) : undefined,
+              modelOverride: typeof payload.modelOverride === 'string' ? payload.modelOverride : undefined,
+              effortOverride: typeof payload.effortOverride === 'string' ? payload.effortOverride : undefined,
+            });
           } else if (method === 'get_workbench_grant') {
             result = this.workbench.getActiveValidGrant(handle.chatId);
           } else if (method === 'check_workbench_for_direct') {
@@ -1223,6 +1299,11 @@ export class BotEngine extends EventEmitter {
     }
 
     await this.syncWatchChats();
+    if (this.running && this.wxConnected && !this.wx.isWatcherRunning()) {
+      this.wx.startWatch((evt) => {
+        void this.handleIncomingWatchEvent(evt);
+      });
+    }
     this.emitState();
   }
 
@@ -1272,9 +1353,15 @@ export class BotEngine extends EventEmitter {
       h.worker.postMessage({ type: 'set_running', running: true });
     }
     this.syncMemoryWorker();
-    this.wx.startWatch((evt) => {
-      void this.handleIncomingWatchEvent(evt);
-    });
+    if (this.wxConnected) {
+      this.wx.startWatch((evt) => {
+        void this.handleIncomingWatchEvent(evt);
+      });
+    } else {
+      this.logger.warn(
+        'wx 守护进程未连接，暂不启动 wx watch 监听（待 wx-cli 就绪后点击「刷新/重连微信」即可自动接入）',
+      );
+    }
     this.logger.info(`机器人监听服务已启动（已为 ${this.workers.size} 个会话分配独立线程）`);
     this.emitState();
   }
@@ -1301,6 +1388,7 @@ export class BotEngine extends EventEmitter {
       clearTimeout(this.cacheCleanupTimer);
       this.cacheCleanupTimer = null;
     }
+    this.wxUpdateChecker.stop();
     this.fastReplyPool.dispose();
     for (const h of this.workers.values()) {
       h.worker.postMessage({ type: 'shutdown' });
@@ -1345,6 +1433,13 @@ export class BotEngine extends EventEmitter {
     return this.stickers;
   }
 
+  resetChatImageGenQuota(chatId: string): { chatId: string; used: number } {
+    this.store.resetChatImageGenQuota(chatId);
+    this.logger.info('已手动清零该会话今日图片生成次数', { chatId });
+    this.emitState();
+    return { chatId, used: 0 };
+  }
+
   async reloadConfig(): Promise<void> {
     const { settings } = this.config.reload();
     this.logger.setMaxEntries(settings.bot.maxLogEntries || 300);
@@ -1361,7 +1456,12 @@ export class BotEngine extends EventEmitter {
     const sessions: ChatSessionState[] = [];
     for (const cfg of settings.watchChats) {
       if (cfg.chatId) {
-        sessions.push(this.store.getOrCreateSession(cfg.chatId, cfg.name || cfg.chatId, cfg.type));
+        const s = this.store.getOrCreateSession(cfg.chatId, cfg.name || cfg.chatId, cfg.type);
+        sessions.push({
+          ...s,
+          imageGenCountToday: this.store.getChatImageGenCountToday(cfg.chatId),
+          imageGenBusy: this.imageGen.isChatBusy(cfg.chatId),
+        });
       }
     }
     const activeBackend = this.store.getActiveBackend();
@@ -1402,6 +1502,7 @@ export class BotEngine extends EventEmitter {
       botUsage: this.store.getBotUsage(),
       securityAlerts: this.securityAlerts,
       workbench: this.workbench.getSnapshot(),
+      wxUpdate: this.wxUpdateChecker.getStatus(),
     };
   }
 

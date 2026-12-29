@@ -264,7 +264,13 @@ export class WxClient {
       await this.getStatus();
       return true;
     } catch {
-      // 未运行，继续尝试本地自动拉起
+      // 未运行，继续判断是否允许自动拉起
+    }
+
+    const wx = this.config.getSettings().wx;
+    if (wx.autoStartDaemon !== true) {
+      this.logger.info('未检测到已运行的 wx 守护进程，且 wx.autoStartDaemon 未启用，跳过自动调起 wx-cli');
+      return false;
     }
 
     const listenAddr = this.getLocalListenAddress();
@@ -272,7 +278,6 @@ export class WxClient {
       return false;
     }
 
-    const wx = this.config.getSettings().wx;
     this.logger.info(`检测到 wx 守护进程未在 ${listenAddr} 运行，正在自动拉起 wx-cli...`);
 
     // 方案 1：优先尝试官方后台守护命令 `wx daemon start --listen 127.0.0.1:6175`
@@ -474,6 +479,31 @@ export class WxClient {
     const wx = this.config.getSettings().wx;
     const waitSec = Math.max(60, wx.sendWaitSeconds || 30);
     const args = ['messages', 'send', threadId, '--file', filePath, '--wait', String(waitSec)];
+    return this.execWxJson<unknown>(args, (waitSec + 30) * 1000);
+  }
+
+  async sendImage(
+    threadId: string,
+    filePath: string,
+    options?: { quality?: 'standard' | 'original'; quoteMessageId?: string },
+  ): Promise<unknown> {
+    const wx = this.config.getSettings().wx;
+    const waitSec = Math.max(60, wx.sendWaitSeconds || 30);
+    const quality = options?.quality === 'original' ? 'original' : 'standard';
+    const args = [
+      'messages',
+      'send',
+      threadId,
+      '--image',
+      filePath,
+      '--image-quality',
+      quality,
+      '--wait',
+      String(waitSec),
+    ];
+    if (options?.quoteMessageId) {
+      args.push('--quote-message-id', options.quoteMessageId);
+    }
     return this.execWxJson<unknown>(args, (waitSec + 30) * 1000);
   }
 

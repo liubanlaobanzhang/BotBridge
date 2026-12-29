@@ -356,6 +356,20 @@ export function createServer(
     }
   });
 
+  app.post('/api/chats/:chatId/image-gen/reset', (req: Request, res: Response) => {
+    try {
+      const chatId = decodeURIComponent(String(req.params.chatId || '')).trim();
+      if (!chatId) {
+        res.status(400).json({ ok: false, error: '缺少 chatId' });
+        return;
+      }
+      const result = engine.resetChatImageGenQuota(chatId);
+      res.json({ ok: true, ...result, snapshot: engine.getSnapshot() });
+    } catch (err) {
+      res.status(500).json({ ok: false, error: (err as Error).message });
+    }
+  });
+
   // 微信会话列表（供仪表盘一键添加监听）
   app.get('/api/wx/chats', async (_req: Request, res: Response) => {
     try {
@@ -494,6 +508,19 @@ export function createServer(
     try {
       const result = engine.runCacheCleanupNow();
       res.json({ ok: true, ...result });
+    } catch (err) {
+      res.status(500).json({ ok: false, error: (err as Error).message });
+    }
+  });
+
+  app.get('/api/wx/update-check', (_req: Request, res: Response) => {
+    res.json({ ok: true, status: engine.getWxUpdateStatus() });
+  });
+
+  app.post('/api/wx/update-check', async (_req: Request, res: Response) => {
+    try {
+      const status = await engine.checkWxUpdateNow();
+      res.json({ ok: true, status });
     } catch (err) {
       res.status(500).json({ ok: false, error: (err as Error).message });
     }

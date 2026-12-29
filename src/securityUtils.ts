@@ -434,14 +434,14 @@ export function ensureIsolatedSandboxDir(
 export function ensurePrivateAgyHomeDir(
   rootDir: string,
   key: string,
-  kind: 'chat' | 'workbench' | 'fast' | 'system' = 'chat',
+  kind: 'chat' | 'workbench' | 'fast' | 'system' | 'image_gen' = 'chat',
 ): string {
   const sandboxesRoot = getSandboxesBaseDir(rootDir);
   ensureTraverseOnlyDir(sandboxesRoot);
   const homesBase = path.join(sandboxesRoot, 'homes');
   ensureTraverseOnlyDir(homesBase);
   const hash = computeChatSandboxHash(key, `${rootDir}:home:${kind}`);
-  const homeDir = path.join(homesBase, `${kind}_${hash}`);
+  const homeDir = path.join(homesBase, `${kind === 'image_gen' ? 'imggen' : kind}_${hash}`);
   ensureSecureDir(homeDir, 0o700);
   ensureSecureDir(path.join(homeDir, '.gemini', 'antigravity-cli'), 0o700);
   ensureSecureDir(path.join(homeDir, '.gemini', 'config', 'plugins'), 0o700);
@@ -449,6 +449,23 @@ export function ensurePrivateAgyHomeDir(
   ensureSecureDir(path.join(homeDir, '.config', 'antigravity'), 0o700);
   chownForSandboxUser(homeDir, true);
   return homeDir;
+}
+
+/**
+ * 在 `<rootDir>/sandboxes/.generate_image/<safeTaskId>/` 创建一次性生图隔离沙箱。
+ */
+export function createTempImageGenSandboxDir(rootDir: string, taskId: string): string {
+  const sandboxesRoot = getSandboxesBaseDir(rootDir);
+  ensureTraverseOnlyDir(sandboxesRoot);
+  const baseDir = path.join(sandboxesRoot, '.generate_image');
+  ensureTraverseOnlyDir(baseDir);
+  const safeTaskId = String(taskId || '')
+    .replace(/[^a-zA-Z0-9_-]/g, '_')
+    .slice(0, 64) || `img_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
+  const taskDir = path.join(baseDir, safeTaskId);
+  ensureSecureDir(taskDir, 0o700);
+  chownForSandboxUser(taskDir, true);
+  return taskDir;
 }
 
 const MINIMAL_RO_GEMINI_FILES = [
@@ -1491,6 +1508,9 @@ export function mergeClientSettingsUpdate(current: Settings, incomingRaw: unknow
     if (typeof w.sendWaitSeconds === 'number' && Number.isFinite(w.sendWaitSeconds)) {
       next.wx.sendWaitSeconds = Math.max(5, Math.floor(w.sendWaitSeconds));
     }
+    if (typeof w.autoStartDaemon === 'boolean') {
+      next.wx.autoStartDaemon = w.autoStartDaemon;
+    }
   }
 
   if (incoming.agy && typeof incoming.agy === 'object') {
@@ -2036,6 +2056,56 @@ export function mergeClientSettingsUpdate(current: Settings, incomingRaw: unknow
         typeof vr.keepAliveMinutes === 'number' && Number.isFinite(vr.keepAliveMinutes)
           ? Math.max(1, Math.min(55, Math.floor(vr.keepAliveMinutes)))
           : curVr.keepAliveMinutes,
+    };
+  }
+
+  if (incoming.imageGen && typeof incoming.imageGen === 'object') {
+    const ig = incoming.imageGen as Record<string, unknown>;
+    const curIg = next.imageGen || {
+      enabled: true,
+      detectThreshold: 0.72,
+      modelOverride: '',
+      effortOverride: '' as const,
+      timeoutSeconds: 120,
+      maxConcurrent: 2,
+      imageQuality: 'standard' as const,
+      defaultGroupDailyLimit: 5,
+      defaultDirectDailyLimit: 0,
+    };
+    const validEfforts = new Set(['', 'none', 'low', 'medium', 'high', 'xhigh', 'max']);
+    const rawEffort = typeof ig.effortOverride === 'string' ? ig.effortOverride.trim() : undefined;
+    next.imageGen = {
+      enabled: typeof ig.enabled === 'boolean' ? ig.enabled : curIg.enabled,
+      detectThreshold:
+        typeof ig.detectThreshold === 'number' && Number.isFinite(ig.detectThreshold)
+          ? Math.max(0.05, Math.min(0.99, ig.detectThreshold))
+          : curIg.detectThreshold,
+      modelOverride:
+        typeof ig.modelOverride === 'string' ? ig.modelOverride.trim().slice(0, 128) : curIg.modelOverride,
+      effortOverride:
+        rawEffort !== undefined && validEfforts.has(rawEffort)
+          ? (rawEffort as NonNullable<Settings['imageGen']>['effortOverride'])
+          : curIg.effortOverride,
+      timeoutSeconds:
+        typeof ig.timeoutSeconds === 'number' && Number.isFinite(ig.timeoutSeconds)
+          ? Math.max(30, Math.min(600, Math.floor(ig.timeoutSeconds)))
+          : curIg.timeoutSeconds,
+      maxConcurrent:
+        typeof ig.maxConcurrent === 'number' && Number.isFinite(ig.maxConcurrent)
+          ? Math.max(1, Math.min(8, Math.floor(ig.maxConcurrent)))
+          : curIg.maxConcurrent,
+      imageQuality:
+        ig.imageQuality === 'original' || ig.imageQuality === 'standard'
+          ? ig.imageQuality
+          : curIg.imageQuality,
+      defaultGroupDailyLimit:
+        typeof ig.defaultGroupDailyLimit === 'number' && Number.isFinite(ig.defaultGroupDailyLimit)
+          ? Math.max(0, Math.min(10000, Math.floor(ig.defaultGroupDailyLimit)))
+          : curIg.defaultGroupDailyLimit,
+      defaultDirectDailyLimit:
+        typeof ig.defaultDirectDailyLimit === 'number' && Number.isFinite(ig.defaultDirectDailyLimit)
+          ? Math.max(0, Math.min(10000, Math.floor(ig.defaultDirectDailyLimit)))
+          : curIg.defaultDirectDailyLimit,
     };
   }
 

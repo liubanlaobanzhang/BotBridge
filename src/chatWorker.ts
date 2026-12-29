@@ -24,6 +24,7 @@ import { BotLogger } from './logger.js';
 import { IdentityStore } from './identityStore.js';
 import { sanitizeOutboundGroundingLinks } from './linkSafety.js';
 import { HybridMemoryRetriever } from './memoryEmbedding.js';
+import { extractImageGenToken } from './imageGenClient.js';
 import {
   DiaryMemoryStore,
   evaluateAutoMemoryPolicy,
@@ -1258,7 +1259,7 @@ class ChatWorkerRunner {
         this.emitState();
         if (!this.running || batch.length === 0) return;
 
-        // 单次合并判定：联网搜索 + 工作台需求与外网建议（如已有生效授权则直接跳过 Decision）
+        // 单次合并判定：联网搜索 + 工作台需求与外网建议 + 生图判定（如已有生效授权则直接跳过 Decision）
         const evalOutcome = await this.evaluateDirectBatchAndWorkbench(batch, {
           notifyMemoryIfNoWorkbench: false,
         });
@@ -1277,6 +1278,7 @@ class ChatWorkerRunner {
           mode: 'direct',
           quoteMessageId: quoteId,
           needWebSearch: evalOutcome.needWebSearch,
+          needImageGen: evalOutcome.needImageGen,
           decisionMs: evalOutcome.decisionMs,
           appendedWhileGenerating: true,
         });
@@ -1290,6 +1292,7 @@ class ChatWorkerRunner {
     needWebSearch: boolean | undefined,
     preferredQuoteId?: string,
     decisionMs?: number,
+    needImageGen?: boolean,
   ): void {
     const conc = this.getConcurrencySettings();
     const busyNow = this.generationBusy;
@@ -1302,8 +1305,15 @@ class ChatWorkerRunner {
       return;
     }
 
-    // 智能混合：仅群聊 @ 消息在主 AGY 繁忙时派发至全局预热「快反副槽位」并发回复
-    if (this.chatCfg.type !== 'direct' && mode === 'mention' && busyNow && conc.enabled && this.activeBackend === 'agy') {
+    // 智能混合：仅群聊 @ 消息在主 AGY 繁忙时派发至全局预热「快反副槽位」并发回复（生图请求走主会话）
+    if (
+      this.chatCfg.type !== 'direct' &&
+      mode === 'mention' &&
+      busyNow &&
+      conc.enabled &&
+      this.activeBackend === 'agy' &&
+      !needImageGen
+    ) {
       void this.runFastReplyParallel(batch, {
         mode,
         quoteMessageId: quoteId,
@@ -1318,6 +1328,7 @@ class ChatWorkerRunner {
         mode,
         quoteMessageId: quoteId,
         needWebSearch,
+        needImageGen,
         decisionMs,
       });
     });
@@ -1403,6 +1414,9 @@ class ChatWorkerRunner {
         this.emitLog('warn', '并发快反副槽位返回空回复，已跳过发送');
         return;
       }
+
+      // 并发快反副槽位不触发 [gen_image]，仅剥离标记
+      replyText = extractImageGenToken(replyText).cleanedText;
 
       const tLink = performance.now();
       const linkSafe = await sanitizeOutboundGroundingLinks(replyText, this.config.getSettings(), {
@@ -1755,8 +1769,24 @@ class ChatWorkerRunner {
         });
       }
       void (async () => {
-        const { needWebSearch, decisionMs } = await this.evaluateTurnDecisions([batchItem], false, 'normal', false);
-        this.dispatchHighPriorityReply([batchItem], 'mention', needWebSearch, quoteId, decisionMs);
+        const allowImgGen =
+          this.config.getImageGenSettings().enabled && this.chatCfg.imageGenEnabled !== false;
+        const { needWebSearch, needImageGen, decisionMs } = await this.evaluateTurnDecisions(
+          [batchItem],
+          false,
+          'normal',
+          false,
+          undefined,
+          allowImgGen,
+        );
+        this.dispatchHighPriorityReply(
+          [batchItem],
+          'mention',
+          needWebSearch,
+          quoteId,
+          decisionMs,
+          needImageGen,
+        );
       })();
       return;
     }
@@ -2091,7 +2121,14 @@ class ChatWorkerRunner {
               return;
             }
 
-            this.dispatchHighPriorityReply(batch, 'direct', evalOutcome.needWebSearch, undefined, evalOutcome.decisionMs);
+            this.dispatchHighPriorityReply(
+              batch,
+              'direct',
+              evalOutcome.needWebSearch,
+              undefined,
+              evalOutcome.decisionMs,
+              evalOutcome.needImageGen,
+            );
             return;
           } finally {
             this.directEvalInFlight = false;
@@ -2121,6 +2158,7 @@ class ChatWorkerRunner {
       attachmentNames: string[];
       hasOfficeAttachment: boolean;
     },
+    askImageGenOpt = false,
   ): Promise<{
     shouldReply: boolean;
     needWebSearch?: boolean;
@@ -2128,11 +2166,16 @@ class ChatWorkerRunner {
     workbenchProb?: number;
     workbenchNeedNetwork?: boolean;
     workbenchNetworkProb?: number;
+    needImageGen?: boolean;
+    imageGenProb?: number;
     decisionMs?: number;
   }> {
     const settings = this.config.getSettings();
     const dCfg = settings.decision;
     const askWebSearch = dCfg?.enableWebSearchDecision !== false;
+    const igCfg = this.config.getImageGenSettings();
+    const askImageGen =
+      Boolean(askImageGenOpt) && igCfg.enabled && this.chatCfg.imageGenEnabled !== false;
     // 记忆评估与提炼已统一收口到 memoryWorker（群聊@实时 / 私聊短静默聚合 / 群聊定时补漏）
     void allowInlineMemorize;
     const includeImagesInChimeDecision = dCfg?.includeImages === true;
@@ -2189,10 +2232,10 @@ class ChatWorkerRunner {
       this.me?.username,
     );
 
-    if (this.decision.isReady() && (askChimeIn || askWebSearch || askMemorize || askWorkbench)) {
+    if (this.decision.isReady() && (askChimeIn || askWebSearch || askMemorize || askWorkbench || askImageGen)) {
       const isEmptyMention = newItems.length > 0 && newItems.every((i) => i.isEmptyMention === true);
       const emptyCount = isEmptyMention ? this.getEmptyMentionContextCount() : 0;
-      if (isEmptyMention && !askChimeIn && !askMemorize && !askWorkbench && emptyCount <= 0) {
+      if (isEmptyMention && !askChimeIn && !askMemorize && !askWorkbench && !askImageGen && emptyCount <= 0) {
         return { shouldReply: true, needWebSearch: false };
       }
       const batchIds = new Set(newItems.map((i) => i.message.id));
@@ -2274,6 +2317,7 @@ class ChatWorkerRunner {
           askSecondaryTtl: askMemorize,
           askWorkbench,
           askWorkbenchNetwork,
+          askImageGen,
           overrideChimeInThreshold,
           overrideWebSearchThreshold,
           overrideMemorizeThreshold: askMemorize ? effMemTh.memorizeThreshold : undefined,
@@ -2283,6 +2327,7 @@ class ChatWorkerRunner {
             : undefined,
           overrideWorkbenchThreshold: askWorkbench ? wbDetectThreshold : undefined,
           overrideWorkbenchNetworkThreshold: askWorkbench ? wbNetworkThreshold : undefined,
+          overrideImageGenThreshold: askImageGen ? igCfg.detectThreshold : undefined,
         });
         const decisionMs = Math.round(res.durationMs ?? performance.now() - tDecision);
         this.emitUsage('decision', {
@@ -2308,6 +2353,11 @@ class ChatWorkerRunner {
               : '';
           parts.push(
             `工作台概率 ${(res.workbenchProb * 100).toFixed(1)}% (阈值=${(wbDetectThreshold * 100).toFixed(0)}%, 办公附件=${hasOfficeAttachment ? '是' : '否'}${netNote}) → ${res.needWorkbench ? '需要工作台' : '无需工作台'}`,
+          );
+        }
+        if (askImageGen && res.imageGenProb !== undefined) {
+          parts.push(
+            `生图概率 ${(res.imageGenProb * 100).toFixed(1)}% (阈值=${(igCfg.detectThreshold * 100).toFixed(0)}%) → ${res.needImageGen ? '允许生图' : '无需生图'}`,
           );
         }
         if (askMemorize && (res.memorizeProb !== undefined || res.longTermMemorizeProb !== undefined)) {
@@ -2344,6 +2394,8 @@ class ChatWorkerRunner {
           workbenchProb: askWorkbench ? (res.workbenchProb ?? 0) : undefined,
           workbenchNeedNetwork: askWorkbench ? Boolean(res.workbenchNeedNetwork) : undefined,
           workbenchNetworkProb: askWorkbench ? (res.workbenchNetworkProb ?? 0) : undefined,
+          needImageGen: askImageGen ? Boolean(res.needImageGen) : undefined,
+          imageGenProb: askImageGen ? (res.imageGenProb ?? 0) : undefined,
           decisionMs,
         };
       } catch (err) {
@@ -2529,6 +2581,7 @@ class ChatWorkerRunner {
     forceFirstTurn: boolean,
     appendedWhileGenerating: boolean,
     targetBackend: BackendKind,
+    imageGenDirective?: { status: 'allowed' | 'busy' | 'quota_exceeded'; used: number; limit: number; exempt: boolean } | null,
   ): Promise<{
     prompt: string;
     contextImages: AiStudioImageAttachment[];
@@ -2882,6 +2935,25 @@ class ChatWorkerRunner {
     } else if (needWebSearch === false) {
       blocks.push('【联网搜索指令】本条无需联网搜索，请直接结合上下文与人设自然回复。');
     }
+    if (imageGenDirective?.status === 'allowed') {
+      blocks.push(
+        [
+          '【图片生成指令】已判定对方可能需要你生成或改图，当前配额充足。',
+          '1. 若你结合上下文确认对方确实需要画图/改图：请先输出一句简短自然、符合人设的伴随文字（如答应马上开始画，不要假装图已经发出去），然后在回复末尾另起一行附上单行标记：',
+          '[gen_image]{"prompt":"具体清晰的画面描述（融合前文上下文、主体、构图、风格、光影）","aspect_ratio":"1:1","use_reference_images":false}[/gen_image]',
+          '2. 若对方是要求基于刚才或引用的图片改图/换风格/加元素，请把 `use_reference_images` 设为 `true`。',
+          '3. 若你结合上下文判断对方其实不需要生图（例如只是看图评论或聊概念），请直接正常文字回复，不要输出 `[gen_image]` 标记。',
+        ].join('\n'),
+      );
+    } else if (imageGenDirective?.status === 'quota_exceeded') {
+      blocks.push(
+        `【图片生成配额已满】该会话今日生图次数已达上限（${imageGenDirective.used}/${imageGenDirective.limit}），请用符合人设的自然轻松语气告诉对方今天画图次数用完啦、明天再来，严禁输出 [gen_image] 标记。`,
+      );
+    } else if (imageGenDirective?.status === 'busy') {
+      blocks.push(
+        '【图片正在生成中】该会话上一张图片还在绘制中，请用自然语气提醒对方稍等一下、画完再画下一张，严禁输出 [gen_image] 标记。',
+      );
+    }
     const stickerCfg = this.config.getSettings().stickers;
     const stickersEnabled =
       stickerCfg?.enabled !== false && this.chatCfg.stickersEnabled !== false;
@@ -3093,6 +3165,7 @@ class ChatWorkerRunner {
       mode: 'direct' | 'mention' | 'chime_in';
       quoteMessageId?: string;
       needWebSearch?: boolean;
+      needImageGen?: boolean;
       decisionMs?: number;
       appendedWhileGenerating?: boolean;
     },
@@ -3105,6 +3178,35 @@ class ChatWorkerRunner {
     await this.ensureBatchImages(batch);
     const batchMediaMs = Math.round(performance.now() - tBatchMedia);
 
+    let imageGenDirective: {
+      status: 'allowed' | 'busy' | 'quota_exceeded';
+      used: number;
+      limit: number;
+      exempt: boolean;
+    } | null = null;
+    if (options.needImageGen) {
+      try {
+        const avail = await this.callHost<{
+          status: 'allowed' | 'disabled' | 'busy' | 'quota_exceeded';
+          used: number;
+          limit: number;
+          exempt: boolean;
+        }>('check_image_gen_status', {
+          senderId: batch[batch.length - 1]?.message.senderId || '',
+        });
+        if (avail && avail.status !== 'disabled') {
+          imageGenDirective = {
+            status: avail.status,
+            used: avail.used,
+            limit: avail.limit,
+            exempt: avail.exempt,
+          };
+        }
+      } catch (err) {
+        this.emitLog('warn', `查询生图配额状态失败: ${(err as Error).message}`);
+      }
+    }
+
     let built = await this.buildMainPromptWithImages(
       batch,
       options.mode,
@@ -3112,6 +3214,7 @@ class ChatWorkerRunner {
       false,
       Boolean(options.appendedWhileGenerating),
       activeBackend,
+      imageGenDirective,
     );
     let prompt = built.prompt;
     let totalPromptBuildMs = built.timings.promptBuildMs;
@@ -3228,6 +3331,15 @@ class ChatWorkerRunner {
     if (!replyText) {
       this.emitLog('warn', `${activeBackend} 返回了空回复，已跳过发送`);
       return false;
+    }
+
+    // 仅在宿主允许本轮生图时提取并触发 [gen_image] 任务，其余轮次一律静默剥离防提示词注入
+    const imageGenExtracted = extractImageGenToken(replyText);
+    replyText = imageGenExtracted.cleanedText;
+    const imageGenReq =
+      imageGenDirective?.status === 'allowed' ? imageGenExtracted.request : null;
+    if (imageGenReq && !replyText) {
+      replyText = '好呀，我这就给你画，稍等一下喵～';
     }
 
     const tLink = performance.now();
@@ -3376,6 +3488,73 @@ class ChatWorkerRunner {
       const totalReplyMs = Date.now() - replyStartedAt;
       this.recordSessionReplyDuration(activeBackend, totalReplyMs);
       this.emitState();
+
+      if (imageGenReq) {
+        const refPaths: string[] = [];
+        if (imageGenReq.useReferenceImages) {
+          const seenRefs = new Set<string>();
+          const pushRef = (relOrAbs?: string) => {
+            if (!relOrAbs || refPaths.length >= 3) return;
+            const norm = relOrAbs.trim();
+            if (!norm || seenRefs.has(norm)) return;
+            seenRefs.add(norm);
+            refPaths.push(norm);
+          };
+          for (const item of batch) {
+            if (item.mediaKind === 'image') pushRef(item.mediaRelativePath || item.mediaAbsolutePath);
+          }
+          for (const item of batch) {
+            if (item.quotedMediaKind === 'image') {
+              pushRef(item.quotedMediaRelativePath || item.quotedMediaAbsolutePath);
+            }
+          }
+          if (refPaths.length < 3) {
+            const recentImgs = this.getRecentHistory(12).filter((r) => r.mediaKind === 'image');
+            for (let i = recentImgs.length - 1; i >= 0 && refPaths.length < 3; i--) {
+              pushRef(recentImgs[i].mediaRelativePath || recentImgs[i].mediaAbsolutePath);
+            }
+          }
+        }
+        const effModel = this.getEffectiveModelAndEffort();
+        const igCfg = this.config.getImageGenSettings();
+        const fallbackModel =
+          igCfg.modelOverride?.trim() ||
+          effModel.modelOverride ||
+          this.config.getSettings().agy.model;
+        const fallbackEffort =
+          igCfg.effortOverride ||
+          effModel.effortOverride ||
+          this.config.getSettings().agy.effort;
+        void this.callHost<{
+          accepted: boolean;
+          reason?: string;
+          queued?: boolean;
+          used?: number;
+          limit?: number;
+        }>('submit_image_gen_task', {
+          senderId: batch[batch.length - 1]?.message.senderId || '',
+          prompt: imageGenReq.prompt,
+          aspectRatio: imageGenReq.aspectRatio,
+          useReferenceImages: imageGenReq.useReferenceImages,
+          referenceImagePaths: refPaths,
+          quoteMessageId: options.quoteMessageId || batch[batch.length - 1]?.message.id,
+          modelOverride: fallbackModel,
+          effortOverride: fallbackEffort,
+        })
+          .then((res) => {
+            if (res?.accepted) {
+              this.emitLog(
+                'info',
+                `[生图任务] 已入队${res.queued ? '（排队等待并发槽）' : ''}，今日配额 ${res.used ?? 0}/${res.limit || '无限'}`,
+              );
+            } else {
+              this.emitLog('warn', `[生图任务] 未接受 (${res?.reason || 'unknown'})`);
+            }
+          })
+          .catch((err) => {
+            this.emitLog('warn', `[生图任务] 提交失败: ${(err as Error).message}`);
+          });
+      }
 
       this.emitLog('message', `猫猫回复 (${activeBackend}): ${replyText}`, {
         backend: activeBackend,
@@ -3622,6 +3801,7 @@ class ChatWorkerRunner {
       usedTurns: number;
     } | null;
     needWebSearch?: boolean;
+    needImageGen?: boolean;
     decisionMs?: number;
   }> {
     if (this.chatCfg.type !== 'direct' || batch.length === 0) {
@@ -3664,6 +3844,7 @@ class ChatWorkerRunner {
             hasOfficeAttachment,
           }
         : undefined,
+      this.config.getImageGenSettings().enabled && this.chatCfg.imageGenEnabled !== false,
     );
 
     // 3. 命中工作台需求时回传宿主（统一执行免审直通 / 待审入队 / 通知私聊用户等待）
@@ -3748,6 +3929,7 @@ class ChatWorkerRunner {
       handledByWorkbench: false,
       workbenchGrant: null,
       needWebSearch: evalRes.needWebSearch,
+      needImageGen: evalRes.needImageGen,
       decisionMs: evalRes.decisionMs,
     };
   }
@@ -3972,6 +4154,9 @@ class ChatWorkerRunner {
           break;
         case 'update_me':
           this.me = (msg.me as WxMe | null) ?? null;
+          break;
+        case 'reload_history':
+          this.historyCache = null;
           break;
         case 'reload_config':
           this.config.reload();

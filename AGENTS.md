@@ -3,7 +3,7 @@
 - **每一轮修改后必须同步更新本文件（`AGENTS.md`）**：每次完成代码、配置、脚本、接口、UI、安全边界或部署拓扑变更后，必须在收尾前同步更新 `AGENTS.md` 中对应的模块说明、数据路径、运维命令与已知状态。
 - 完成代码或前端页面修改后，验收只需要执行 `npm run build` 确认编译构建通过即可（如涉及安全边界或工作台逻辑，一并运行对应 `node --test` 回归测试）。
 - 不要在浏览器中进行检验（不要启动浏览器子智能体、不要打开网页预览或做浏览器端到端检查），除非用户在当次对话中明确要求浏览器检验。
-- 在对某个文件进行修改之前，先确认远程服务器（`qwenpaw`）和本地的版本/修改时间（建议比对 SHA-256），对最新的版本进行更新。
+- **目前绝对不要**对远程服务器进行任何的修改及操作，尤其严禁启动 agent-wechat 相关进程。
 - 在本地完成一轮修改后，自动询问是否需要 `git commit`。
 - **绝对不要覆盖**远程服务器上的 `settings.json`、`data/` 及线上较新的 `prompts/persona.md`。
 
@@ -24,7 +24,8 @@
 - `node --test tests/workbench.security.test.mjs`（10 项工作台模型规范化、工具白名单、外网拦截、cwd 防穿越、交付文件 diff、系统提示词限长隔离、UDS token 鉴权、轨迹去重/上限、V-01 禁止内置 `search_web` 及私聊联网+工作台单次合并 Decision 测试）
 - `node --test tests/audit_2026_12_26.regression.test.mjs`（8 项 MiniMax M4 审计修复回归测试：记忆分层与动态 TTL 及停用长期记忆降级、办公附件判定、Punycode 同形字、DNS fail-closed、外链大小写/尾点与裸 URL、可执行文件扩展/魔数与 AMR 放行、免审直通强制断网、登录 CSRF/Origin、改密校验旧密码、账户锁定 DoS 豁免、待审记忆审批作用域限制）
 - `node --test tests/memory.v2.test.mjs`（9 项记忆模块 V2 回归测试：旧版 `diary.md` 无损迁移、分层 Wiki 晋升与 Mem0 UPDATE/DELETE 待审 Diff、混合检索/1-Hop 关系/私聊单向穿透/降级/召回零写盘、Dreaming 快照巩固/指令拦截/一键回滚、`msgId` 水位去重与 HTTP Wiki/Dreaming 路由防穿越、Mem0 ADD→UPDATE 在线流程、per-scope 内存缓存与 mtime/版本失效/深拷贝隔离、prefetched 单次扫描与跨群按需只读单文件及条件跳过、停用长期记忆全链路降级与 `long_term` 按期失效）
-- `node --test tests/mention.utils.test.mjs` / `tests/wx.file_upload.test.mjs`：@ 提及与文件上传相关测试（合计 45 项）
+- `node --test tests/image_gen.test.mjs`（6 项图片生成 `.generate_image` 临时沙箱与 `wx.autoStartDaemon` 默认关闭回归测试：最小工具白名单与主聊天持续禁用 `generate_image`、`[gen_image]` 标记解析剥离、配额预扣/退还/无限/管理员豁免/清零、隔离挂载路径映射与忽略 `refs/`、超龄临时目录清理）
+- `node --test tests/mention.utils.test.mjs` / `tests/wx.file_upload.test.mjs`：@ 提及与文件上传相关测试（合计 55 项）
 
 ## 2. 模块结构（`src/`）
 
@@ -41,11 +42,11 @@
 | 文件 | 职责 |
 | --- | --- |
 | `src/agyClient.ts` | `agy` CLI 封装：支持热挂载 `stream-json`、模型与思考强度规范化（`normalizeAgyModelAndEffort`，遵循 `baseModel-effort` 后缀规则防冲突）、Linux `unshare -U -r -m` 挂载隔离、聊天工具白名单、权限自动拒绝（<2s）、快反副槽位池 `AgyFastReplyPool` 常驻保活（20s 巡检 `startKeepAlive`、全新私有 HOME 槽位 180s 冷启动超时、失败指数退避重试、异步递归清理槽目录），以及工作台专用 `runWorkbenchPrompt`（`--mode auto` + `mcp(workbench/workbench_exec)` + 宿主强杀原生 `run_command`/浏览器/其他 MCP）与独立系统提示词限长组装（`composeWorkbenchPrompt`，系统提示词独立 24,000 字符上限，不挤压任务正文） |
-| `src/decisionClient.ts` | Gemini Decision 客户端（线上配置为 `gemini-decision-2`）：插话、联网、记忆/二级记忆 TTL、工作台需求及外网建议概率评估 |
+| `src/decisionClient.ts` | Gemini Decision 客户端（线上配置为 `gemini-decision-2`）：插话、联网、记忆/二级记忆 TTL、工作台需求及外网建议、以及图片生成（`need_image_gen`）概率评估 |
 | `src/aiStudioClient.ts` | AI Studio API（Interactions）替班/辅助客户端 |
 | `src/dshClient.ts` | `dsh-tui`（DeepSeek）替班客户端 |
 | `src/geminiLiveClient.ts` | Gemini Live 客户端（含配置校验、脱敏与协议路由） |
-| `src/wxClient.ts` | AgentWechat `wx` CLI 封装：`wx watch`、`messages get/list`、`groups members list`、媒体下载与可执行文件拦截、发送文本/引用/文件 |
+| `src/wxClient.ts` | AgentWechat `wx` CLI 封装：`wx watch`、`messages get/list`、`groups members list`、媒体下载与可执行文件拦截、发送文本/引用/图片（`sendImage` `--image-quality`）/文件；`ensureServerRunning` 受 `wx.autoStartDaemon`（默认 `false`）控制，关闭时不自动调起 `wx daemon start`/`wx serve` |
 
 ### 2.3 工作台（Workbench）子系统
 | 文件 | 职责 |
@@ -66,7 +67,8 @@
 | `src/memoryEmbedding.ts` | Gemini Embedding（`gemini-embedding-001`、768 维 L2 归一化、复用 AI Studio API Key 与 `undici` 代理）+ 本地临时目录可重建向量缓存（避开 NAS NFSv3 锁）+ 混合检索器（语义 + 词法 + `senderId` 直查 + 1-Hop 关系联想 + 失败平滑降级）；**支持 `onMetrics` 输出 `HybridRecallMetrics` 各子阶段耗时，私聊跨群穿透在本地强命中且无群聊线索时自动跳过** |
 | `src/memoryExtractor.ts` | 统一在线 Mem0 提取与冲突裁决引擎：持久化 `msgId` 水位去重表（`extract-watermarks.json`），Stage 1 抽取客观事实/关系，Stage 2 写前混合检索 Top-8 比对并裁决 `ADD/UPDATE/DELETE/NOOP` |
 | `src/memoryDreamer.ts` | 离线 Dreaming 睡眠巩固引擎：先打快照、清理过期 `recent.md`、回看 `history/*.json` 核验纠错/去重/状态演进/晋升长期并重建精简 `index.md`；支持 AI Studio 或 AGY 引擎切换，命中指令注入风险的变更一律拦截转 `pending.json` |
-| `src/identityStore.ts` / `src/stateStore.ts` / `src/thresholdResolver.ts` / `src/linkSafety.ts` / `src/mentionUtils.ts` / `src/cacheCleaner.ts` / `src/logger.ts` / `src/types.ts` | 成员改名追踪、会话状态与用量持久化、成员级阈值覆写、出站 grounding 链接安全校验、@ 判定、过期缓存清理、日志事件总线与全局类型定义 |
+| `src/identityStore.ts` / `src/stateStore.ts` / `src/thresholdResolver.ts` / `src/linkSafety.ts` / `src/mentionUtils.ts` / `src/cacheCleaner.ts` / `src/wxUpdateChecker.ts` / `src/logger.ts` / `src/types.ts` | 成员改名追踪、会话状态与用量持久化（含按会话自然日图片生成配额预扣/退还/清零及 `imageGenCalls`）、成员级阈值覆写、出站 grounding 链接安全校验、@ 判定、过期缓存与孤立 `.generate_image` 临时沙箱清理、`thisnick/agent-wechat`（`wx-cli`）每 3 小时 GitHub Releases 更新检查（状态落盘 `data/wx-update-check.json`）、日志事件总线与全局类型定义 |
+| `src/imageGenClient.ts` | **图片生成协调器（`.generate_image` 独立临时沙箱）**：解析剥离 `[gen_image]{...}[/gen_image]` 标记、全局并发队列（默认 2）与单会话串行（1）、群聊管理员豁免、参考图复制与产物路径映射校验、经 `validateOutboundAttachment` 校验后调用 `wx.sendImage` 发送并记入历史（支持连续改图引用）、失败自动退还配额并温和文字降级、完成后立即销毁临时沙箱与私有 HOME |
 | `src/server.ts` | Express 5 Web 控制面与 SSE（`/api/events`，含 `state`、`log`、`workbench_trace` 事件）：严格 CSP（`script-src 'self'`，零内联脚本/事件）、记忆管理接口（含 `/api/memory/scopes` 返回审批状态与 `/api/memory/approval-toggle` 一键开/关）、全套 `/api/workbench/*`（含 `/api/workbench/system-prompt`、`/api/workbench/passkey/options`、`/api/workbench/runs`、`/api/workbench/runs/:runId`、`/api/workbench/errors/clear`、沙箱文件浏览/下载/续期/清空） |
 
 ### 2.5 前端与提示词
@@ -93,6 +95,9 @@
 - **记忆归因与出站附件**：V2 在线提取私聊与群聊统一跟随面板 `requireApprovalForAutoExtract` 开关，但**命中指令注入风险（`detectInstructionLikeMemory`）与写入 `global` 永远由宿主硬拦截**；`authorIsAdmin` 仍严格按 `senderId` 判定并防止混合群批借模型选管理员 `sourceMessageIds` 提权；跨会话边界为**单向穿透**（私聊可只读参考好友在各群的已批准人物档案，群聊绝对禁止穿透读取私聊或他群）。自动回传附件移除 `.rtf`，文本全文件扫描、PDF 全文件 + FlateDecode 解压扫描、OOXML ZIP 中央目录与外部关系校验。
 - **私聊并发语义**：私聊生成或判定期间收到新消息，严格追加到当前主会话队列（`queuedDirectBatch` / `directEvalInFlight`），默认不进入备用快反槽位；非工作台授权窗口内的私聊消息通过 `evaluateDirectBatchAndWorkbench` 在同一次 `gemini-decision` 调用中合并评估联网搜索、工作台需求与外网建议（消除原 `[工作台识别:...]` 与联网判定的双次串行请求，办公附件提示语与异常回退策略保持不变）；识别到需工作台且待审批时，通过 `report_workbench_detection` 上报宿主并主动通知私聊用户，跳过本轮普通回复；工作台异常不扣减授权轮数且后台弹出异常报告。
 - **模型后缀规则**：`agy` 模型 ID 最后一个 `-` 后即思考强度（如 `gemini-helium-low`、`gemini-4-neon-medium`），不得出现 `--model xxx-low --effort medium` 冲突。
+- **生图与启动控制（2026-12-30）**：
+  - **启动时不自动调起 `wx-cli`**：新增 `wx.autoStartDaemon`（默认 `false`，可在「设置 → 微信连接与基础服务」切换）；关闭时启动仅探测已有 `wx` 服务，绝不自动执行 `wx daemon start`/`wx serve`；未连上 `wx` 时不启动 `wx watch` 轮询报错，手动启动后点击刷新/重连即可自动接入监听。
+  - **`.generate_image` 独立临时沙箱生图**：普通聊天会话保持禁用 `generate_image`；通过 `gemini-decision-2` 单次合并 `need_image_gen` 判定（群聊仅 `@`/引用触发，私聊工作台优先）+ 主模型输出 `[gen_image]` 标记的两阶段流程触发。每次生图在 `sandboxes/.generate_image/<taskId>/` 与 `sandboxes/homes/imggen_*` 下拉起一次性隔离 `agy` 进程（仅放行 `generate_image`、`finish` 及有参考图时的只读 `view_file`/`read_file`/`list_dir`），驱动模型默认跟随当前主聊天模型。群聊默认上限 `5` 次/日、私聊默认 `0`（无限），均可在会话微调中自定义并由 `POST /api/chats/:chatId/image-gen/reset` 一键清零；群聊管理员（`security.adminIds`）豁免上限且不扣群次数。
 
 ---
 
@@ -211,6 +216,7 @@ curl -sf http://127.0.0.1:3721/api/auth/status
     - **按用户明确要求不予修复**：4.2 沙箱文件列表/下载缺 Passkey 二次验证；4.5 敏感个人信息自动提炼（记忆提炼提示词）。
     - **验证**：本地与 `qwenpaw` 远端 `npm run build` 均通过；`node --test tests/security.regression.test.mjs tests/workbench.security.test.mjs tests/mention.utils.test.mjs tests/wx.file_upload.test.mjs tests/audit_2026_12_26.regression.test.mjs` **39/39 通过**；`gemini-wechat` 已重启（`RUNNING`，4 个会话线程与记忆巡检线程均就绪），`GET http://127.0.0.1:3721/api/auth/status` 返回 HTTP 200（`ok: true`, `passwordSet: true`, `passkeyCount: 2`）。
   - **发布版本**：`0.2.0-alpha.2`（`package.json` / `package-lock.json`），Git 标签 `v0.2.0-alpha.2`（预发布，上一版 `v0.2.0-alpha.1`）。
+  - **`wx-cli` 每 3h 自动更新检查（2026-12-27）**：新增 `src/wxUpdateChecker.ts`，由 `BotEngine.initialize()` 启动（15 秒后首检，之后每 3 小时检查一次 `https://api.github.com/repos/thisnick/agent-wechat/releases/latest`，复用 `decision.proxyUrl` / `HTTPS_PROXY` 走 `mihomo(US)` `127.0.0.1:7890`）；比对本地 `wx --version` 与远端 tag 语义版本，状态持久化到 `data/wx-update-check.json`（`0600`），发现新版本写入 `实时日志`（`WARN`）并按 tag 去重通过 `WorkbenchNotifier` 推送（若已启用 Telegram/Server酱）；`BotSnapshot` 新增只读 `wxUpdate` 字段，新增鉴权路由 `GET/POST /api/wx/update-check`。
   - **独立登录页 `/login`（2026-12-27）**：新增 `public/login.html` + `public/login.js`（Porcelain Jade 瓷白翡翠 × 深森墨玉双主题，零内联脚本/事件，支持密码 + Passkey 两步验证与安全 `next` 跳转）；`src/server.ts` 新增 `sanitizeNextPath` 与页面鉴权拦截（未登录访问 `/`、`index.html` 自动 `302` 跳转 `/login?next=...`，未登录访问 `/app.js` 等受保护静态资源返回 `401` JSON，仅放行 `/login`、`/login.js`、`/theme-init.js`、`/logo.jpg`、`/favicon.ico`）；移除主页旧 `#auth-overlay` 遮罩。新增 `tests/panel.features.test.mjs`。
   - **Nginx 自定义报错页（2026-12-27）**：新增 `nginx/error-pages/`（`err.css`、`err.js`、`404/500/502/503/504.html`，Porcelain Jade 双主题 + 自动重连探测）与 `nginx/hakimi.conf` 镜像；已部署至 `NanoNeuro:/etc/nginx/error-pages/hakimi/` 并更新 `/etc/nginx/http.d/hakimi.conf`（备份 `.bak.20261227`），`location /api/` 保持 `proxy_intercept_errors off`（502/503/504 返回 JSON `@api_unavailable`），`location /` 启用美化报错页并已 reload 验证生效。
   - **面板服务重启与维护（2026-12-27）**：新增 `AuthManager.hasPasskeys()`、`POST /api/system/passkey/options`（用途限定 `system_restart:bot` / `system_restart:wx`）、`POST /api/system/restart`（已绑定 Passkey 时强制单次消费二次验证；`bot` 优雅停机退出由 `supervisord` 自动拉起并支持前端自动重连刷新；`wx` 调用 `supervisorctl` 重启 `wx-serve`）；入口位于「系统与安全 → 服务重启与维护」与顶栏「运行详情」弹窗底部快捷按钮。

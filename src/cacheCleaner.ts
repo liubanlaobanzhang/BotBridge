@@ -162,3 +162,77 @@ export function cleanExpiredSandboxCache(
 
   return result;
 }
+
+/**
+ * 清理因异常中断遗留的过期 `.generate_image` 临时沙箱与 `imggen_*` 私有 HOME 目录。
+ */
+export function cleanOrphanedImageGenSandboxes(
+  rootDir: string,
+  maxAgeMs = 2 * 60 * 60 * 1000,
+  nowMs = Date.now(),
+): CacheCleanupResult {
+  const result: CacheCleanupResult = {
+    deletedFiles: 0,
+    deletedDirs: 0,
+    freedBytes: 0,
+  };
+  if (!rootDir) return result;
+  const cutoffMs = nowMs - Math.max(60 * 1000, maxAgeMs);
+
+  const countTree = (dir: string): { files: number; bytes: number } => {
+    let files = 0;
+    let bytes = 0;
+    try {
+      for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+        const full = path.join(dir, ent.name);
+        const st = fs.lstatSync(full);
+        if (st.isDirectory() && !st.isSymbolicLink()) {
+          const sub = countTree(full);
+          files += sub.files;
+          bytes += sub.bytes;
+        } else {
+          files += 1;
+          bytes += st.size || 0;
+        }
+      }
+    } catch {
+      // ignore
+    }
+    return { files, bytes };
+  };
+
+  const cleanDirChildren = (parentDir: string, nameFilter?: (name: string) => boolean) => {
+    if (!fs.existsSync(parentDir)) return;
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(parentDir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const ent of entries) {
+      if (nameFilter && !nameFilter(ent.name)) continue;
+      const full = path.join(parentDir, ent.name);
+      try {
+        const st = fs.lstatSync(full);
+        if (st.mtimeMs >= cutoffMs) continue;
+        if (st.isDirectory() && !st.isSymbolicLink()) {
+          const sub = countTree(full);
+          fs.rmSync(full, { recursive: true, force: true });
+          result.deletedFiles += sub.files;
+          result.deletedDirs += 1;
+          result.freedBytes += sub.bytes;
+        } else {
+          fs.unlinkSync(full);
+          result.deletedFiles += 1;
+          result.freedBytes += st.size || 0;
+        }
+      } catch {
+        // ignore
+      }
+    }
+  };
+
+  cleanDirChildren(path.join(rootDir, 'sandboxes', '.generate_image'));
+  cleanDirChildren(path.join(rootDir, 'sandboxes', 'homes'), (name) => name.startsWith('imggen_'));
+  return result;
+}

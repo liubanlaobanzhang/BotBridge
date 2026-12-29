@@ -89,6 +89,29 @@ export interface AgyWorkbenchPromptOptions {
   onStreamEvent?: (evt: AgyWorkbenchStreamEvent) => void;
 }
 
+export interface AgyImageGenPromptOptions {
+  prompt: string;
+  sandboxDir: string;
+  privateHomeDir: string;
+  model: string;
+  effort?: string;
+  hasRefImages: boolean;
+  timeoutSeconds?: number;
+}
+
+export interface AgyImageGenPromptResult {
+  conversationId: string;
+  status: string;
+  response: string;
+  durationSeconds: number;
+  usage: AgyUsage;
+  sandboxDir: string;
+  privateHomeDir: string;
+  isolatedWorkspaceMount: string | null;
+  toolOutputs: string[];
+  toolAuditEvents: AgyToolAuditEvent[];
+}
+
 export class ContextLimitError extends Error {
   constructor(message: string) {
     super(message);
@@ -357,6 +380,105 @@ export function buildWorkbenchPermissionsInlineJson(): string {
       ],
     },
   });
+}
+
+const IMAGE_GEN_READ_TOOLS = new Set(['view_file', 'read_file', 'list_dir']);
+
+/**
+ * 临时 `.generate_image` 沙箱专用权限配置：
+ * - 仅放行内置 generate_image（以及有参考图时的只读 view_file/read_file/list_dir）与 finish
+ * - 严格禁止终端、浏览器、联网搜索、MCP、子智能体、写文件等一切其他工具
+ */
+export function buildImageGenPermissionsInlineJson(hasRefImages: boolean): string {
+  const allow = hasRefImages
+    ? ['generate_image', 'view_file', 'read_file', 'list_dir', 'finish']
+    : ['generate_image', 'finish'];
+  const deny = [
+    'run_command',
+    'send_command_input',
+    'command_status',
+    'search_web',
+    'call_mcp_tool',
+    'read_resource',
+    'list_resources',
+    'list_plugin_accounts',
+    'invoke_subagent',
+    'define_subagent',
+    'manage_subagents',
+    'run_workflow',
+    'notebook_execution',
+    'notebook_edit',
+    'schedule',
+    'manage_task',
+    'manage_inbox',
+    'send_message',
+    'write_file',
+    'write_to_file',
+    'replace_file_content',
+    'multi_replace_file_content',
+    'sed_file',
+    'edit_file',
+    'delete_knowledge',
+    'search_marketplace',
+    'ask_custom_permission',
+    'ask_permission',
+    'list_permissions',
+    'read_url_content',
+    'open_browser_url',
+    'read_browser_page',
+    'execute_browser_javascript',
+    'capture_browser_screenshot',
+    'capture_browser_console_logs',
+    'click_browser_pixel',
+    'list_browser_pages',
+    'browser_subagent',
+    'browser_click_element',
+    'browser_drag_pixel_to_pixel',
+    'browser_get_dom',
+    'browser_get_network_request',
+    'browser_input',
+    'browser_list_network_requests',
+    'browser_mouse_down',
+    'browser_mouse_up',
+    'browser_move_mouse',
+    'browser_press_key',
+    'browser_refresh_page',
+    'browser_resize_window',
+    'browser_scroll',
+    'browser_scroll_dom',
+    'browser_select_option',
+    'find_by_name',
+    'grep_search',
+  ];
+  if (!hasRefImages) {
+    deny.push('view_file', 'read_file', 'list_dir');
+  }
+  return JSON.stringify({
+    permissions: {
+      allow,
+      deny,
+    },
+  });
+}
+
+export function isToolAllowedInImageGen(
+  toolName: string,
+  hasRefImages: boolean,
+): { allowed: boolean; reason?: string } {
+  const clean = (toolName || '').trim().toLowerCase();
+  if (!clean) return { allowed: false, reason: '空工具名' };
+  if (clean === 'generate_image' || clean === 'finish') {
+    return { allowed: true };
+  }
+  if (hasRefImages && IMAGE_GEN_READ_TOOLS.has(clean)) {
+    return { allowed: true };
+  }
+  return {
+    allowed: false,
+    reason: hasRefImages
+      ? '生图临时沙箱仅允许 generate_image 与只读参考图工具'
+      : '纯文生图临时沙箱仅允许 generate_image',
+  };
 }
 
 const TERMINAL_TOOL_NAMES = new Set([
@@ -2300,6 +2422,256 @@ export class AgyClient {
           disallowedExposedTools: [],
           toolAuditEvents,
           modifiedFilePaths: Array.from(modifiedFilePaths),
+        });
+      });
+    });
+  }
+
+  async runImageGenPrompt(options: AgyImageGenPromptOptions): Promise<AgyImageGenPromptResult> {
+    const agy = this.config.getSettings().agy;
+    const timeoutSec = Math.max(30, Math.min(600, Math.floor(options.timeoutSeconds ?? 120)));
+    sanitizeSandboxTree(options.sandboxDir, { removeUnsafe: true });
+
+    const norm = normalizeAgyModelAndEffort(options.model, options.effort);
+    const args: string[] = [
+      '--sandbox',
+      '--mode',
+      'auto',
+      '--model',
+      norm.model,
+      '--effort',
+      norm.effort,
+      '--input-format',
+      'stream-json',
+      '--output-format',
+      'stream-json',
+      '--disable-slash-commands',
+      '--print-timeout',
+      `${timeoutSec}s`,
+      '--settings',
+      buildImageGenPermissionsInlineJson(options.hasRefImages),
+    ];
+
+    const spawnSpec = buildAgySpawnCommand({
+      binPath: agy.binPath,
+      args,
+      sandboxDir: options.sandboxDir,
+      rootDir: this.config.rootDir,
+      isolateProcess: this.isProcessIsolationActive(),
+      privateHomeDir: options.privateHomeDir,
+    });
+
+    const inheritSilentConhost =
+      process.platform === 'win32' && process.env.BOT_SILENT_CONHOST === '1';
+
+    return new Promise<AgyImageGenPromptResult>((resolve, reject) => {
+      const startedAt = Date.now();
+      let settled = false;
+      let stdoutBuf = '';
+      let stderr = '';
+      let conversationId = '';
+      let textDeltas: string[] = [];
+      let toolOutputs: string[] = [];
+      let toolAuditEvents: AgyToolAuditEvent[] = [];
+      let finalResultObj: {
+        conversation_id?: string;
+        status?: string;
+        response?: string;
+        error?: string;
+        duration_seconds?: number;
+        usage?: AgyUsage;
+      } | null = null;
+      let permDenyTimer: NodeJS.Timeout | null = null;
+
+      const child = spawn(spawnSpec.command, spawnSpec.args, {
+        cwd: spawnSpec.cwd,
+        env: spawnSpec.env,
+        shell: false,
+        windowsHide: !inheritSilentConhost,
+        stdio: ['pipe', 'pipe', 'pipe'],
+      });
+
+      const killChild = () => {
+        try {
+          child.kill('SIGKILL');
+        } catch {
+          // ignore
+        }
+      };
+
+      const cleanupTimers = () => {
+        clearTimeout(timer);
+        if (permDenyTimer) {
+          clearTimeout(permDenyTimer);
+          permDenyTimer = null;
+        }
+      };
+
+      const finishReject = (err: Error) => {
+        if (settled) return;
+        settled = true;
+        cleanupTimers();
+        killChild();
+        reject(err);
+      };
+
+      const timer = setTimeout(() => {
+        finishReject(new Error(`生图 agy 调用超时 (${Math.round(timeoutSec + 20)}s)`));
+      }, (timeoutSec + 20) * 1000);
+
+      const promptPayload =
+        JSON.stringify({
+          event: 'user_message',
+          message: sanitizePrompt(options.prompt),
+        }) + '\n';
+      try {
+        child.stdin.write(promptPayload, 'utf-8');
+        child.stdin.end();
+      } catch (err) {
+        finishReject(new Error(`写入生图 agy stdin 失败: ${(err as Error).message}`));
+        return;
+      }
+
+      child.stdout.setEncoding('utf-8');
+      child.stderr.setEncoding('utf-8');
+
+      child.stdout.on('data', (chunk: string) => {
+        stdoutBuf += chunk;
+        let idx: number;
+        while ((idx = stdoutBuf.indexOf('\n')) >= 0) {
+          const line = stdoutBuf.slice(0, idx).trim();
+          stdoutBuf = stdoutBuf.slice(idx + 1);
+          if (!line || !line.startsWith('{')) continue;
+          let obj: Record<string, unknown>;
+          try {
+            obj = JSON.parse(line) as Record<string, unknown>;
+          } catch {
+            continue;
+          }
+          const evt = String(obj.event || '');
+          if (evt === 'init') {
+            if (typeof obj.conversation_id === 'string' && obj.conversation_id) {
+              conversationId = obj.conversation_id;
+            }
+          } else if (evt === 'permission_request') {
+            const reqObj = (obj.permission_request && typeof obj.permission_request === 'object'
+              ? obj.permission_request
+              : obj) as Record<string, unknown>;
+            const reqTool = String(reqObj.tool_name || reqObj.tool || '').trim();
+            const reqId =
+              typeof obj.id === 'string'
+                ? obj.id
+                : typeof reqObj.id === 'string'
+                  ? reqObj.id
+                  : undefined;
+            const permCheck = isToolAllowedInImageGen(reqTool, options.hasRefImages);
+            if (!permCheck.allowed) {
+              try {
+                child.stdin.write(
+                  JSON.stringify({
+                    event: 'permission_response',
+                    ...(reqId ? { id: reqId, request_id: reqId } : {}),
+                    approved: false,
+                    allow: false,
+                    decision: 'deny',
+                  }) + '\n',
+                  'utf-8',
+                );
+              } catch {
+                // ignore
+              }
+              if (!permDenyTimer) {
+                permDenyTimer = setTimeout(() => {
+                  finishReject(
+                    new DisallowedToolCallError(reqTool || 'permission_request', permCheck.reason || '生图沙箱已拒绝越权请求'),
+                  );
+                }, 1500);
+              }
+            }
+          } else if (evt === 'step_update') {
+            const u = (obj.step_update && typeof obj.step_update === 'object' ? obj.step_update : {}) as {
+              step_type?: string;
+              state?: string;
+              tool_name?: string;
+              text_delta?: string;
+              tool_info?: { name?: string; parameters?: Record<string, unknown>; output?: string };
+            };
+            const state = String(u.state || '');
+            if (u.step_type === 'agent_response' && typeof u.text_delta === 'string') {
+              textDeltas.push(u.text_delta);
+            } else if (u.step_type === 'tool') {
+              const toolName = String(u.tool_name || u.tool_info?.name || '').trim();
+              const params = u.tool_info?.parameters || null;
+              const check = isToolAllowedInImageGen(toolName, options.hasRefImages);
+              toolAuditEvents.push({
+                tool: toolName,
+                state,
+                parameters: params,
+                blocked: !check.allowed,
+                reason: check.reason,
+              });
+              if (!check.allowed) {
+                finishReject(new DisallowedToolCallError(toolName, check.reason || '生图沙箱禁止调用该工具'));
+                return;
+              }
+              if (IMAGE_GEN_READ_TOOLS.has(toolName.toLowerCase())) {
+                const pathCheck = validateToolCallPaths(
+                  toolName,
+                  params,
+                  options.sandboxDir,
+                  spawnSpec.isolatedWorkspaceMount,
+                );
+                if (!pathCheck.ok) {
+                  finishReject(new DisallowedToolCallError(toolName, pathCheck.reason || '生图沙箱禁止越界读取'));
+                  return;
+                }
+              }
+              if (typeof u.tool_info?.output === 'string' && u.tool_info.output.trim()) {
+                toolOutputs.push(u.tool_info.output);
+              }
+            }
+          } else if (evt === 'result') {
+            finalResultObj = (obj.result && typeof obj.result === 'object' ? obj.result : obj) as typeof finalResultObj;
+            if (finalResultObj?.conversation_id) conversationId = finalResultObj.conversation_id;
+          }
+        }
+      });
+
+      child.stderr.on('data', (chunk: string) => {
+        stderr += chunk;
+      });
+
+      child.on('error', (err) => finishReject(err));
+
+      child.on('close', (code) => {
+        if (settled) return;
+        settled = true;
+        cleanupTimers();
+
+        const errText = String(finalResultObj?.error || '');
+        const responseText = String(finalResultObj?.response ?? textDeltas.join('')).trim();
+        const combined = `${errText}\n${stderr}\n${responseText}`;
+
+        if (QUOTA_EXHAUSTED_RE.test(combined) && (code !== 0 || errText)) {
+          reject(new QuotaExhaustedError(`生图 agy 账户额度已用尽: ${combined.slice(0, 400)}`));
+          return;
+        }
+        if ((code !== 0 && !responseText && toolOutputs.length === 0) || (finalResultObj?.status && finalResultObj.status !== 'SUCCESS')) {
+          reject(new Error(`生图执行失败 (code=${code}): ${(errText || stderr || responseText).slice(0, 400)}`));
+          return;
+        }
+
+        resolve({
+          conversationId,
+          status: finalResultObj?.status || 'SUCCESS',
+          response: responseText,
+          durationSeconds: finalResultObj?.duration_seconds ?? (Date.now() - startedAt) / 1000,
+          usage: finalResultObj?.usage ?? {},
+          sandboxDir: options.sandboxDir,
+          privateHomeDir: options.privateHomeDir,
+          isolatedWorkspaceMount: spawnSpec.isolatedWorkspaceMount,
+          toolOutputs,
+          toolAuditEvents,
         });
       });
     });

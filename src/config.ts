@@ -7,7 +7,36 @@ import {
   writeFileSecureAtomic,
   type ExternalSecrets,
 } from './securityUtils.js';
-import type { BackendKind, Settings, WorkbenchSettings } from './types.js';
+import type { BackendKind, ImageGenSettings, Settings, WorkbenchSettings } from './types.js';
+
+export function resolveEffectiveImageGenSettings(settings: Settings): ImageGenSettings {
+  const ig = settings.imageGen;
+  const validEfforts = new Set(['', 'none', 'low', 'medium', 'high', 'xhigh', 'max']);
+  const rawEffort = typeof ig?.effortOverride === 'string' ? ig.effortOverride.trim() : '';
+  return {
+    enabled: ig?.enabled !== false,
+    detectThreshold: Number.isFinite(ig?.detectThreshold)
+      ? Math.max(0.05, Math.min(0.99, Number(ig!.detectThreshold)))
+      : 0.72,
+    modelOverride: typeof ig?.modelOverride === 'string' ? ig.modelOverride.trim() : '',
+    effortOverride: validEfforts.has(rawEffort)
+      ? (rawEffort as ImageGenSettings['effortOverride'])
+      : '',
+    timeoutSeconds: Number.isFinite(ig?.timeoutSeconds)
+      ? Math.max(30, Math.min(600, Math.floor(Number(ig!.timeoutSeconds))))
+      : 120,
+    maxConcurrent: Number.isFinite(ig?.maxConcurrent)
+      ? Math.max(1, Math.min(8, Math.floor(Number(ig!.maxConcurrent))))
+      : 2,
+    imageQuality: ig?.imageQuality === 'original' ? 'original' : 'standard',
+    defaultGroupDailyLimit: Number.isFinite(ig?.defaultGroupDailyLimit)
+      ? Math.max(0, Math.floor(Number(ig!.defaultGroupDailyLimit)))
+      : 5,
+    defaultDirectDailyLimit: Number.isFinite(ig?.defaultDirectDailyLimit)
+      ? Math.max(0, Math.floor(Number(ig!.defaultDirectDailyLimit)))
+      : 0,
+  };
+}
 
 export function resolveEffectiveWorkbenchSettings(settings: Settings): WorkbenchSettings {
   const wb = settings.workbench;
@@ -107,6 +136,10 @@ export class ConfigManager {
 
   getWorkbenchSettings(): WorkbenchSettings {
     return resolveEffectiveWorkbenchSettings(this.settings);
+  }
+
+  getImageGenSettings(): ImageGenSettings {
+    return resolveEffectiveImageGenSettings(this.settings);
   }
 
   getSettings(): Settings {
@@ -379,6 +412,14 @@ export class ConfigManager {
           );
         }
       }
+      if (chat.imageGenDailyLimit !== undefined) {
+        const n = chat.imageGenDailyLimit;
+        if (!Number.isFinite(n) || !Number.isInteger(n) || n < 0) {
+          throw new Error(
+            `watchChats[${chat.name || chat.chatId}].imageGenDailyLimit 必须是 >= 0 的整数`,
+          );
+        }
+      }
       if (chat.memberThresholds && typeof chat.memberThresholds === 'object') {
         const numericKeys = [
           'chimeInThreshold',
@@ -434,6 +475,28 @@ export class ConfigManager {
       const ttl = s.memory.secondaryTtlHours;
       if (ttl !== undefined && (!Number.isFinite(ttl) || ttl <= 0)) {
         throw new Error('settings.json 中的 memory.secondaryTtlHours 必须是大于 0 的数字');
+      }
+    }
+    if (s.imageGen) {
+      const ig = s.imageGen;
+      if (ig.detectThreshold !== undefined && (!Number.isFinite(ig.detectThreshold) || ig.detectThreshold < 0 || ig.detectThreshold > 1)) {
+        throw new Error('settings.json 中的 imageGen.detectThreshold 必须是 0~1 之间的数字');
+      }
+      if (
+        ig.defaultGroupDailyLimit !== undefined &&
+        (!Number.isFinite(ig.defaultGroupDailyLimit) ||
+          !Number.isInteger(ig.defaultGroupDailyLimit) ||
+          ig.defaultGroupDailyLimit < 0)
+      ) {
+        throw new Error('settings.json 中的 imageGen.defaultGroupDailyLimit 必须是 >= 0 的整数');
+      }
+      if (
+        ig.defaultDirectDailyLimit !== undefined &&
+        (!Number.isFinite(ig.defaultDirectDailyLimit) ||
+          !Number.isInteger(ig.defaultDirectDailyLimit) ||
+          ig.defaultDirectDailyLimit < 0)
+      ) {
+        throw new Error('settings.json 中的 imageGen.defaultDirectDailyLimit 必须是 >= 0 的整数');
       }
     }
     if (s.geminiLive) {

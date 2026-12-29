@@ -2052,12 +2052,24 @@ function renderSessions() {
     colMain.appendChild(metricStrip);
 
     // Meta line
+    const igCfg = currentSettings?.imageGen || {};
+    const igEnabledChat = igCfg.enabled !== false && cfg.imageGenEnabled !== false;
+    const igLimit = typeof cfg.imageGenDailyLimit === 'number'
+      ? cfg.imageGenDailyLimit
+      : (s.type === 'group' ? (igCfg.defaultGroupDailyLimit ?? 5) : (igCfg.defaultDirectDailyLimit ?? 0));
+    const igUsed = s.imageGenCountToday ?? 0;
     const metaLine = document.createElement('div');
     metaLine.className = 'meta-line';
     const m1 = document.createElement('span'); m1.textContent = `字符: ${fmtNum(s.charCount)}`;
     const m2 = document.createElement('span'); m2.textContent = `上次回复: ${fmtTime(s.lastReplyAt)}`;
     const m3 = document.createElement('span'); m3.textContent = `空闲换新: ${idleMin > 0 ? `${idleMin} 分钟 (占用 > ${idleMinPct}%)` : '关闭'}`;
-    metaLine.append(m1, m2, m3);
+    const m4 = document.createElement('span');
+    m4.textContent = !igEnabledChat
+      ? '生图: 已关闭'
+      : s.imageGenBusy
+        ? `生图中 (${igUsed}/${igLimit > 0 ? igLimit : '无限'})`
+        : `今日生图: ${igUsed}/${igLimit > 0 ? igLimit : '无限'}`;
+    metaLine.append(m1, m2, m3, m4);
     colMain.appendChild(metaLine);
 
     // Card actions
@@ -2091,6 +2103,24 @@ function renderSessions() {
       void window.rotateChat(encodeURIComponent(s.chatId));
     });
 
+    const btnResetIg = document.createElement('button');
+    btnResetIg.type = 'button';
+    btnResetIg.className = 'compact';
+    btnResetIg.textContent = '清零生图';
+    btnResetIg.disabled = !igEnabledChat && igUsed === 0;
+    btnResetIg.title = '清零该会话今日图片生成计数';
+    btnResetIg.addEventListener('click', async () => {
+      try {
+        const res = await fetch(`/api/chats/${encodeURIComponent(s.chatId)}/image-gen/reset`, { method: 'POST' });
+        const data = await res.json();
+        if (!data.ok) throw new Error(data.error || '清零失败');
+        if (data.snapshot) applySnapshot(data.snapshot);
+        toast('已清零该会话今日生图次数');
+      } catch (err) {
+        toast('清零生图次数失败: ' + (err.message || err));
+      }
+    });
+
     const btnRemove = document.createElement('button');
     btnRemove.type = 'button';
     btnRemove.className = 'danger compact';
@@ -2099,7 +2129,7 @@ function renderSessions() {
       void window.removeChat(encodeURIComponent(s.chatId), s.chatName || s.chatId);
     });
 
-    actionsRow.append(btnToggle, btnCompact, btnRotate, btnRemove);
+    actionsRow.append(btnToggle, btnCompact, btnRotate, btnResetIg, btnRemove);
     colMain.appendChild(actionsRow);
 
     // Manual send row
@@ -2556,6 +2586,8 @@ function syncDecisionFormFromSettings(settings) {
   document.getElementById('wx-account').value = wx.account || '';
   document.getElementById('wx-reconnect').value = String(wx.reconnectDelayMs ?? 3000);
   document.getElementById('wx-send-wait').value = String(wx.sendWaitSeconds ?? 30);
+  const wxAutoDaemonEl = document.getElementById('wx-auto-start-daemon');
+  if (wxAutoDaemonEl) wxAutoDaemonEl.checked = wx.autoStartDaemon === true;
 
   const wu = settings?.webUi || {};
   const au = wu.auth || {};
@@ -2581,6 +2613,26 @@ function syncDecisionFormFromSettings(settings) {
   document.getElementById('media-cache').value = String(m.maxCacheFiles ?? 100);
   const mRetEl = document.getElementById('media-retention-days');
   if (mRetEl) mRetEl.value = String(m.cacheRetentionDays ?? 14);
+
+  const ig = settings?.imageGen || {};
+  const igEn = document.getElementById('ig-enabled');
+  if (igEn) igEn.checked = ig.enabled !== false;
+  const igTh = document.getElementById('ig-detect-threshold');
+  if (igTh) igTh.value = String(ig.detectThreshold ?? 0.72);
+  const igModel = document.getElementById('ig-model-override');
+  if (igModel) igModel.value = ig.modelOverride || '';
+  const igEffort = document.getElementById('ig-effort-override');
+  if (igEffort) igEffort.value = ig.effortOverride || '';
+  const igTimeout = document.getElementById('ig-timeout-seconds');
+  if (igTimeout) igTimeout.value = String(ig.timeoutSeconds ?? 120);
+  const igMaxConc = document.getElementById('ig-max-concurrent');
+  if (igMaxConc) igMaxConc.value = String(ig.maxConcurrent ?? 2);
+  const igQual = document.getElementById('ig-quality');
+  if (igQual) igQual.value = ig.imageQuality === 'original' ? 'original' : 'standard';
+  const igGrpLim = document.getElementById('ig-default-group-limit');
+  if (igGrpLim) igGrpLim.value = String(ig.defaultGroupDailyLimit ?? 5);
+  const igDirLim = document.getElementById('ig-default-direct-limit');
+  if (igDirLim) igDirLim.value = String(ig.defaultDirectDailyLimit ?? 0);
 
   const ls = settings?.linkSafety || {};
   const lsEnabled = document.getElementById('link-safety-enabled');
@@ -2847,6 +2899,7 @@ window.saveVisualSettings = async function(successMsg) {
       account: document.getElementById('wx-account').value.trim(),
       reconnectDelayMs: numOr('wx-reconnect', 3000),
       sendWaitSeconds: numOr('wx-send-wait', 30),
+      autoStartDaemon: Boolean(document.getElementById('wx-auto-start-daemon')?.checked),
     };
 
     base.webUi = {
@@ -2902,6 +2955,22 @@ window.saveVisualSettings = async function(successMsg) {
         ttsStyle: (document.getElementById('vr-tts-style')?.value || '').trim(),
         maxChars: Number(document.getElementById('vr-max-chars')?.value) || 180,
         keepAliveMinutes: Number(document.getElementById('vr-keepalive')?.value) || 30,
+      };
+    }
+
+    const igEnEl = document.getElementById('ig-enabled');
+    if (igEnEl) {
+      base.imageGen = {
+        ...(base.imageGen || {}),
+        enabled: Boolean(igEnEl.checked),
+        detectThreshold: Math.max(0.05, Math.min(0.99, numOr('ig-detect-threshold', 0.72))),
+        modelOverride: (document.getElementById('ig-model-override')?.value || '').trim(),
+        effortOverride: (document.getElementById('ig-effort-override')?.value || '').trim(),
+        timeoutSeconds: Math.max(30, Math.min(600, Math.floor(numOr('ig-timeout-seconds', 120)))),
+        maxConcurrent: Math.max(1, Math.min(8, Math.floor(numOr('ig-max-concurrent', 2)))),
+        imageQuality: document.getElementById('ig-quality')?.value === 'original' ? 'original' : 'standard',
+        defaultGroupDailyLimit: Math.max(0, Math.floor(numOr('ig-default-group-limit', 5))),
+        defaultDirectDailyLimit: Math.max(0, Math.floor(numOr('ig-default-direct-limit', 0))),
       };
     }
 
@@ -3288,6 +3357,8 @@ function initThresholdDraftsFromSettings(settings) {
       periodicChimeInThreshold: c.periodicChimeInThreshold ?? '',
       idleResetMinutes: c.idleResetMinutes ?? '',
       idleResetMinInputTokens: c.idleResetMinInputTokens ?? '',
+      imageGenEnabled: typeof c.imageGenEnabled === 'boolean' ? String(c.imageGenEnabled) : '',
+      imageGenDailyLimit: c.imageGenDailyLimit ?? '',
     };
     const mt = c.memberThresholds && typeof c.memberThresholds === 'object' ? c.memberThresholds : {};
     memberThresholdDrafts[c.chatId] = JSON.parse(JSON.stringify(mt));
@@ -3316,6 +3387,7 @@ function applyThresholdDraftsToSettings(base) {
         'periodicChimeInThreshold',
         'idleResetMinutes',
         'idleResetMinInputTokens',
+        'imageGenDailyLimit',
       ];
       for (const k of keys) {
         const parsed = parseOptNum(cd[k]);
@@ -3328,9 +3400,15 @@ function applyThresholdDraftsToSettings(base) {
           if (k === 'emptyMentionContextMessages' && parsed < 0) {
             return `会话「${c.name || c.chatId}」的空@前文条数必须 >= 0`;
           }
-          c[k] = k === 'emptyMentionContextMessages' ? Math.floor(parsed) : parsed;
+          if (k === 'imageGenDailyLimit' && parsed < 0) {
+            return `会话「${c.name || c.chatId}」的每日生图上限必须 >= 0`;
+          }
+          c[k] = k === 'emptyMentionContextMessages' || k === 'imageGenDailyLimit' ? Math.floor(parsed) : parsed;
         }
       }
+      if (cd.imageGenEnabled === 'true') c.imageGenEnabled = true;
+      else if (cd.imageGenEnabled === 'false') c.imageGenEnabled = false;
+      else delete c.imageGenEnabled;
     }
     const md = memberThresholdDrafts[c.chatId];
     if (md && typeof md === 'object') {
@@ -3373,6 +3451,8 @@ const CHAT_TH_INPUT_MAP = [
   ['th-chat-pc-th', 'periodicChimeInThreshold'],
   ['th-chat-idle-min', 'idleResetMinutes'],
   ['th-chat-idle-tok', 'idleResetMinInputTokens'],
+  ['th-chat-image-gen-enabled', 'imageGenEnabled'],
+  ['th-chat-image-gen-limit', 'imageGenDailyLimit'],
 ];
 
 window.renderChatThresholdEditor = function() {
@@ -3407,12 +3487,16 @@ document.getElementById('th-chat-select')?.addEventListener('change', () => {
   window.renderChatThresholdEditor();
 });
 for (const [elId, field] of CHAT_TH_INPUT_MAP) {
-  document.getElementById(elId)?.addEventListener('input', (e) => {
+  const el = document.getElementById(elId);
+  if (!el) continue;
+  const handler = (e) => {
     const chatId = document.getElementById('th-chat-select')?.value;
     if (!chatId) return;
     if (!chatThresholdDrafts[chatId]) chatThresholdDrafts[chatId] = {};
     chatThresholdDrafts[chatId][field] = e.target.value;
-  });
+  };
+  el.addEventListener('input', handler);
+  if (el.tagName === 'SELECT') el.addEventListener('change', handler);
 }
 document.getElementById('btn-th-chat-clear')?.addEventListener('click', () => {
   const chatId = document.getElementById('th-chat-select')?.value;
@@ -6658,6 +6742,7 @@ function renderStatsCharts(data) {
   setKpi('stats-kpi-decision', s.decisionAvgMs !== null && s.decisionAvgMs !== undefined ? `${s.decisionAvgMs} ms` : '-');
   setKpi('stats-kpi-reply-count', String(s.replyCount || 0));
   setKpi('stats-kpi-total-calls', String(s.totalCalls || 0));
+  setKpi('stats-kpi-image-gen', String(snapshot?.botUsage?.imageGenCalls || 0));
 
   const sub = document.getElementById('stats-subtitle');
   if (sub) {

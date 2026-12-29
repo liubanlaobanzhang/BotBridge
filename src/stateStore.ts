@@ -48,6 +48,7 @@ function emptyUsage(): BotUsageStats {
     decisionInputTokens: 0,
     decisionTotalDurationMs: 0,
     decisionDurationCount: 0,
+    imageGenCalls: 0,
     totalReplyCount: 0,
     totalReplyDurationMs: 0,
     agyReplyCount: 0,
@@ -175,6 +176,7 @@ export class StateStore {
       decisionInputTokens: 0,
       decisionTotalDurationMs: 0,
       decisionDurationCount: 0,
+      imageGenCalls: 0,
     };
     if (persistOnReset) {
       this.saveState();
@@ -261,6 +263,70 @@ export class StateStore {
     this.botUsage.aiStudioInputTokens += inputTokens;
     this.botUsage.aiStudioOutputTokens += outputTokens;
     this.botUsage.aiStudioTotalTokens += totalTokens || inputTokens + outputTokens;
+    this.saveState();
+  }
+
+  recordImageGenCall(): void {
+    this.ensureTodayUsage(false);
+    this.botUsage.imageGenCalls = (this.botUsage.imageGenCalls ?? 0) + 1;
+    this.saveState();
+  }
+
+  getChatImageGenCountToday(chatId: string): number {
+    const session = this.sessions.get(chatId);
+    if (!session) return 0;
+    const today = todayDateKey();
+    if (session.imageGenDate !== today) {
+      session.imageGenDate = today;
+      session.imageGenCountToday = 0;
+      this.saveState();
+      return 0;
+    }
+    return Math.max(0, Math.floor(session.imageGenCountToday ?? 0));
+  }
+
+  reserveImageGenQuota(
+    chatId: string,
+    limit: number,
+    exempt: boolean,
+  ): { ok: boolean; used: number; limit: number; charged: boolean } {
+    const safeLimit = Math.max(0, Math.floor(Number.isFinite(limit) ? limit : 0));
+    const session = this.sessions.get(chatId);
+    if (!session) {
+      return { ok: true, used: 0, limit: safeLimit, charged: false };
+    }
+    const today = todayDateKey();
+    if (session.imageGenDate !== today) {
+      session.imageGenDate = today;
+      session.imageGenCountToday = 0;
+    }
+    const currentUsed = Math.max(0, Math.floor(session.imageGenCountToday ?? 0));
+    if (exempt) {
+      return { ok: true, used: currentUsed, limit: safeLimit, charged: false };
+    }
+    if (safeLimit > 0 && currentUsed >= safeLimit) {
+      return { ok: false, used: currentUsed, limit: safeLimit, charged: false };
+    }
+    session.imageGenCountToday = currentUsed + 1;
+    this.saveState();
+    return { ok: true, used: session.imageGenCountToday, limit: safeLimit, charged: true };
+  }
+
+  refundImageGenQuota(chatId: string, charged: boolean): void {
+    if (!charged) return;
+    const session = this.sessions.get(chatId);
+    if (!session) return;
+    const today = todayDateKey();
+    if (session.imageGenDate !== today) return;
+    session.imageGenCountToday = Math.max(0, Math.floor(session.imageGenCountToday ?? 0) - 1);
+    this.saveState();
+  }
+
+  resetChatImageGenQuota(chatId: string): void {
+    const session = this.sessions.get(chatId);
+    if (!session) return;
+    session.imageGenDate = todayDateKey();
+    session.imageGenCountToday = 0;
     this.saveState();
   }
 

@@ -9,6 +9,8 @@ export interface WxSettings {
   cursorFile: string;
   reconnectDelayMs: number;
   sendWaitSeconds: number;
+  /** 项目启动时是否自动调起本地 wx-cli 守护进程（默认 false） */
+  autoStartDaemon?: boolean;
 }
 
 export interface AgySettings {
@@ -71,6 +73,10 @@ export interface WatchChatConfig {
   stickersEnabled?: boolean;
   /** 是否允许在该会话回复语音条（默认跟随全局 voiceReply.enabled） */
   voiceReplyEnabled?: boolean;
+  /** 是否允许在该会话生成图片（默认跟随全局 imageGen.enabled） */
+  imageGenEnabled?: boolean;
+  /** 该会话每日生图上限（0=无限，留空跟随全局默认） */
+  imageGenDailyLimit?: number;
   memberThresholds?: Record<string, MemberThresholdOverride>;
 }
 
@@ -674,6 +680,20 @@ export interface VoiceReplySettings {
   keepAliveMinutes: number;
 }
 
+export type ImageGenQuality = 'standard' | 'original';
+
+export interface ImageGenSettings {
+  enabled: boolean;
+  detectThreshold: number;
+  modelOverride?: string;
+  effortOverride?: EffortLevel | '';
+  timeoutSeconds: number;
+  maxConcurrent: number;
+  imageQuality: ImageGenQuality;
+  defaultGroupDailyLimit: number;
+  defaultDirectDailyLimit: number;
+}
+
 export interface Settings {
   wx: WxSettings;
   agy: AgySettings;
@@ -683,6 +703,7 @@ export interface Settings {
   media?: MediaSettings;
   stickers?: StickerSettings;
   voiceReply?: VoiceReplySettings;
+  imageGen?: ImageGenSettings;
   linkSafety?: LinkSafetySettings;
   decision?: DecisionSettings;
   dshFallback?: DshFallbackSettings;
@@ -840,6 +861,7 @@ export interface BotUsageStats {
   decisionInputTokens: number;
   decisionTotalDurationMs?: number;
   decisionDurationCount?: number;
+  imageGenCalls?: number;
   totalReplyCount?: number;
   totalReplyDurationMs?: number;
   agyReplyCount?: number;
@@ -903,6 +925,9 @@ export interface ChatSessionState {
   lastSummaryAt: number | null;
   activeUntil: number | null;
   chimeInCount: number;
+  imageGenCountToday?: number;
+  imageGenDate?: string;
+  imageGenBusy?: boolean;
   pendingShiftNotice?: string | null;
   busy: boolean;
 }
@@ -917,6 +942,19 @@ export interface LogEntry {
   chatName?: string;
   summary: string;
   detail?: unknown;
+}
+
+export interface WxUpdateStatus {
+  repo: string;
+  currentVersion: string | null;
+  latestTag: string | null;
+  latestVersion: string | null;
+  publishedAt: string | null;
+  releaseUrl: string;
+  hasUpdate: boolean;
+  lastCheckedAt: number | null;
+  lastError: string | null;
+  lastNotifiedTag: string | null;
 }
 
 export interface BotSnapshot {
@@ -949,4 +987,5 @@ export interface BotSnapshot {
   botUsage: BotUsageStats;
   securityAlerts: SecurityAlert[];
   workbench?: WorkbenchSnapshot;
+  wxUpdate?: WxUpdateStatus;
 }

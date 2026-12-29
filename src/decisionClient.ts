@@ -18,6 +18,7 @@ export interface DecisionEvalRequest {
   askSecondaryTtl?: boolean;
   askWorkbench?: boolean;
   askWorkbenchNetwork?: boolean;
+  askImageGen?: boolean;
   timeoutMs?: number;
   overrideApiKey?: string;
   overrideProxyUrl?: string;
@@ -29,6 +30,7 @@ export interface DecisionEvalRequest {
   overrideSecondaryMaxTtlHours?: number;
   overrideWorkbenchThreshold?: number;
   overrideWorkbenchNetworkThreshold?: number;
+  overrideImageGenThreshold?: number;
   disableLongTermMemory?: boolean;
   disableRetries?: boolean;
 }
@@ -50,6 +52,8 @@ export interface DecisionEvalResult {
   workbenchProb?: number;
   workbenchNeedNetwork?: boolean;
   workbenchNetworkProb?: number;
+  needImageGen?: boolean;
+  imageGenProb?: number;
   durationMs: number;
   inputTokens?: number;
 }
@@ -193,6 +197,11 @@ export class GeminiDecisionClient {
       0,
       Math.min(1, Number(req.overrideWorkbenchNetworkThreshold ?? wbCfg.networkRecommendThreshold ?? 0.6)),
     );
+    const igCfg = this.config.getImageGenSettings();
+    const imageGenThreshold = Math.max(
+      0,
+      Math.min(1, Number(req.overrideImageGenThreshold ?? igCfg.detectThreshold ?? 0.72)),
+    );
     const timeoutMs = req.timeoutMs ?? 12000;
 
     const ai = this.getAiClient(apiKey);
@@ -316,6 +325,20 @@ export class GeminiDecisionClient {
       };
     }
 
+    if (req.askImageGen) {
+      questions.need_image_gen = {
+        type: 'noul',
+        instructions:
+          '判断用户当前消息是否明确希望机器人「绘制、生成、创作一张新图片，或基于聊天中的已有图片进行风格改图/修图/加元素」。',
+        criteria: {
+          true_description:
+            '明确要求画图、生图、绘制插画/头像/海报/表情/配图/示意图，或基于本轮/引用图片要求改风格、P 图、换背景、加元素、重绘。',
+          false_description:
+            '普通闲聊、单纯发图让猫猫看图评论/识图/OCR/解释图片内容、要求搜网图或发已有表情包、或者仅讨论画画话题但并未让猫猫真的出图。',
+        },
+      };
+    }
+
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
 
@@ -414,6 +437,12 @@ export class GeminiDecisionClient {
     if (wbNetAns && wbNetAns.type === 'noul') {
       result.workbenchNetworkProb = wbNetAns.noul;
       result.workbenchNeedNetwork = wbNetAns.noul >= workbenchNetworkThreshold;
+    }
+
+    const igAns = response.answers?.need_image_gen;
+    if (igAns && igAns.type === 'noul') {
+      result.imageGenProb = igAns.noul;
+      result.needImageGen = igAns.noul >= imageGenThreshold;
     }
 
     return result;
