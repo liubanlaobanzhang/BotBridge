@@ -26,7 +26,7 @@ import { createRequire } from 'node:module';
 import { execFileSync, spawn } from 'node:child_process';
 import { StringDecoder } from 'node:string_decoder';
 
-const VERSION = '1.0.0';
+const VERSION = '1.0.1';
 const SELF_PATH = fileURLToPath(import.meta.url);
 const NAS_WORKSPACE = '/run/csi/mount-root/nas/4079184d856ecc166ed19d4887083405/workspaces/default';
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -473,8 +473,11 @@ class FileTail {
     const readAt = this.lastPollReadAt || Date.now();
     const m = LINE_RE.exec(line);
     if (!m) {
-      const msg = clip(redact(line), 700);
+      // [MESSAGE] 的长回复/multiline 正文会以无时间戳续行出现，严禁落盘
+      if (this.lastLevel === 'MESSAGE') return;
+      const msg = clip(redact(line), 500);
       if (!msg.trim()) return;
+      if (/\[MESSAGE\]/.test(msg)) return;
       this.ctx.emit({
         kind: 'cont',
         src: this.src,
@@ -554,7 +557,7 @@ class FileTail {
   }
 }
 
-const INFO_KEEP_RE = /(记忆|Wiki|向量|embedding|Embedding|Dreaming|梦境|巩固|巡检|槽位|预热|重启|启动|就绪|停止|快反|降级|失败|超时|归档|索引|迁移|备份|恢复|替班|登录|鉴权|额度|轮询|错误|异常|WARN|ERROR)/;
+    const INFO_KEEP_RE = /(记忆|Wiki|向量|embedding|Embedding|Dreaming|梦境|巩固|巡检|槽位|预热|重启|启动|就绪|停止|快反|降级|失败|超时|归档|索引|迁移|备份|恢复|替班|登录|鉴权|额度|轮询|错误|异常|WARN|ERROR|热重载|配置|退出信号|优雅关闭|监听流|已连接|暂停)/;
 
 // ---------------------------------------------------------------------------
 // 采集上下文
