@@ -707,6 +707,8 @@ export interface UsageMonitorSettings {
   timeoutMs: number;
   cacheTtlSeconds: number;
   autoIncludeSandboxRoots: boolean;
+  /** 仅统计机器人相关请求（默认 true）：CLI 模式自动注入 4 环境变量硬隔离，Standalone 混流时过滤并提醒 */
+  botOnly: boolean;
 }
 
 export interface UsageMonitorSummary {
@@ -791,6 +793,10 @@ export interface UsageMonitorReport {
     fallbackNote?: string | null;
     detectedCliScript?: string | null;
     recommendedExtraScanDirsJson: string;
+    botOnly: boolean;
+    filteredNonBotSessions: number;
+    mixedTrafficWarning?: string | null;
+    recommendedIsolatedEnvText: string;
   };
 }
 
@@ -805,6 +811,10 @@ export interface UsageMonitorTestResult {
   fallbackNote?: string | null;
   detectedCliScript?: string | null;
   recommendedExtraScanDirsJson: string;
+  botOnly: boolean;
+  filteredNonBotSessions: number;
+  mixedTrafficWarning?: string | null;
+  recommendedIsolatedEnvText: string;
 }
 
 export interface Settings {
@@ -988,6 +998,13 @@ export interface BotUsageStats {
   recentAgyReplyDurationsMs?: number[];
   recentAiStudioReplyDurationsMs?: number[];
   recentDshReplyDurationsMs?: number[];
+  latestOutputTps?: number | null;
+  latestOutputTpsBackend?: BackendKind | null;
+  latestOutputTpsAt?: number | null;
+  recentOutputTps?: number[];
+  recentAgyOutputTps?: number[];
+  recentAiStudioOutputTps?: number[];
+  recentDshOutputTps?: number[];
 }
 
 export type SecurityAlertKind =

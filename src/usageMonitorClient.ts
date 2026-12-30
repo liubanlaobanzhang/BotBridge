@@ -98,6 +98,52 @@ export function buildSandboxExtraScanDirs(rootDir: string): string[] {
 }
 
 /**
+ * 构造 antigravity-usage-monitor 专属硬隔离环境变量（4 变量组合彻底屏蔽宿主个人账本与客户端目录）。
+ */
+export function buildBotOnlyMonitorEnv(rootDir: string): Record<string, string> {
+  const base = path.join(rootDir, 'data', 'usage-monitor');
+  return {
+    ANTIGRAVITY_GEMINI_DIR: path.join(base, 'empty-gemini'),
+    USAGE_MONITOR_DATA_DIR: path.join(base, 'data'),
+    USAGE_MONITOR_DISABLE_ORCA_SCAN: '1',
+    USAGE_MONITOR_EXTRA_SCAN_DIRS: JSON.stringify(buildSandboxExtraScanDirs(rootDir)),
+  };
+}
+
+/**
+ * 格式化 POSIX shell / supervisord 可直接复用的隔离环境变量文本。
+ */
+export function formatIsolatedStandaloneEnvText(rootDir: string): string {
+  const envMap = buildBotOnlyMonitorEnv(rootDir);
+  return Object.entries(envMap)
+    .map(([k, v]) => `${k}='${v.replace(/'/g, `'\\''`)}'`)
+    .join('\n');
+}
+
+const BOT_SANDBOX_PATH_RE = /\/sandboxes\/(?:chat|workbench|homes|fast|\.generate_image)(?:\/|$)/i;
+
+/**
+ * 判断某条 monitor 会话是否归属于本机器人。
+ */
+export function isBotOwnedSession(
+  rawSession: Record<string, unknown>,
+  attr: ChatAttribution | null,
+  rootDir?: string,
+): boolean {
+  if (attr) return true;
+  const wsPath = String(rawSession.workspacePath || '').replace(/\\/g, '/');
+  const wsName = String(rawSession.workspaceName || '').replace(/\\/g, '/');
+  if (rootDir && rootDir.trim()) {
+    const normRoot = path.resolve(rootDir).replace(/\\/g, '/').replace(/\/+$/, '');
+    const sandboxPrefix = `${normRoot}/sandboxes/`;
+    if (wsPath.toLowerCase().startsWith(sandboxPrefix.toLowerCase())) {
+      return true;
+    }
+  }
+  return BOT_SANDBOX_PATH_RE.test(wsPath) || BOT_SANDBOX_PATH_RE.test(wsName);
+}
+
+/**
  * 解析 antigravity-usage-monitor 的 cli-usage.mjs 脚本路径（只读文件校验）。
  */
 export function resolveCliUsageScriptPath(pluginDir?: string): string | null {
@@ -355,7 +401,14 @@ export function normalizeStandaloneTelemetryPayload(
   raw: unknown,
   range: UsageMonitorRange,
   chatMap?: ConversationChatMap,
-  meta?: { detectedCliScript?: string | null; recommendedExtraScanDirsJson?: string; mode?: 'auto' | 'standalone' | 'cli' },
+  meta?: {
+    detectedCliScript?: string | null;
+    recommendedExtraScanDirsJson?: string;
+    recommendedIsolatedEnvText?: string;
+    mode?: 'auto' | 'standalone' | 'cli';
+    botOnly?: boolean;
+    rootDir?: string;
+  },
 ): UsageMonitorReport {
   const root = asObj(raw);
   const consumption = asObj(root.consumption);
@@ -407,14 +460,32 @@ export function normalizeStandaloneTelemetryPayload(
     };
   });
 
+  const botOnly = meta?.botOnly !== false;
   const rawSessions =
     asArr(consumption.topConversations).length > 0
       ? asArr(consumption.topConversations)
       : asArr(root.conversations);
-  const sessions = rawSessions
-    .map((item) => normalizeSessionItem(item, chatMap))
-    .filter((x): x is UsageMonitorSessionItem => Boolean(x))
-    .slice(0, 20);
+  let filteredNonBotSessions = 0;
+  const sessions: UsageMonitorSessionItem[] = [];
+  for (const rawItem of rawSessions) {
+    const rawObj = asObj(rawItem);
+    const norm = normalizeSessionItem(rawItem, chatMap);
+    if (!norm) continue;
+    const attr = norm.wechatChatId
+      ? { chatId: norm.wechatChatId, chatName: norm.wechatChatName || '', chatType: norm.wechatChatType || 'group', isWorkbench: norm.isWorkbench }
+      : null;
+    if (botOnly && !isBotOwnedSession(rawObj, attr, meta?.rootDir)) {
+      filteredNonBotSessions += 1;
+      continue;
+    }
+    sessions.push(norm);
+    if (sessions.length >= 20) break;
+  }
+
+  const mixedTrafficWarning =
+    botOnly && filteredNonBotSessions > 0
+      ? `检测到 Standalone 返回了 ${filteredNonBotSessions} 条非机器人会话（已在会话榜过滤，但总览 KPI / 趋势 / 模型汇总仍可能含非机器人流量）。建议按隔离环境变量单独启动 standalone.mjs，或切换为 cli 模式实现全口径纯净统计。`
+      : null;
 
   return {
     enabled: true,
@@ -449,6 +520,10 @@ export function normalizeStandaloneTelemetryPayload(
       fallbackNote: null,
       detectedCliScript: meta?.detectedCliScript ?? null,
       recommendedExtraScanDirsJson: meta?.recommendedExtraScanDirsJson || '[]',
+      botOnly,
+      filteredNonBotSessions,
+      mixedTrafficWarning,
+      recommendedIsolatedEnvText: meta?.recommendedIsolatedEnvText || '',
     },
   };
 }
@@ -460,7 +535,14 @@ export function normalizeCliUsageReportPayload(
   raw: unknown,
   range: UsageMonitorRange,
   chatMap?: ConversationChatMap,
-  meta?: { detectedCliScript?: string | null; recommendedExtraScanDirsJson?: string; mode?: 'auto' | 'standalone' | 'cli' },
+  meta?: {
+    detectedCliScript?: string | null;
+    recommendedExtraScanDirsJson?: string;
+    recommendedIsolatedEnvText?: string;
+    mode?: 'auto' | 'standalone' | 'cli';
+    botOnly?: boolean;
+    rootDir?: string;
+  },
 ): UsageMonitorReport {
   const root = asObj(raw);
   const windows = asObj(root.windows);
@@ -505,10 +587,23 @@ export function normalizeCliUsageReportPayload(
     };
   });
 
-  const sessions = asArr(root.history)
-    .map((item) => normalizeSessionItem(item, chatMap))
-    .filter((x): x is UsageMonitorSessionItem => Boolean(x))
-    .slice(0, 20);
+  const botOnly = meta?.botOnly !== false;
+  let filteredNonBotSessions = 0;
+  const sessions: UsageMonitorSessionItem[] = [];
+  for (const rawItem of asArr(root.history)) {
+    const rawObj = asObj(rawItem);
+    const norm = normalizeSessionItem(rawItem, chatMap);
+    if (!norm) continue;
+    const attr = norm.wechatChatId
+      ? { chatId: norm.wechatChatId, chatName: norm.wechatChatName || '', chatType: norm.wechatChatType || 'group', isWorkbench: norm.isWorkbench }
+      : null;
+    if (botOnly && !isBotOwnedSession(rawObj, attr, meta?.rootDir)) {
+      filteredNonBotSessions += 1;
+      continue;
+    }
+    sessions.push(norm);
+    if (sessions.length >= 20) break;
+  }
 
   return {
     enabled: true,
@@ -543,6 +638,10 @@ export function normalizeCliUsageReportPayload(
       fallbackNote: null,
       detectedCliScript: meta?.detectedCliScript ?? null,
       recommendedExtraScanDirsJson: meta?.recommendedExtraScanDirsJson || '[]',
+      botOnly,
+      filteredNonBotSessions,
+      mixedTrafficWarning: null,
+      recommendedIsolatedEnvText: meta?.recommendedIsolatedEnvText || '',
     },
   };
 }
@@ -581,11 +680,16 @@ export class UsageMonitorClient {
     return JSON.stringify(buildSandboxExtraScanDirs(this.config.rootDir));
   }
 
+  getRecommendedIsolatedEnvText(): string {
+    return formatIsolatedStandaloneEnvText(this.config.rootDir);
+  }
+
   private async fetchFromStandalone(
     standaloneUrl: string,
     token: string | undefined,
     range: UsageMonitorRange,
     timeoutMs: number,
+    botOnly: boolean,
     chatMap?: ConversationChatMap,
     detectedCliScript?: string | null,
     mode: 'auto' | 'standalone' | 'cli' = 'auto',
@@ -611,7 +715,10 @@ export class UsageMonitorClient {
     return normalizeStandaloneTelemetryPayload(payload, range, chatMap, {
       detectedCliScript,
       recommendedExtraScanDirsJson: this.getRecommendedExtraScanDirsJson(),
+      recommendedIsolatedEnvText: this.getRecommendedIsolatedEnvText(),
       mode,
+      botOnly,
+      rootDir: this.config.rootDir,
     });
   }
 
@@ -620,12 +727,23 @@ export class UsageMonitorClient {
     range: UsageMonitorRange,
     timeoutMs: number,
     autoIncludeSandboxRoots: boolean,
+    botOnly: boolean,
     chatMap?: ConversationChatMap,
     mode: 'auto' | 'standalone' | 'cli' = 'auto',
   ): Promise<UsageMonitorReport> {
     const extraScanJson = this.getRecommendedExtraScanDirsJson();
     const env: NodeJS.ProcessEnv = { ...process.env };
-    if (autoIncludeSandboxRoots) {
+    if (botOnly) {
+      const isoEnv = buildBotOnlyMonitorEnv(this.config.rootDir);
+      fs.mkdirSync(isoEnv.ANTIGRAVITY_GEMINI_DIR, { recursive: true });
+      fs.mkdirSync(isoEnv.USAGE_MONITOR_DATA_DIR, { recursive: true });
+      env.ANTIGRAVITY_GEMINI_DIR = isoEnv.ANTIGRAVITY_GEMINI_DIR;
+      env.USAGE_MONITOR_DATA_DIR = isoEnv.USAGE_MONITOR_DATA_DIR;
+      env.USAGE_MONITOR_DISABLE_ORCA_SCAN = isoEnv.USAGE_MONITOR_DISABLE_ORCA_SCAN;
+      if (autoIncludeSandboxRoots) {
+        env.USAGE_MONITOR_EXTRA_SCAN_DIRS = isoEnv.USAGE_MONITOR_EXTRA_SCAN_DIRS;
+      }
+    } else if (autoIncludeSandboxRoots) {
       env.USAGE_MONITOR_EXTRA_SCAN_DIRS = extraScanJson;
     }
     const args = [scriptPath, 'overview', '--json', '--range', range, '--limit', '20'];
@@ -642,7 +760,10 @@ export class UsageMonitorClient {
     return normalizeCliUsageReportPayload(payload, range, chatMap, {
       detectedCliScript: scriptPath,
       recommendedExtraScanDirsJson: extraScanJson,
+      recommendedIsolatedEnvText: this.getRecommendedIsolatedEnvText(),
       mode,
+      botOnly,
+      rootDir: this.config.rootDir,
     });
   }
 
@@ -650,6 +771,7 @@ export class UsageMonitorClient {
     enabled: boolean,
     mode: 'auto' | 'standalone' | 'cli',
     range: UsageMonitorRange,
+    botOnly: boolean,
     error: string | null,
     detectedCliScript: string | null,
     fallbackNote?: string | null,
@@ -672,6 +794,10 @@ export class UsageMonitorClient {
         fallbackNote: fallbackNote ?? null,
         detectedCliScript,
         recommendedExtraScanDirsJson: this.getRecommendedExtraScanDirsJson(),
+        botOnly,
+        filteredNonBotSessions: 0,
+        mixedTrafficWarning: null,
+        recommendedIsolatedEnvText: this.getRecommendedIsolatedEnvText(),
       },
     };
   }
@@ -683,10 +809,11 @@ export class UsageMonitorClient {
   ): Promise<UsageMonitorReport> {
     const range = normalizeMonitorRange(rawRange);
     const cfg = this.config.getUsageMonitorSettings();
+    const botOnly = cfg.botOnly !== false;
     const detectedCliScript = resolveCliUsageScriptPath(cfg.pluginDir);
 
     if (!cfg.enabled) {
-      return this.buildUnavailableReport(false, cfg.mode, range, null, detectedCliScript);
+      return this.buildUnavailableReport(false, cfg.mode, range, botOnly, null, detectedCliScript);
     }
 
     const now = Date.now();
@@ -713,6 +840,7 @@ export class UsageMonitorClient {
             token,
             range,
             cfg.timeoutMs,
+            botOnly,
             chatMap,
             detectedCliScript,
             cfg.mode,
@@ -722,7 +850,7 @@ export class UsageMonitorClient {
         } catch (err) {
           standaloneErr = err instanceof Error ? err.message : String(err);
           if (cfg.mode === 'standalone') {
-            return this.buildUnavailableReport(true, cfg.mode, range, standaloneErr, detectedCliScript);
+            return this.buildUnavailableReport(true, cfg.mode, range, botOnly, standaloneErr, detectedCliScript);
           }
         }
       }
@@ -734,6 +862,7 @@ export class UsageMonitorClient {
             true,
             cfg.mode,
             range,
+            botOnly,
             standaloneErr ? `${standaloneErr}；已尝试回退 CLI 但${msg}` : msg,
             null,
             standaloneErr ? `Standalone 不可用，已尝试回退 CLI: ${standaloneErr}` : null,
@@ -745,6 +874,7 @@ export class UsageMonitorClient {
             range,
             cfg.timeoutMs,
             cfg.autoIncludeSandboxRoots,
+            botOnly,
             chatMap,
             cfg.mode,
           );
@@ -759,6 +889,7 @@ export class UsageMonitorClient {
             true,
             cfg.mode,
             range,
+            botOnly,
             standaloneErr ? `Standalone: ${standaloneErr} | CLI: ${cliErr}` : cliErr,
             detectedCliScript,
             standaloneErr ? `Standalone 不可用，回退 CLI 失败` : null,
@@ -766,7 +897,7 @@ export class UsageMonitorClient {
         }
       }
 
-      return this.buildUnavailableReport(true, cfg.mode, range, '未知的采集模式', detectedCliScript);
+      return this.buildUnavailableReport(true, cfg.mode, range, botOnly, '未知的采集模式', detectedCliScript);
     })();
 
     this.inFlight.set(range, task);
@@ -785,8 +916,10 @@ export class UsageMonitorClient {
   async testConnection(chatMap?: ConversationChatMap): Promise<UsageMonitorTestResult> {
     const start = Date.now();
     const cfg = this.config.getUsageMonitorSettings();
+    const botOnly = cfg.botOnly !== false;
     const detectedCliScript = resolveCliUsageScriptPath(cfg.pluginDir);
     const recommendedExtraScanDirsJson = this.getRecommendedExtraScanDirsJson();
+    const recommendedIsolatedEnvText = this.getRecommendedIsolatedEnvText();
     const token = this.config.getEffectiveSecrets().usageMonitorToken;
 
     let standaloneErr: string | null = null;
@@ -797,6 +930,7 @@ export class UsageMonitorClient {
           token,
           '7d',
           cfg.timeoutMs,
+          botOnly,
           chatMap,
           detectedCliScript,
           cfg.mode,
@@ -812,6 +946,10 @@ export class UsageMonitorClient {
           fallbackNote: null,
           detectedCliScript,
           recommendedExtraScanDirsJson,
+          botOnly,
+          filteredNonBotSessions: report.diagnostics.filteredNonBotSessions,
+          mixedTrafficWarning: report.diagnostics.mixedTrafficWarning ?? null,
+          recommendedIsolatedEnvText,
         };
       } catch (err) {
         standaloneErr = err instanceof Error ? err.message : String(err);
@@ -827,6 +965,10 @@ export class UsageMonitorClient {
             fallbackNote: null,
             detectedCliScript,
             recommendedExtraScanDirsJson,
+            botOnly,
+            filteredNonBotSessions: 0,
+            mixedTrafficWarning: null,
+            recommendedIsolatedEnvText,
           };
         }
       }
@@ -846,6 +988,10 @@ export class UsageMonitorClient {
         fallbackNote: standaloneErr ? `Standalone 不可用: ${standaloneErr}` : null,
         detectedCliScript: null,
         recommendedExtraScanDirsJson,
+        botOnly,
+        filteredNonBotSessions: 0,
+        mixedTrafficWarning: null,
+        recommendedIsolatedEnvText,
       };
     }
 
@@ -855,6 +1001,7 @@ export class UsageMonitorClient {
         '7d',
         cfg.timeoutMs,
         cfg.autoIncludeSandboxRoots,
+        botOnly,
         chatMap,
         cfg.mode,
       );
@@ -869,6 +1016,10 @@ export class UsageMonitorClient {
         fallbackNote: standaloneErr ? `Standalone 不可用，已自动回退 CLI (${standaloneErr})` : null,
         detectedCliScript,
         recommendedExtraScanDirsJson,
+        botOnly,
+        filteredNonBotSessions: report.diagnostics.filteredNonBotSessions,
+        mixedTrafficWarning: report.diagnostics.mixedTrafficWarning ?? null,
+        recommendedIsolatedEnvText,
       };
     } catch (err) {
       const cliErr = err instanceof Error ? err.message : String(err);
@@ -883,6 +1034,10 @@ export class UsageMonitorClient {
         fallbackNote: standaloneErr ? 'Standalone 不可用，回退 CLI 也失败' : null,
         detectedCliScript,
         recommendedExtraScanDirsJson,
+        botOnly,
+        filteredNonBotSessions: 0,
+        mixedTrafficWarning: null,
+        recommendedIsolatedEnvText,
       };
     }
   }

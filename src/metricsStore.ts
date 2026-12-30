@@ -20,6 +20,14 @@ export interface MetricsBucket {
   decisionCalls: number;
   decisionDurationCount: number;
   decisionDurationMs: number;
+  outputTokens?: number;
+  outputDurationMs?: number;
+  agyOutputTokens?: number;
+  agyOutputDurationMs?: number;
+  aiStudioOutputTokens?: number;
+  aiStudioOutputDurationMs?: number;
+  dshOutputTokens?: number;
+  dshOutputDurationMs?: number;
 }
 
 export interface MetricsPoint {
@@ -28,6 +36,10 @@ export interface MetricsPoint {
   agyAvgReplySec: number | null;
   aiStudioAvgReplySec: number | null;
   dshAvgReplySec: number | null;
+  avgOutputTps: number | null;
+  agyAvgOutputTps: number | null;
+  aiStudioAvgOutputTps: number | null;
+  dshAvgOutputTps: number | null;
   decisionAvgMs: number | null;
   replyCount: number;
   agyCalls: number;
@@ -42,6 +54,10 @@ export interface MetricsSummary {
   agyAvgReplySec: number | null;
   aiStudioAvgReplySec: number | null;
   dshAvgReplySec: number | null;
+  avgOutputTps: number | null;
+  agyAvgOutputTps: number | null;
+  aiStudioAvgOutputTps: number | null;
+  dshAvgOutputTps: number | null;
   decisionAvgMs: number | null;
   replyCount: number;
   decisionCalls: number;
@@ -79,6 +95,14 @@ function emptyBucket(ts: number): MetricsBucket {
     decisionCalls: 0,
     decisionDurationCount: 0,
     decisionDurationMs: 0,
+    outputTokens: 0,
+    outputDurationMs: 0,
+    agyOutputTokens: 0,
+    agyOutputDurationMs: 0,
+    aiStudioOutputTokens: 0,
+    aiStudioOutputDurationMs: 0,
+    dshOutputTokens: 0,
+    dshOutputDurationMs: 0,
   };
 }
 
@@ -90,6 +114,15 @@ function roundAvgSec(totalMs: number, count: number): number | null {
 function roundAvgMs(totalMs: number, count: number): number | null {
   if (!count || count <= 0 || !Number.isFinite(totalMs)) return null;
   return Math.round(totalMs / count);
+}
+
+function roundTps(tokens: number, durationMs: number): number | null {
+  if (!Number.isFinite(tokens) || tokens <= 0 || !Number.isFinite(durationMs) || durationMs < 50) {
+    return null;
+  }
+  const tps = Number((tokens / (durationMs / 1000)).toFixed(1));
+  if (!Number.isFinite(tps) || tps <= 0 || tps > 2000) return null;
+  return tps;
 }
 
 export class MetricsStore {
@@ -210,6 +243,31 @@ export class MetricsStore {
     this.scheduleSave();
   }
 
+  recordOutputSpeed(
+    backend: BackendKind,
+    outputTokens: number,
+    durationMs: number,
+    now = Date.now(),
+  ): void {
+    if (!roundTps(outputTokens, durationMs)) return;
+    const tok = Math.round(outputTokens);
+    const ms = Math.round(durationMs);
+    const b = this.getOrCreateBucket(now);
+    b.outputTokens = (b.outputTokens ?? 0) + tok;
+    b.outputDurationMs = (b.outputDurationMs ?? 0) + ms;
+    if (backend === 'agy') {
+      b.agyOutputTokens = (b.agyOutputTokens ?? 0) + tok;
+      b.agyOutputDurationMs = (b.agyOutputDurationMs ?? 0) + ms;
+    } else if (backend === 'aistudio') {
+      b.aiStudioOutputTokens = (b.aiStudioOutputTokens ?? 0) + tok;
+      b.aiStudioOutputDurationMs = (b.aiStudioOutputDurationMs ?? 0) + ms;
+    } else if (backend === 'dsh') {
+      b.dshOutputTokens = (b.dshOutputTokens ?? 0) + tok;
+      b.dshOutputDurationMs = (b.dshOutputDurationMs ?? 0) + ms;
+    }
+    this.scheduleSave();
+  }
+
   getTimeSeries(range: MetricsRange = '4h', now = Date.now()): MetricsTimeSeriesResult {
     const spec: Record<MetricsRange, { stepBuckets: number; pointCount: number }> = {
       '4h': { stepBuckets: 1, pointCount: 48 },   // 5 分钟 × 48 = 4h
@@ -244,6 +302,14 @@ export class MetricsStore {
         agg.decisionCalls += b.decisionCalls;
         agg.decisionDurationCount += b.decisionDurationCount;
         agg.decisionDurationMs += b.decisionDurationMs;
+        agg.outputTokens = (agg.outputTokens ?? 0) + (b.outputTokens ?? 0);
+        agg.outputDurationMs = (agg.outputDurationMs ?? 0) + (b.outputDurationMs ?? 0);
+        agg.agyOutputTokens = (agg.agyOutputTokens ?? 0) + (b.agyOutputTokens ?? 0);
+        agg.agyOutputDurationMs = (agg.agyOutputDurationMs ?? 0) + (b.agyOutputDurationMs ?? 0);
+        agg.aiStudioOutputTokens = (agg.aiStudioOutputTokens ?? 0) + (b.aiStudioOutputTokens ?? 0);
+        agg.aiStudioOutputDurationMs = (agg.aiStudioOutputDurationMs ?? 0) + (b.aiStudioOutputDurationMs ?? 0);
+        agg.dshOutputTokens = (agg.dshOutputTokens ?? 0) + (b.dshOutputTokens ?? 0);
+        agg.dshOutputDurationMs = (agg.dshOutputDurationMs ?? 0) + (b.dshOutputDurationMs ?? 0);
       }
 
       totals.replyCount += agg.replyCount;
@@ -260,6 +326,14 @@ export class MetricsStore {
       totals.decisionCalls += agg.decisionCalls;
       totals.decisionDurationCount += agg.decisionDurationCount;
       totals.decisionDurationMs += agg.decisionDurationMs;
+      totals.outputTokens = (totals.outputTokens ?? 0) + (agg.outputTokens ?? 0);
+      totals.outputDurationMs = (totals.outputDurationMs ?? 0) + (agg.outputDurationMs ?? 0);
+      totals.agyOutputTokens = (totals.agyOutputTokens ?? 0) + (agg.agyOutputTokens ?? 0);
+      totals.agyOutputDurationMs = (totals.agyOutputDurationMs ?? 0) + (agg.agyOutputDurationMs ?? 0);
+      totals.aiStudioOutputTokens = (totals.aiStudioOutputTokens ?? 0) + (agg.aiStudioOutputTokens ?? 0);
+      totals.aiStudioOutputDurationMs = (totals.aiStudioOutputDurationMs ?? 0) + (agg.aiStudioOutputDurationMs ?? 0);
+      totals.dshOutputTokens = (totals.dshOutputTokens ?? 0) + (agg.dshOutputTokens ?? 0);
+      totals.dshOutputDurationMs = (totals.dshOutputDurationMs ?? 0) + (agg.dshOutputDurationMs ?? 0);
 
       points.push({
         ts: slotStart,
@@ -267,6 +341,10 @@ export class MetricsStore {
         agyAvgReplySec: roundAvgSec(agg.agyReplyDurationMs, agg.agyReplyCount),
         aiStudioAvgReplySec: roundAvgSec(agg.aiStudioReplyDurationMs, agg.aiStudioReplyCount),
         dshAvgReplySec: roundAvgSec(agg.dshReplyDurationMs, agg.dshReplyCount),
+        avgOutputTps: roundTps(agg.outputTokens ?? 0, agg.outputDurationMs ?? 0),
+        agyAvgOutputTps: roundTps(agg.agyOutputTokens ?? 0, agg.agyOutputDurationMs ?? 0),
+        aiStudioAvgOutputTps: roundTps(agg.aiStudioOutputTokens ?? 0, agg.aiStudioOutputDurationMs ?? 0),
+        dshAvgOutputTps: roundTps(agg.dshOutputTokens ?? 0, agg.dshOutputDurationMs ?? 0),
         decisionAvgMs: roundAvgMs(agg.decisionDurationMs, agg.decisionDurationCount),
         replyCount: agg.replyCount,
         agyCalls: agg.agyCalls,
@@ -286,6 +364,10 @@ export class MetricsStore {
         agyAvgReplySec: roundAvgSec(totals.agyReplyDurationMs, totals.agyReplyCount),
         aiStudioAvgReplySec: roundAvgSec(totals.aiStudioReplyDurationMs, totals.aiStudioReplyCount),
         dshAvgReplySec: roundAvgSec(totals.dshReplyDurationMs, totals.dshReplyCount),
+        avgOutputTps: roundTps(totals.outputTokens ?? 0, totals.outputDurationMs ?? 0),
+        agyAvgOutputTps: roundTps(totals.agyOutputTokens ?? 0, totals.agyOutputDurationMs ?? 0),
+        aiStudioAvgOutputTps: roundTps(totals.aiStudioOutputTokens ?? 0, totals.aiStudioOutputDurationMs ?? 0),
+        dshAvgOutputTps: roundTps(totals.dshOutputTokens ?? 0, totals.dshOutputDurationMs ?? 0),
         decisionAvgMs: roundAvgMs(totals.decisionDurationMs, totals.decisionDurationCount),
         replyCount: totals.replyCount,
         decisionCalls: totals.decisionCalls,

@@ -30,6 +30,7 @@ export function resolveEffectiveUsageMonitorSettings(settings: Settings): UsageM
     timeoutMs,
     cacheTtlSeconds,
     autoIncludeSandboxRoots: um?.autoIncludeSandboxRoots !== false,
+    botOnly: um?.botOnly !== false,
   };
 }
 

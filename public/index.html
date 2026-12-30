@@ -4023,10 +4023,15 @@
             <button type="button" class="compact" id="btn-stats-refresh">刷新统计</button>
           </div>
         </div>
-        <div id="stats-kpi-strip" class="runtime-strip" style="grid-template-columns:repeat(5,minmax(0,1fr));margin-bottom:16px;">
+        <div id="stats-kpi-strip" class="runtime-strip" style="grid-template-columns:repeat(auto-fit,minmax(145px,1fr));margin-bottom:16px;">
           <div class="runtime-cell">
             <div class="subtext">区间平均回复用时</div>
             <div id="stats-kpi-reply" style="font-size:1.25rem;font-weight:700;font-variant-numeric:tabular-nums;">-</div>
+          </div>
+          <div class="runtime-cell">
+            <div class="subtext">实时输出速度</div>
+            <div id="stats-kpi-tps" style="font-size:1.25rem;font-weight:700;font-variant-numeric:tabular-nums;">-</div>
+            <div id="stats-kpi-tps-sub" class="subtext" style="font-size:11px;margin-top:2px;">等待输出样本</div>
           </div>
           <div class="runtime-cell">
             <div class="subtext">Decision 平均耗时</div>
@@ -4049,6 +4054,10 @@
           <div class="quota-box" style="padding:14px 16px;">
             <div style="font-weight:600;font-size:var(--text-sm);margin-bottom:8px;">平均回复用时（秒，综合与分引擎对比）</div>
             <div id="chart-reply-latency" style="width:100%;height:280px;"></div>
+          </div>
+          <div class="quota-box" style="padding:14px 16px;">
+            <div style="font-weight:600;font-size:var(--text-sm);margin-bottom:8px;">输出速度走势（tok/s，综合与分引擎对比）</div>
+            <div id="chart-output-speed" style="width:100%;height:260px;"></div>
           </div>
           <div class="quota-box" style="padding:14px 16px;">
             <div style="font-weight:600;font-size:var(--text-sm);margin-bottom:8px;">Decision 平均耗时（毫秒）</div>
@@ -4089,15 +4098,24 @@
             <button type="button" class="compact primary" data-switch-tab="settings" data-anchor-target="sec-sys-usage-monitor">前往配置</button>
           </div>
           <details class="settings-disclosure" style="margin-top:10px;">
-            <summary class="settings-disclosure-summary">查看隔离沙箱环境变量建议 (USAGE_MONITOR_EXTRA_SCAN_DIRS)</summary>
+            <summary class="settings-disclosure-summary">查看机器人专属隔离环境变量（Standalone 部署用）</summary>
             <div class="settings-disclosure-body">
-              <div class="subtext" style="margin-bottom:6px;">若使用独立 standalone.mjs 服务，启动时建议注入以下环境变量以覆盖按会话隔离的私有 HOME：</div>
+              <div class="subtext" style="margin-bottom:6px;">若使用独立 standalone.mjs 服务，启动时建议注入以下 4 个环境变量，彻底屏蔽宿主个人账本与其他客户端目录：</div>
               <pre id="agy-mon-scan-dirs" class="mono" style="margin:0;padding:8px 10px;border-radius:var(--radius-sm);background:var(--panel-2);border:1px solid var(--border);overflow-x:auto;font-size:12px;">[]</pre>
             </div>
           </details>
         </div>
 
         <div id="agy-mon-body" hidden>
+          <div id="agy-mon-mixed-warning" class="inset-band" style="margin-bottom:12px;border-left:3px solid var(--amber);font-size:12px;" hidden>
+            <div id="agy-mon-mixed-warning-text"></div>
+            <details class="settings-disclosure" style="margin-top:8px;">
+              <summary class="settings-disclosure-summary">查看机器人专属隔离环境变量</summary>
+              <div class="settings-disclosure-body">
+                <pre id="agy-mon-mixed-env" class="mono" style="margin:0;padding:8px 10px;border-radius:var(--radius-sm);background:var(--panel-2);border:1px solid var(--border);overflow-x:auto;font-size:12px;"></pre>
+              </div>
+            </details>
+          </div>
           <div id="agy-mon-fallback-note" class="inset-band" style="margin-bottom:12px;font-size:12px;" hidden></div>
           <div id="agy-mon-kpi-strip" class="runtime-strip" style="grid-template-columns:repeat(auto-fit,minmax(140px,1fr));margin-bottom:16px;">
             <div class="runtime-cell">
@@ -5795,6 +5813,13 @@
                   </span>
                   <input id="um-auto-sandbox-roots" class="toggle-switch" type="checkbox" />
                 </label>
+                <label class="toggle-row" for="um-bot-only">
+                  <span class="toggle-copy">
+                    <span class="toggle-title">仅统计机器人相关请求（数据源硬隔离）</span>
+                    <span class="subtext">CLI 模式自动隔离账本与扫描目录，屏蔽个人 IDE / Desktop / CLI 流量；Standalone 混流时自动过滤并提醒</span>
+                  </span>
+                  <input id="um-bot-only" class="toggle-switch" type="checkbox" checked />
+                </label>
               </div>
               <div class="field-grid">
                 <div class="field">
@@ -5830,6 +5855,8 @@
                     <input id="um-plugin-dir" type="text" readonly placeholder="留空时默认探测 ~/.gemini/config/plugins/usage-monitor" />
                   </div>
                   <div class="subtext" style="margin-top:8px;">为防 SSRF 与命令注入，Web API 禁止填写非回环地址或篡改脚本路径；令牌将加密写入 <code>data/.env.secrets</code> 的 <code>USAGE_MONITOR_TOKEN</code>。</div>
+                  <div class="subtext" style="margin-top:10px;margin-bottom:6px;">Standalone 专属隔离启动环境变量（可复制至 supervisord 或 shell）：</div>
+                  <pre id="um-isolated-env-preview" class="mono" style="margin:0;padding:8px 10px;border-radius:var(--radius-sm);background:var(--panel-2);border:1px solid var(--border);overflow-x:auto;font-size:12px;">点击「测试连接」或访问统计页后自动生成</pre>
                 </div>
               </details>
             </div>

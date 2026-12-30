@@ -1400,6 +1400,7 @@ class ChatWorkerRunner {
         inputTokens: res.usage.input_tokens ?? 0,
         outputTokens: res.usage.output_tokens ?? 0,
         totalTokens: res.usage.total_tokens ?? 0,
+        durationMs: Math.round((res.durationSeconds || 0) * 1000) || modelMs,
       });
       if (res.permissionWallNotice) {
         this.emitSecurityAlert(
@@ -3023,7 +3024,10 @@ class ChatWorkerRunner {
         overrideModel: modelOverride,
         overrideThinkingLevel: mappedThinking,
       });
-      this.emitUsage('aistudio', res.usage);
+      this.emitUsage('aistudio', {
+        ...res.usage,
+        durationMs: Math.round((res.durationSeconds || 0) * 1000),
+      });
       return {
         replyText: res.response.trim(),
         durationSeconds: res.durationSeconds,
@@ -3044,6 +3048,7 @@ class ChatWorkerRunner {
         outputTokens: res.usage.outputTokens ?? 0,
         totalTokens: res.usage.totalTokens ?? 0,
         credits: res.usage.workbuddyCredits ?? 0,
+        durationMs: Math.round((res.durationSeconds || 0) * 1000),
       });
       return {
         replyText: res.response.trim(),
@@ -3077,6 +3082,7 @@ class ChatWorkerRunner {
       inputTokens: res.usage.input_tokens ?? 0,
       outputTokens: res.usage.output_tokens ?? 0,
       totalTokens: res.usage.total_tokens ?? 0,
+      durationMs: Math.round((res.durationSeconds || 0) * 1000),
     });
     if (res.permissionWallNotice) {
       this.emitSecurityAlert(
@@ -3701,7 +3707,10 @@ class ChatWorkerRunner {
     try {
       if (preferBackend === 'aistudio' && this.aiStudio.isReady()) {
         const res = await this.aiStudio.runPrompt({ prompt: summaryPrompt, timeoutSeconds: 60 });
-        this.emitUsage('aistudio', res.usage);
+        this.emitUsage('aistudio', {
+        ...res.usage,
+        durationMs: Math.round((res.durationSeconds || 0) * 1000),
+      });
         if (res.response.trim()) return res.response.trim();
       } else if (preferBackend === 'dsh') {
         const res = await this.dsh.runPrompt({ prompt: summaryPrompt, sessionId: null, timeoutSeconds: 60 });

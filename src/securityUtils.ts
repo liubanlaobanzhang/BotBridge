@@ -2170,6 +2170,7 @@ export function mergeClientSettingsUpdate(current: Settings, incomingRaw: unknow
       timeoutMs: 12000,
       cacheTtlSeconds: 15,
       autoIncludeSandboxRoots: true,
+      botOnly: true,
     };
     let nextUrl = curUm.standaloneUrl || 'http://127.0.0.1:8787';
     if (typeof um.standaloneUrl === 'string' && um.standaloneUrl.trim()) {
@@ -2204,6 +2205,10 @@ export function mergeClientSettingsUpdate(current: Settings, incomingRaw: unknow
         typeof um.autoIncludeSandboxRoots === 'boolean'
           ? um.autoIncludeSandboxRoots
           : curUm.autoIncludeSandboxRoots,
+      botOnly:
+        typeof um.botOnly === 'boolean'
+          ? um.botOnly
+          : curUm.botOnly !== false,
     };
   }
 

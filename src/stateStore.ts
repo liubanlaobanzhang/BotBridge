@@ -61,6 +61,13 @@ function emptyUsage(): BotUsageStats {
     recentAgyReplyDurationsMs: [],
     recentAiStudioReplyDurationsMs: [],
     recentDshReplyDurationsMs: [],
+    latestOutputTps: null,
+    latestOutputTpsBackend: null,
+    latestOutputTpsAt: null,
+    recentOutputTps: [],
+    recentAgyOutputTps: [],
+    recentAiStudioOutputTps: [],
+    recentDshOutputTps: [],
   };
 }
 
@@ -110,6 +117,32 @@ export class StateStore {
             : [],
           recentDshReplyDurationsMs: Array.isArray(bu.recentDshReplyDurationsMs)
             ? bu.recentDshReplyDurationsMs.filter((n) => Number.isFinite(n) && n > 0).slice(-10)
+            : [],
+          latestOutputTps:
+            typeof bu.latestOutputTps === 'number' && Number.isFinite(bu.latestOutputTps) && bu.latestOutputTps > 0
+              ? bu.latestOutputTps
+              : null,
+          latestOutputTpsBackend:
+            bu.latestOutputTpsBackend === 'agy' ||
+            bu.latestOutputTpsBackend === 'aistudio' ||
+            bu.latestOutputTpsBackend === 'dsh'
+              ? bu.latestOutputTpsBackend
+              : null,
+          latestOutputTpsAt:
+            typeof bu.latestOutputTpsAt === 'number' && Number.isFinite(bu.latestOutputTpsAt) && bu.latestOutputTpsAt > 0
+              ? bu.latestOutputTpsAt
+              : null,
+          recentOutputTps: Array.isArray(bu.recentOutputTps)
+            ? bu.recentOutputTps.filter((n) => Number.isFinite(n) && n > 0 && n <= 2000).slice(-10)
+            : [],
+          recentAgyOutputTps: Array.isArray(bu.recentAgyOutputTps)
+            ? bu.recentAgyOutputTps.filter((n) => Number.isFinite(n) && n > 0 && n <= 2000).slice(-10)
+            : [],
+          recentAiStudioOutputTps: Array.isArray(bu.recentAiStudioOutputTps)
+            ? bu.recentAiStudioOutputTps.filter((n) => Number.isFinite(n) && n > 0 && n <= 2000).slice(-10)
+            : [],
+          recentDshOutputTps: Array.isArray(bu.recentDshOutputTps)
+            ? bu.recentDshOutputTps.filter((n) => Number.isFinite(n) && n > 0 && n <= 2000).slice(-10)
             : [],
         };
         this.ensureTodayUsage(false);
@@ -255,6 +288,39 @@ export class StateStore {
       );
     }
     this.saveState();
+  }
+
+  recordOutputSpeed(
+    backend: BackendKind,
+    outputTokens: number,
+    durationMs: number,
+    now = Date.now(),
+  ): number | null {
+    this.ensureTodayUsage(false);
+    if (!Number.isFinite(outputTokens) || outputTokens <= 0) return null;
+    if (!Number.isFinite(durationMs) || durationMs < 50) return null;
+    const tps = Number((outputTokens / (durationMs / 1000)).toFixed(1));
+    if (!Number.isFinite(tps) || tps <= 0 || tps > 2000) return null;
+
+    const pushTps = (list: number[] | undefined): number[] => {
+      const next = Array.isArray(list) ? list.filter((n) => Number.isFinite(n) && n > 0 && n <= 2000) : [];
+      next.push(tps);
+      return next.slice(-10);
+    };
+
+    this.botUsage.latestOutputTps = tps;
+    this.botUsage.latestOutputTpsBackend = backend;
+    this.botUsage.latestOutputTpsAt = now;
+    this.botUsage.recentOutputTps = pushTps(this.botUsage.recentOutputTps);
+    if (backend === 'agy') {
+      this.botUsage.recentAgyOutputTps = pushTps(this.botUsage.recentAgyOutputTps);
+    } else if (backend === 'aistudio') {
+      this.botUsage.recentAiStudioOutputTps = pushTps(this.botUsage.recentAiStudioOutputTps);
+    } else if (backend === 'dsh') {
+      this.botUsage.recentDshOutputTps = pushTps(this.botUsage.recentDshOutputTps);
+    }
+    this.saveState();
+    return tps;
   }
 
   recordAiStudioUsage(inputTokens = 0, outputTokens = 0, totalTokens = 0): void {

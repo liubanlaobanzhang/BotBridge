@@ -1563,6 +1563,18 @@ function renderUsage() {
   const aisRecent = recentWindowAvg(bot.recentAiStudioReplyDurationsMs);
   const dshRecent = recentWindowAvg(bot.recentDshReplyDurationsMs);
   const decAvg = avgDuration(bot.decisionTotalDurationMs, bot.decisionDurationCount);
+  const allTpsRecent = recentWindowAvg(bot.recentOutputTps);
+  const agyTpsRecent = recentWindowAvg(bot.recentAgyOutputTps);
+  const aisTpsRecent = recentWindowAvg(bot.recentAiStudioOutputTps);
+  const dshTpsRecent = recentWindowAvg(bot.recentDshOutputTps);
+  const liveTpsVal = Number.isFinite(bot.latestOutputTps) && bot.latestOutputTps > 0
+    ? bot.latestOutputTps
+    : allTpsRecent.avg;
+  const backendShort = { agy: 'AGY', aistudio: 'AI Studio', dsh: 'DSH' };
+  const liveTpsSource = bot.latestOutputTpsBackend
+    ? `${backendShort[bot.latestOutputTpsBackend] || bot.latestOutputTpsBackend}${bot.latestOutputTpsAt ? ` | ${fmtTime(bot.latestOutputTpsAt)}` : ''}`
+    : '等待输出样本';
+  const fmtTps = (v) => (Number.isFinite(v) && v > 0 ? `${v.toFixed(1)} tok/s` : '-');
 
   cols.push(`
     <div class="telemetry-col">
@@ -1574,6 +1586,22 @@ function renderUsage() {
       </div>
     </div>
   `);
+
+  cols.push(`
+    <div class="telemetry-col">
+      <div class="telemetry-label">实时输出速度 (TPS)</div>
+      <div class="telemetry-hero accent">${fmtTps(liveTpsVal)}</div>
+      <div class="telemetry-rows">
+        <div class="telemetry-kv"><span>近 ${allTpsRecent.n} 次综合均速</span><strong>${fmtTps(allTpsRecent.avg)}</strong></div>
+        <div class="telemetry-kv"><span>AGY / DSH / AI Studio</span><strong>${agyTpsRecent.avg ? agyTpsRecent.avg.toFixed(1) : '-'} / ${dshTpsRecent.avg ? dshTpsRecent.avg.toFixed(1) : '-'} / ${aisTpsRecent.avg ? aisTpsRecent.avg.toFixed(1) : '-'}</strong></div>
+        <div class="telemetry-kv"><span>最近更新</span><strong>${escapeHtml(liveTpsSource)}</strong></div>
+      </div>
+    </div>
+  `);
+
+  if (typeof updateLiveStatsKpis === 'function') {
+    updateLiveStatsKpis();
+  }
 
   // 2. 账户剩余额度分组
   for (const g of acc.groups || []) {
@@ -2666,6 +2694,8 @@ function syncDecisionFormFromSettings(settings) {
   if (umEn) umEn.checked = um.enabled === true;
   const umAutoRoots = document.getElementById('um-auto-sandbox-roots');
   if (umAutoRoots) umAutoRoots.checked = um.autoIncludeSandboxRoots !== false;
+  const umBotOnly = document.getElementById('um-bot-only');
+  if (umBotOnly) umBotOnly.checked = um.botOnly !== false;
   const umMode = document.getElementById('um-mode');
   if (umMode) umMode.value = um.mode === 'standalone' || um.mode === 'cli' ? um.mode : 'auto';
   const umUrl = document.getElementById('um-standalone-url');
@@ -2976,6 +3006,7 @@ window.saveVisualSettings = async function(successMsg) {
         cacheTtlSeconds: Math.max(3, Math.min(300, Math.floor(numOr('um-cache-ttl', 15)))),
         timeoutMs: Math.max(2000, Math.min(60000, Math.floor(numOr('um-timeout-ms', 12000)))),
         autoIncludeSandboxRoots: document.getElementById('um-auto-sandbox-roots')?.checked !== false,
+        botOnly: document.getElementById('um-bot-only')?.checked !== false,
       };
     }
 
@@ -6766,6 +6797,38 @@ function ensureStatsChart(key, elId) {
   return statsCharts[key];
 }
 
+function updateLiveStatsKpis() {
+  const bot = snapshot?.botUsage || {};
+  const tpsEl = document.getElementById('stats-kpi-tps');
+  const tpsSubEl = document.getElementById('stats-kpi-tps-sub');
+  const imgEl = document.getElementById('stats-kpi-image-gen');
+  if (imgEl) imgEl.textContent = String(bot.imageGenCalls || 0);
+  if (!tpsEl) return;
+
+  const recentList = Array.isArray(bot.recentOutputTps)
+    ? bot.recentOutputTps.filter((n) => Number.isFinite(n) && n > 0)
+    : [];
+  const recentAvg = recentList.length
+    ? recentList.reduce((a, b) => a + b, 0) / recentList.length
+    : null;
+  const rangeAvg = lastStatsData?.summary?.avgOutputTps ?? null;
+  const liveTps = Number.isFinite(bot.latestOutputTps) && bot.latestOutputTps > 0
+    ? bot.latestOutputTps
+    : recentAvg ?? rangeAvg;
+
+  tpsEl.textContent = Number.isFinite(liveTps) && liveTps > 0 ? `${liveTps.toFixed(1)} tok/s` : '-';
+  if (tpsSubEl) {
+    const parts = [];
+    const labelMap = { agy: 'AGY', aistudio: 'AI Studio', dsh: 'DSH' };
+    if (bot.latestOutputTpsBackend) {
+      parts.push(labelMap[bot.latestOutputTpsBackend] || bot.latestOutputTpsBackend);
+    }
+    if (recentAvg !== null) parts.push(`近${recentList.length}次 ${recentAvg.toFixed(1)}`);
+    if (rangeAvg !== null && Number.isFinite(rangeAvg)) parts.push(`区间 ${rangeAvg.toFixed(1)}`);
+    tpsSubEl.textContent = parts.length ? parts.join(' | ') : '等待输出样本';
+  }
+}
+
 function renderStatsCharts(data) {
   if (!data) return;
   const pal = getStatsPalette();
@@ -6778,7 +6841,7 @@ function renderStatsCharts(data) {
   setKpi('stats-kpi-decision', s.decisionAvgMs !== null && s.decisionAvgMs !== undefined ? `${s.decisionAvgMs} ms` : '-');
   setKpi('stats-kpi-reply-count', String(s.replyCount || 0));
   setKpi('stats-kpi-total-calls', String(s.totalCalls || 0));
-  setKpi('stats-kpi-image-gen', String(snapshot?.botUsage?.imageGenCalls || 0));
+  updateLiveStatsKpis();
 
   const sub = document.getElementById('stats-subtitle');
   if (sub) {
@@ -6819,6 +6882,30 @@ function renderStatsCharts(data) {
         { name: 'Antigravity CLI', type: 'line', smooth: 0.25, connectNulls: false, showSymbol: false, lineStyle: { width: 1.8, type: 'dashed', color: pal.blue }, itemStyle: { color: pal.blue }, data: pts.map((p) => p.agyAvgReplySec) },
         { name: 'AI Studio', type: 'line', smooth: 0.25, connectNulls: false, showSymbol: false, lineStyle: { width: 1.8, color: pal.violet }, itemStyle: { color: pal.violet }, data: pts.map((p) => p.aiStudioAvgReplySec) },
         { name: 'DSH', type: 'line', smooth: 0.25, connectNulls: false, showSymbol: false, lineStyle: { width: 1.8, color: pal.amber }, itemStyle: { color: pal.amber }, data: pts.map((p) => p.dshAvgReplySec) },
+      ],
+    }, true);
+  }
+
+  const cSpeed = ensureStatsChart('speed', 'chart-output-speed');
+  if (cSpeed) {
+    cSpeed.setOption({
+      animationDuration: 260,
+      tooltip: {
+        trigger: 'axis',
+        backgroundColor: pal.surface,
+        borderColor: pal.border,
+        textStyle: { color: pal.text, fontSize: 12 },
+      },
+      legend: { top: 0, textStyle: { color: pal.muted, fontSize: 12 } },
+      grid: commonGrid,
+      xAxis: { type: 'category', data: labels, ...commonAxis },
+      yAxis: { type: 'value', name: 'tok/s', nameTextStyle: { color: pal.muted }, ...commonAxis },
+      dataZoom: commonZoom,
+      series: [
+        { name: '总平均', type: 'line', smooth: 0.25, connectNulls: false, showSymbol: false, lineStyle: { width: 2.5, color: pal.accent }, itemStyle: { color: pal.accent }, data: pts.map((p) => p.avgOutputTps) },
+        { name: 'Antigravity CLI', type: 'line', smooth: 0.25, connectNulls: false, showSymbol: false, lineStyle: { width: 1.8, type: 'dashed', color: pal.blue }, itemStyle: { color: pal.blue }, data: pts.map((p) => p.agyAvgOutputTps) },
+        { name: 'AI Studio', type: 'line', smooth: 0.25, connectNulls: false, showSymbol: false, lineStyle: { width: 1.8, color: pal.violet }, itemStyle: { color: pal.violet }, data: pts.map((p) => p.aiStudioAvgOutputTps) },
+        { name: 'DSH', type: 'line', smooth: 0.25, connectNulls: false, showSymbol: false, lineStyle: { width: 1.8, color: pal.amber }, itemStyle: { color: pal.amber }, data: pts.map((p) => p.dshAvgOutputTps) },
       ],
     }, true);
   }
@@ -6916,15 +7003,20 @@ function renderAgyMonitorPanel(data) {
   const emptyTitle = document.getElementById('agy-mon-empty-title');
   const emptyDesc = document.getElementById('agy-mon-empty-desc');
   const scanDirsEl = document.getElementById('agy-mon-scan-dirs');
+  const envPreviewEl = document.getElementById('um-isolated-env-preview');
+  const mixedWarnEl = document.getElementById('agy-mon-mixed-warning');
+  const mixedWarnTextEl = document.getElementById('agy-mon-mixed-warning-text');
+  const mixedEnvEl = document.getElementById('agy-mon-mixed-env');
   const subEl = document.getElementById('agy-mon-subtitle');
   const fbEl = document.getElementById('agy-mon-fallback-note');
 
-  if (scanDirsEl && data.diagnostics?.recommendedExtraScanDirsJson) {
-    scanDirsEl.textContent = data.diagnostics.recommendedExtraScanDirsJson;
-  }
+  const envSnippet = data.diagnostics?.recommendedIsolatedEnvText || data.diagnostics?.recommendedExtraScanDirsJson || '[]';
+  if (scanDirsEl) scanDirsEl.textContent = envSnippet;
+  if (envPreviewEl) envPreviewEl.textContent = envSnippet;
 
   const rangeMap = { today: '今日', '24h': '近 24 小时', '7d': '近 7 天', '14d': '近 14 天', '30d': '近 30 天', all: '全部' };
   const sourceMap = { standalone: 'Standalone 服务', cli: 'CLI 离线扫描', none: '未连接' };
+  const scopeLabel = data.diagnostics?.botOnly !== false ? '仅机器人流量' : '全本机流量';
 
   if (!data.enabled) {
     if (emptyEl) emptyEl.hidden = false;
@@ -6940,14 +7032,23 @@ function renderAgyMonitorPanel(data) {
     if (bodyEl) bodyEl.hidden = true;
     if (emptyTitle) emptyTitle.textContent = 'AGY 用量监控暂不可用';
     if (emptyDesc) emptyDesc.textContent = data.diagnostics?.error || '未能连接 Standalone 服务且未检测到可用的 cli-usage.mjs。';
-    if (subEl) subEl.textContent = `${rangeMap[data.range] || data.range} | 来源: ${sourceMap[data.source] || data.source}`;
+    if (subEl) subEl.textContent = `${rangeMap[data.range] || data.range} | ${scopeLabel} | 来源: ${sourceMap[data.source] || data.source}`;
     return;
   }
 
   if (emptyEl) emptyEl.hidden = true;
   if (bodyEl) bodyEl.hidden = false;
   if (subEl) {
-    subEl.textContent = `${rangeMap[data.range] || data.range} | 来源: ${sourceMap[data.source] || data.source}${data.cached ? ' (缓存)' : ''} | 更新于 ${fmtTime(data.fetchedAt)}`;
+    subEl.textContent = `${rangeMap[data.range] || data.range} | ${scopeLabel} | 来源: ${sourceMap[data.source] || data.source}${data.cached ? ' (缓存)' : ''} | 更新于 ${fmtTime(data.fetchedAt)}`;
+  }
+  if (mixedWarnEl) {
+    if (data.diagnostics?.mixedTrafficWarning) {
+      if (mixedWarnTextEl) mixedWarnTextEl.textContent = data.diagnostics.mixedTrafficWarning;
+      if (mixedEnvEl) mixedEnvEl.textContent = envSnippet;
+      mixedWarnEl.hidden = false;
+    } else {
+      mixedWarnEl.hidden = true;
+    }
   }
   if (fbEl) {
     if (data.diagnostics?.fallbackNote) {
@@ -7129,11 +7230,16 @@ document.getElementById('btn-um-test')?.addEventListener('click', async () => {
     const res = await fetch('/api/metrics/agy-monitor/test', { method: 'POST', cache: 'no-store' });
     const data = await res.json();
     if (!data.ok) throw new Error(data.error || '探测失败');
+    const envPreviewEl = document.getElementById('um-isolated-env-preview');
+    if (envPreviewEl && data.recommendedIsolatedEnvText) {
+      envPreviewEl.textContent = data.recommendedIsolatedEnvText;
+    }
     if (out) {
       out.style.display = 'block';
       if (data.available) {
         const srcText = data.source === 'standalone' ? 'Standalone HTTP' : 'CLI 离线扫描';
-        out.textContent = `连接成功 | 来源: ${srcText} | 耗时: ${data.latencyMs}ms | 近 7 天调用: ${data.calls} 次 / 会话: ${data.sessions} 个${data.fallbackNote ? ` (${data.fallbackNote})` : ''}`;
+        const warnSuffix = data.mixedTrafficWarning ? ` | 警告: ${data.mixedTrafficWarning}` : '';
+        out.textContent = `连接成功 | 来源: ${srcText} | 耗时: ${data.latencyMs}ms | 近 7 天调用: ${data.calls} 次 / 会话: ${data.sessions} 个${data.fallbackNote ? ` (${data.fallbackNote})` : ''}${warnSuffix}`;
       } else {
         out.textContent = `未连接: ${data.error || '无可用数据源'}`;
       }

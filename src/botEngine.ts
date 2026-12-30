@@ -435,9 +435,17 @@ export class BotEngine extends EventEmitter {
         } else if (kind === 'agy') {
           this.store.recordAgyUsage(d.inputTokens, d.outputTokens, d.totalTokens);
           this.metrics.recordEngineCall('agy');
+          if ((d.outputTokens ?? 0) > 0 && (d.durationMs ?? 0) >= 50) {
+            this.store.recordOutputSpeed('agy', d.outputTokens!, d.durationMs!);
+            this.metrics.recordOutputSpeed('agy', d.outputTokens!, d.durationMs!);
+          }
         } else if (kind === 'aistudio') {
           this.store.recordAiStudioUsage(d.inputTokens, d.outputTokens, d.totalTokens);
           this.metrics.recordEngineCall('aistudio');
+          if ((d.outputTokens ?? 0) > 0 && (d.durationMs ?? 0) >= 50) {
+            this.store.recordOutputSpeed('aistudio', d.outputTokens!, d.durationMs!);
+            this.metrics.recordOutputSpeed('aistudio', d.outputTokens!, d.durationMs!);
+          }
         }
         this.emitState();
         break;
@@ -702,12 +710,24 @@ export class BotEngine extends EventEmitter {
         if (kind === 'agy') {
           this.store.recordAgyUsage(d.inputTokens, d.outputTokens, d.totalTokens);
           this.metrics.recordEngineCall('agy');
+          if ((d.outputTokens ?? 0) > 0 && (d.durationMs ?? 0) >= 50) {
+            this.store.recordOutputSpeed('agy', d.outputTokens!, d.durationMs!);
+            this.metrics.recordOutputSpeed('agy', d.outputTokens!, d.durationMs!);
+          }
         } else if (kind === 'dsh') {
           this.store.recordDshUsage(d.inputTokens, d.outputTokens, d.totalTokens, d.credits);
           this.metrics.recordEngineCall('dsh');
+          if ((d.outputTokens ?? 0) > 0 && (d.durationMs ?? 0) >= 50) {
+            this.store.recordOutputSpeed('dsh', d.outputTokens!, d.durationMs!);
+            this.metrics.recordOutputSpeed('dsh', d.outputTokens!, d.durationMs!);
+          }
         } else if (kind === 'aistudio') {
           this.store.recordAiStudioUsage(d.inputTokens, d.outputTokens, d.totalTokens);
           this.metrics.recordEngineCall('aistudio');
+          if ((d.outputTokens ?? 0) > 0 && (d.durationMs ?? 0) >= 50) {
+            this.store.recordOutputSpeed('aistudio', d.outputTokens!, d.durationMs!);
+            this.metrics.recordOutputSpeed('aistudio', d.outputTokens!, d.durationMs!);
+          }
         } else if (kind === 'decision') {
           this.store.recordDecisionUsage(d.inputTokens, d.durationMs);
           this.metrics.recordDecision(d.durationMs);
@@ -2186,6 +2206,13 @@ export class BotEngine extends EventEmitter {
         agyRes.usage.total_tokens,
       );
       this.metrics.recordEngineCall('agy');
+      if ((agyRes.usage.output_tokens ?? 0) > 0 && (agyRes.durationSeconds ?? 0) > 0) {
+        const wbOutTok = agyRes.usage.output_tokens ?? 0;
+        const wbDurMs = Math.round(agyRes.durationSeconds * 1000);
+        this.store.recordOutputSpeed('agy', wbOutTok, wbDurMs);
+        this.metrics.recordOutputSpeed('agy', wbOutTok, wbDurMs);
+        this.emitState();
+      }
 
       // 4. 对比前后快照筛选安全交付文件并自动回传
       const postSanitize = sanitizeSandboxTree(runCtx.workspaceDir, { removeUnsafe: true });
