@@ -21,6 +21,11 @@ import { sanitizeOutboundGroundingLinks } from './linkSafety.js';
 import type { BotLogger } from './logger.js';
 import { DiaryMemoryStore, isConfiguredAdmin } from './memoryStore.js';
 import { MetricsStore, type MetricsRange, type MetricsTimeSeriesResult } from './metricsStore.js';
+import {
+  UsageMonitorClient,
+  buildConversationChatMap,
+  type ConversationChatMap,
+} from './usageMonitorClient.js';
 import { StickerStore } from './stickerStore.js';
 import { VoiceTtsClient } from './voiceTtsClient.js';
 import { isEmptyMentionMessage, isMentioningSelf } from './mentionUtils.js';
@@ -42,6 +47,8 @@ import type {
   LogLevel,
   SecurityAlert,
   SecurityAlertKind,
+  UsageMonitorReport,
+  UsageMonitorTestResult,
   WatchChatConfig,
   WorkbenchApprovalRequest,
   WorkbenchGrant,
@@ -81,6 +88,7 @@ export class BotEngine extends EventEmitter {
   private readonly geminiLive?: GeminiLiveClient;
   private readonly store: StateStore;
   private readonly metrics: MetricsStore;
+  private readonly usageMonitor: UsageMonitorClient;
   private readonly stickers: StickerStore;
   private readonly voiceTts: VoiceTtsClient;
   private readonly fastReplyPool: AgyFastReplyPool;
@@ -150,6 +158,7 @@ export class BotEngine extends EventEmitter {
     this.decision = decision;
     this.store = store;
     this.metrics = new MetricsStore(config.rootDir);
+    this.usageMonitor = new UsageMonitorClient(config);
     this.stickers = new StickerStore(config.rootDir);
     this.geminiLive = geminiLive;
     this.voiceTts = new VoiceTtsClient(config, geminiLive);
@@ -1429,6 +1438,28 @@ export class BotEngine extends EventEmitter {
     return this.metrics.getTimeSeries(range);
   }
 
+  private buildUsageMonitorChatMap(): ConversationChatMap {
+    const settings = this.config.getSettings();
+    const wb = this.workbench.getSnapshot();
+    return buildConversationChatMap(
+      this.store.getAllSessions(),
+      settings.watchChats || [],
+      this.config.rootDir,
+      {
+        activeGrants: wb.activeGrants || [],
+        recentRuns: wb.recentRuns || [],
+      },
+    );
+  }
+
+  async getAgyMonitorReport(range?: string, force = false): Promise<UsageMonitorReport> {
+    return this.usageMonitor.getReport(range, force, this.buildUsageMonitorChatMap());
+  }
+
+  async testAgyMonitorConnection(): Promise<UsageMonitorTestResult> {
+    return this.usageMonitor.testConnection(this.buildUsageMonitorChatMap());
+  }
+
   getStickerStore(): StickerStore {
     return this.stickers;
   }
@@ -1442,6 +1473,7 @@ export class BotEngine extends EventEmitter {
 
   async reloadConfig(): Promise<void> {
     const { settings } = this.config.reload();
+    this.usageMonitor.invalidateCache();
     this.logger.setMaxEntries(settings.bot.maxLogEntries || 300);
     this.fastReplyPool.ensureWarmed();
     await this.syncWatchChats();

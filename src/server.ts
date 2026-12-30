@@ -299,6 +299,28 @@ export function createServer(
     });
   });
 
+  // Antigravity Usage Monitor 只读聚合报表
+  app.get('/api/metrics/agy-monitor', async (req: Request, res: Response) => {
+    try {
+      const range = typeof req.query.range === 'string' ? req.query.range : '7d';
+      const force = req.query.force === '1' || req.query.force === 'true';
+      const report = await engine.getAgyMonitorReport(range, force);
+      res.json({ ok: true, ...report });
+    } catch (err) {
+      res.status(500).json({ ok: false, error: (err as Error).message });
+    }
+  });
+
+  // 测试 Antigravity Usage Monitor 连通性
+  app.post('/api/metrics/agy-monitor/test', async (_req: Request, res: Response) => {
+    try {
+      const result = await engine.testAgyMonitorConnection();
+      res.json({ ok: true, ...result });
+    } catch (err) {
+      res.status(500).json({ ok: false, error: (err as Error).message });
+    }
+  });
+
   // SSE 实时推送
   app.get('/api/events', (req: Request, res: Response) => {
     res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');

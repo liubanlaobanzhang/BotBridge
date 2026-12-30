@@ -694,6 +694,119 @@ export interface ImageGenSettings {
   defaultDirectDailyLimit: number;
 }
 
+export type UsageMonitorMode = 'auto' | 'standalone' | 'cli';
+export type UsageMonitorRange = 'today' | '24h' | '7d' | '14d' | '30d' | 'all';
+
+export interface UsageMonitorSettings {
+  enabled: boolean;
+  mode: UsageMonitorMode;
+  standaloneUrl: string;
+  standaloneToken?: string;
+  /** 只读锁定本地脚本根目录，禁止通过 Web API 修改 */
+  pluginDir?: string;
+  timeoutMs: number;
+  cacheTtlSeconds: number;
+  autoIncludeSandboxRoots: boolean;
+}
+
+export interface UsageMonitorSummary {
+  calls: number;
+  sessions: number;
+  inputTokens: number;
+  cacheReadTokens: number;
+  outputTokens: number;
+  thinkingTokens: number;
+  responseTokens: number;
+  totalTokens: number;
+  cacheHitPct: number | null;
+  avgTps: number | null;
+  avgTtftSec: number | null;
+  costUsd: number;
+  savedCostUsd: number;
+  unpricedCalls: number;
+}
+
+export interface UsageMonitorTrendPoint {
+  label: string;
+  ts?: number;
+  calls: number;
+  totalTokens: number;
+  inputTokens?: number;
+  cacheReadTokens?: number;
+  outputTokens?: number;
+  costUsd: number;
+}
+
+export interface UsageMonitorModelItem {
+  label: string;
+  shortName: string;
+  calls: number;
+  inputTokens: number;
+  cacheReadTokens: number;
+  outputTokens: number;
+  thinkingTokens: number;
+  responseTokens: number;
+  totalTokens: number;
+  cacheHitPct: number | null;
+  avgTps: number | null;
+  avgTtftSec: number | null;
+  costUsd: number;
+  unpricedCalls: number;
+  tokenSharePct: number;
+  costSharePct: number;
+}
+
+export interface UsageMonitorSessionItem {
+  cascadeId: string;
+  shortId: string;
+  title: string;
+  appSource: string;
+  primaryModel: string;
+  stepCount: number;
+  totalTokens: number;
+  cacheHitPct: number | null;
+  costUsd: number;
+  lastModifiedMs: number;
+  wechatChatId?: string;
+  wechatChatName?: string;
+  wechatChatType?: ChatKind;
+  isWorkbench?: boolean;
+}
+
+export interface UsageMonitorReport {
+  enabled: boolean;
+  available: boolean;
+  source: 'standalone' | 'cli' | 'none';
+  mode: UsageMonitorMode;
+  range: UsageMonitorRange;
+  fetchedAt: number;
+  cached: boolean;
+  hasData: boolean;
+  summary: UsageMonitorSummary;
+  trend: UsageMonitorTrendPoint[];
+  models: UsageMonitorModelItem[];
+  sessions: UsageMonitorSessionItem[];
+  diagnostics: {
+    error?: string | null;
+    fallbackNote?: string | null;
+    detectedCliScript?: string | null;
+    recommendedExtraScanDirsJson: string;
+  };
+}
+
+export interface UsageMonitorTestResult {
+  available: boolean;
+  source: 'standalone' | 'cli' | 'none';
+  latencyMs: number;
+  hasData: boolean;
+  calls: number;
+  sessions: number;
+  error?: string | null;
+  fallbackNote?: string | null;
+  detectedCliScript?: string | null;
+  recommendedExtraScanDirsJson: string;
+}
+
 export interface Settings {
   wx: WxSettings;
   agy: AgySettings;
@@ -704,6 +817,7 @@ export interface Settings {
   stickers?: StickerSettings;
   voiceReply?: VoiceReplySettings;
   imageGen?: ImageGenSettings;
+  usageMonitor?: UsageMonitorSettings;
   linkSafety?: LinkSafetySettings;
   decision?: DecisionSettings;
   dshFallback?: DshFallbackSettings;

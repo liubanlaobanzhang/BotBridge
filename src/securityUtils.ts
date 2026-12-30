@@ -1140,6 +1140,43 @@ export interface ExternalSecrets {
   cloudflareApiToken?: string;
   workbenchTelegramBotToken?: string;
   workbenchServerChanKey?: string;
+  usageMonitorToken?: string;
+}
+
+/**
+ * 严格校验仅允许本机回环地址的 HTTP/HTTPS URL（防 SSRF）。
+ */
+export function validateLoopbackHttpUrl(
+  rawUrl: string,
+): { ok: boolean; normalizedUrl?: string; reason?: string } {
+  if (typeof rawUrl !== 'string' || !rawUrl.trim()) {
+    return { ok: false, reason: '地址不能为空' };
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl.trim());
+  } catch {
+    return { ok: false, reason: '无效的 URL 格式' };
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    return { ok: false, reason: '仅允许 http:// 或 https:// 协议' };
+  }
+  if (parsed.username || parsed.password) {
+    return { ok: false, reason: '禁止在 URL 中嵌入用户名或密码' };
+  }
+  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  const isLoopback =
+    host === 'localhost' ||
+    host === '::1' ||
+    host === '0:0:0:0:0:0:0:1' ||
+    /^127\.(?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d)$/.test(
+      host,
+    );
+  if (!isLoopback) {
+    return { ok: false, reason: `出于安全限制仅允许本机回环地址（拒绝 ${host || '未知主机'}）` };
+  }
+  const normalized = parsed.origin + parsed.pathname.replace(/\/+$/, '');
+  return { ok: true, normalizedUrl: normalized };
 }
 
 /**
@@ -1190,6 +1227,7 @@ export function loadExternalSecrets(rootDir: string): ExternalSecrets {
     cloudflareApiToken: pick('CLOUDFLARE_API_TOKEN'),
     workbenchTelegramBotToken: pick('WORKBENCH_TELEGRAM_BOT_TOKEN', 'TELEGRAM_BOT_TOKEN'),
     workbenchServerChanKey: pick('WORKBENCH_SERVERCHAN_KEY', 'SERVERCHAN_SENDKEY'),
+    usageMonitorToken: pick('USAGE_MONITOR_TOKEN'),
   };
 }
 
@@ -1262,6 +1300,16 @@ export function redactSettingsForClient(settings: Settings, rootDir?: string): R
     }
   }
 
+  if (cloned.usageMonitor && typeof cloned.usageMonitor === 'object') {
+    const um = cloned.usageMonitor as Record<string, unknown>;
+    const hasTok = Boolean(
+      (typeof um.standaloneToken === 'string' && um.standaloneToken.trim()) ||
+        extSecrets.usageMonitorToken,
+    );
+    um.standaloneToken = '';
+    um.standaloneTokenConfigured = hasTok;
+  }
+
   return cloned;
 }
 
@@ -1280,6 +1328,7 @@ const EXTERNAL_SECRET_ENV_MAP: Array<{ field: keyof ExternalSecrets; envKey: str
   { field: 'cloudflareApiToken', envKey: 'CLOUDFLARE_API_TOKEN' },
   { field: 'workbenchTelegramBotToken', envKey: 'WORKBENCH_TELEGRAM_BOT_TOKEN' },
   { field: 'workbenchServerChanKey', envKey: 'WORKBENCH_SERVERCHAN_KEY' },
+  { field: 'usageMonitorToken', envKey: 'USAGE_MONITOR_TOKEN' },
 ];
 
 /**
@@ -1311,6 +1360,8 @@ export function extractIncomingSecretUpdates(incomingRaw: unknown): Partial<Exte
   if (tg) out.workbenchTelegramBotToken = tg;
   const sc = pickVal(wbNotify, 'serverChanKey');
   if (sc) out.workbenchServerChanKey = sc;
+  const umTok = pickVal(inc.usageMonitor, 'standaloneToken');
+  if (umTok) out.usageMonitorToken = umTok;
   return out;
 }
 
@@ -1459,6 +1510,7 @@ export function mergeClientSettingsUpdate(current: Settings, incomingRaw: unknow
   checkLockedString('persona', 'workbenchSystemPromptFile', incoming.persona, current.persona?.workbenchSystemPromptFile);
   checkLockedString('workbench', 'toolchainVenvPath', incoming.workbench, current.workbench?.toolchainVenvPath);
   checkLockedString('workbench', 'toolchainFontsPath', incoming.workbench, current.workbench?.toolchainFontsPath);
+  checkLockedString('usageMonitor', 'pluginDir', incoming.usageMonitor, current.usageMonitor?.pluginDir);
   checkLockedStringArray('security', 'adminIds', incoming.security, current.security?.adminIds);
 
   if (incoming.webUi && typeof incoming.webUi === 'object') {
@@ -2106,6 +2158,52 @@ export function mergeClientSettingsUpdate(current: Settings, incomingRaw: unknow
         typeof ig.defaultDirectDailyLimit === 'number' && Number.isFinite(ig.defaultDirectDailyLimit)
           ? Math.max(0, Math.min(10000, Math.floor(ig.defaultDirectDailyLimit)))
           : curIg.defaultDirectDailyLimit,
+    };
+  }
+
+  if (incoming.usageMonitor && typeof incoming.usageMonitor === 'object') {
+    const um = incoming.usageMonitor as Record<string, unknown>;
+    const curUm = next.usageMonitor || {
+      enabled: false,
+      mode: 'auto' as const,
+      standaloneUrl: 'http://127.0.0.1:8787',
+      timeoutMs: 12000,
+      cacheTtlSeconds: 15,
+      autoIncludeSandboxRoots: true,
+    };
+    let nextUrl = curUm.standaloneUrl || 'http://127.0.0.1:8787';
+    if (typeof um.standaloneUrl === 'string' && um.standaloneUrl.trim()) {
+      const check = validateLoopbackHttpUrl(um.standaloneUrl);
+      if (!check.ok || !check.normalizedUrl) {
+        throw new Error(`非法的 usageMonitor.standaloneUrl: ${check.reason || '必须为本机回环地址'}`);
+      }
+      nextUrl = check.normalizedUrl;
+    }
+    const nextMode =
+      um.mode === 'auto' || um.mode === 'standalone' || um.mode === 'cli'
+        ? um.mode
+        : curUm.mode;
+    next.usageMonitor = {
+      ...curUm,
+      enabled: typeof um.enabled === 'boolean' ? um.enabled : curUm.enabled,
+      mode: nextMode,
+      standaloneUrl: nextUrl,
+      standaloneToken: isPlaceholderOrEmptySecret(um.standaloneToken)
+        ? curUm.standaloneToken
+        : String(um.standaloneToken).trim(),
+      pluginDir: curUm.pluginDir, // 锁定只读路径
+      timeoutMs:
+        typeof um.timeoutMs === 'number' && Number.isFinite(um.timeoutMs)
+          ? Math.max(2000, Math.min(60000, Math.floor(um.timeoutMs)))
+          : curUm.timeoutMs,
+      cacheTtlSeconds:
+        typeof um.cacheTtlSeconds === 'number' && Number.isFinite(um.cacheTtlSeconds)
+          ? Math.max(3, Math.min(300, Math.floor(um.cacheTtlSeconds)))
+          : curUm.cacheTtlSeconds,
+      autoIncludeSandboxRoots:
+        typeof um.autoIncludeSandboxRoots === 'boolean'
+          ? um.autoIncludeSandboxRoots
+          : curUm.autoIncludeSandboxRoots,
     };
   }
 

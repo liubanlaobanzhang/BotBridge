@@ -2661,6 +2661,27 @@ function syncDecisionFormFromSettings(settings) {
   if (lsCfVis) lsCfVis.value = ls.cloudflareVisibility || 'public';
   syncLinkScannerFields();
 
+  const um = settings?.usageMonitor || {};
+  const umEn = document.getElementById('um-enabled');
+  if (umEn) umEn.checked = um.enabled === true;
+  const umAutoRoots = document.getElementById('um-auto-sandbox-roots');
+  if (umAutoRoots) umAutoRoots.checked = um.autoIncludeSandboxRoots !== false;
+  const umMode = document.getElementById('um-mode');
+  if (umMode) umMode.value = um.mode === 'standalone' || um.mode === 'cli' ? um.mode : 'auto';
+  const umUrl = document.getElementById('um-standalone-url');
+  if (umUrl) umUrl.value = um.standaloneUrl || 'http://127.0.0.1:8787';
+  const umTok = document.getElementById('um-standalone-token');
+  if (umTok) {
+    umTok.value = '';
+    umTok.placeholder = um.standaloneTokenConfigured ? '已配置（留空保持原令牌不变）' : '如未启用 --token 可留空';
+  }
+  const umTtl = document.getElementById('um-cache-ttl');
+  if (umTtl) umTtl.value = String(um.cacheTtlSeconds ?? 15);
+  const umTimeout = document.getElementById('um-timeout-ms');
+  if (umTimeout) umTimeout.value = String(um.timeoutMs ?? 12000);
+  const umPluginDir = document.getElementById('um-plugin-dir');
+  if (umPluginDir) umPluginDir.value = um.pluginDir || '';
+
   initThresholdDraftsFromSettings(settings);
   window.renderChatThresholdEditor();
   window.populateMemberGroupSelect();
@@ -2942,6 +2963,21 @@ window.saveVisualSettings = async function(successMsg) {
       cloudflareApiToken: (document.getElementById('link-cf-token')?.value || '').trim(),
       cloudflareVisibility: document.getElementById('link-cf-vis')?.value === 'unlisted' ? 'unlisted' : 'public',
     };
+
+    const umEnEl = document.getElementById('um-enabled');
+    if (umEnEl) {
+      base.usageMonitor = {
+        ...(base.usageMonitor || {}),
+        enabled: umEnEl.checked,
+        mode: document.getElementById('um-mode')?.value || 'auto',
+        standaloneUrl: (document.getElementById('um-standalone-url')?.value || 'http://127.0.0.1:8787').trim(),
+        standaloneToken: (document.getElementById('um-standalone-token')?.value || '').trim(),
+        pluginDir: currentSettings?.usageMonitor?.pluginDir ?? base.usageMonitor?.pluginDir,
+        cacheTtlSeconds: Math.max(3, Math.min(300, Math.floor(numOr('um-cache-ttl', 15)))),
+        timeoutMs: Math.max(2000, Math.min(60000, Math.floor(numOr('um-timeout-ms', 12000)))),
+        autoIncludeSandboxRoots: document.getElementById('um-auto-sandbox-roots')?.checked !== false,
+      };
+    }
 
     const vrProvEl = document.getElementById('vr-provider');
     if (vrProvEl) {
@@ -6846,6 +6882,270 @@ function renderStatsCharts(data) {
   }
 }
 
+let currentAgyMonRange = '7d';
+let lastAgyMonData = null;
+
+function fmtCompactTokens(n) {
+  const v = Number(n) || 0;
+  if (v >= 1_000_000) return `${(v / 1_000_000).toFixed(2)}M`;
+  if (v >= 1_000) return `${(v / 1_000).toFixed(1)}K`;
+  return String(Math.round(v));
+}
+
+function fmtUsd(n) {
+  const v = Number(n) || 0;
+  if (v >= 10) return `$${v.toFixed(2)}`;
+  if (v >= 0.01) return `$${v.toFixed(3)}`;
+  return `$${v.toFixed(4)}`;
+}
+
+function appendTextCell(tr, text, align = 'left', muted = false) {
+  const td = document.createElement('td');
+  td.style.padding = '6px 4px';
+  td.style.textAlign = align;
+  td.style.borderBottom = '1px solid var(--border)';
+  if (muted) td.style.color = 'var(--muted)';
+  td.textContent = text;
+  tr.appendChild(td);
+}
+
+function renderAgyMonitorPanel(data) {
+  if (!data) return;
+  const emptyEl = document.getElementById('agy-mon-empty');
+  const bodyEl = document.getElementById('agy-mon-body');
+  const emptyTitle = document.getElementById('agy-mon-empty-title');
+  const emptyDesc = document.getElementById('agy-mon-empty-desc');
+  const scanDirsEl = document.getElementById('agy-mon-scan-dirs');
+  const subEl = document.getElementById('agy-mon-subtitle');
+  const fbEl = document.getElementById('agy-mon-fallback-note');
+
+  if (scanDirsEl && data.diagnostics?.recommendedExtraScanDirsJson) {
+    scanDirsEl.textContent = data.diagnostics.recommendedExtraScanDirsJson;
+  }
+
+  const rangeMap = { today: '今日', '24h': '近 24 小时', '7d': '近 7 天', '14d': '近 14 天', '30d': '近 30 天', all: '全部' };
+  const sourceMap = { standalone: 'Standalone 服务', cli: 'CLI 离线扫描', none: '未连接' };
+
+  if (!data.enabled) {
+    if (emptyEl) emptyEl.hidden = false;
+    if (bodyEl) bodyEl.hidden = true;
+    if (emptyTitle) emptyTitle.textContent = '尚未启用 AGY 深度用量监控对接';
+    if (emptyDesc) emptyDesc.textContent = '前往「设置 → 安全与运维 → AGY 用量监控对接」开启，支持本机 Standalone 服务或无守护 cli-usage.mjs 离线扫描。';
+    if (subEl) subEl.textContent = '当前未启用，不会发起任何外部请求或子进程扫描';
+    return;
+  }
+
+  if (!data.available) {
+    if (emptyEl) emptyEl.hidden = false;
+    if (bodyEl) bodyEl.hidden = true;
+    if (emptyTitle) emptyTitle.textContent = 'AGY 用量监控暂不可用';
+    if (emptyDesc) emptyDesc.textContent = data.diagnostics?.error || '未能连接 Standalone 服务且未检测到可用的 cli-usage.mjs。';
+    if (subEl) subEl.textContent = `${rangeMap[data.range] || data.range} | 来源: ${sourceMap[data.source] || data.source}`;
+    return;
+  }
+
+  if (emptyEl) emptyEl.hidden = true;
+  if (bodyEl) bodyEl.hidden = false;
+  if (subEl) {
+    subEl.textContent = `${rangeMap[data.range] || data.range} | 来源: ${sourceMap[data.source] || data.source}${data.cached ? ' (缓存)' : ''} | 更新于 ${fmtTime(data.fetchedAt)}`;
+  }
+  if (fbEl) {
+    if (data.diagnostics?.fallbackNote) {
+      fbEl.textContent = data.diagnostics.fallbackNote;
+      fbEl.hidden = false;
+    } else {
+      fbEl.hidden = true;
+    }
+  }
+
+  const s = data.summary || {};
+  const setKpi = (id, text) => {
+    const el = document.getElementById(id);
+    if (el) el.textContent = text;
+  };
+  setKpi('agymon-kpi-tokens', fmtCompactTokens(s.totalTokens));
+  setKpi('agymon-kpi-cache', s.cacheHitPct !== null && s.cacheHitPct !== undefined ? `${s.cacheHitPct.toFixed(1)}%` : '-');
+  setKpi('agymon-kpi-cost', fmtUsd(s.costUsd));
+  setKpi('agymon-kpi-tps', s.avgTps !== null && s.avgTps !== undefined ? `${s.avgTps.toFixed(1)} tok/s` : '-');
+  setKpi('agymon-kpi-ttft', s.avgTtftSec !== null && s.avgTtftSec !== undefined ? `${s.avgTtftSec.toFixed(2)} s` : '-');
+  setKpi('agymon-kpi-calls', `${s.calls || 0} / ${s.sessions || 0}`);
+
+  const pal = getStatsPalette();
+  const commonAxis = {
+    axisLine: { lineStyle: { color: pal.border } },
+    axisLabel: { color: pal.muted, fontSize: 11 },
+    splitLine: { lineStyle: { color: pal.split } },
+  };
+
+  const trend = Array.isArray(data.trend) ? data.trend : [];
+  const cTrend = ensureStatsChart('agymonTrend', 'chart-agymon-trend');
+  if (cTrend) {
+    cTrend.setOption({
+      animationDuration: 260,
+      tooltip: { trigger: 'axis', backgroundColor: pal.surface, borderColor: pal.border, textStyle: { color: pal.text, fontSize: 12 } },
+      legend: { top: 0, textStyle: { color: pal.muted, fontSize: 12 } },
+      grid: { left: 56, right: 56, top: 34, bottom: 28 },
+      xAxis: { type: 'category', data: trend.map((p) => p.label), ...commonAxis },
+      yAxis: [
+        { type: 'value', name: 'Token', nameTextStyle: { color: pal.muted }, ...commonAxis },
+        { type: 'value', name: 'USD', nameTextStyle: { color: pal.muted }, ...commonAxis, splitLine: { show: false } },
+      ],
+      series: [
+        { name: '总 Token', type: 'bar', itemStyle: { color: pal.accent }, data: trend.map((p) => p.totalTokens || 0) },
+        { name: '等值成本 ($)', type: 'line', yAxisIndex: 1, smooth: 0.25, showSymbol: false, lineStyle: { width: 2, color: pal.amber }, itemStyle: { color: pal.amber }, data: trend.map((p) => p.costUsd || 0) },
+      ],
+    }, true);
+  }
+
+  const models = Array.isArray(data.models) ? data.models : [];
+  const topModels = models.slice(0, 8).reverse();
+  const cModels = ensureStatsChart('agymonModels', 'chart-agymon-models');
+  if (cModels) {
+    cModels.setOption({
+      animationDuration: 260,
+      tooltip: { trigger: 'axis', axisPointer: { type: 'shadow' }, backgroundColor: pal.surface, borderColor: pal.border, textStyle: { color: pal.text, fontSize: 12 } },
+      legend: { top: 0, textStyle: { color: pal.muted, fontSize: 12 } },
+      grid: { left: 112, right: 20, top: 34, bottom: 24 },
+      xAxis: { type: 'value', ...commonAxis },
+      yAxis: { type: 'category', data: topModels.map((m) => m.shortName || m.label), ...commonAxis },
+      series: [
+        { name: '输入', type: 'bar', stack: 'tok', itemStyle: { color: pal.blue }, data: topModels.map((m) => m.inputTokens || 0) },
+        { name: '缓存读取', type: 'bar', stack: 'tok', itemStyle: { color: pal.accent }, data: topModels.map((m) => m.cacheReadTokens || 0) },
+        { name: '思考', type: 'bar', stack: 'tok', itemStyle: { color: pal.violet }, data: topModels.map((m) => m.thinkingTokens || 0) },
+        { name: '输出', type: 'bar', stack: 'tok', itemStyle: { color: pal.amber }, data: topModels.map((m) => m.responseTokens || 0) },
+      ],
+    }, true);
+  }
+
+  const mBody = document.querySelector('#agy-mon-models-table tbody');
+  if (mBody) {
+    mBody.innerHTML = '';
+    if (models.length === 0) {
+      const tr = document.createElement('tr');
+      const td = document.createElement('td');
+      td.colSpan = 6;
+      td.style.padding = '12px 4px';
+      td.style.color = 'var(--muted)';
+      td.textContent = '当前时间范围内暂无模型记录';
+      tr.appendChild(td);
+      mBody.appendChild(tr);
+    } else {
+      models.forEach((m) => {
+        const tr = document.createElement('tr');
+        appendTextCell(tr, m.shortName || m.label);
+        appendTextCell(tr, String(m.calls || 0), 'right');
+        appendTextCell(tr, fmtCompactTokens(m.totalTokens), 'right');
+        appendTextCell(tr, m.cacheHitPct !== null && m.cacheHitPct !== undefined ? `${m.cacheHitPct.toFixed(1)}%` : '-', 'right');
+        const speedText = `${m.avgTps !== null && m.avgTps !== undefined ? m.avgTps.toFixed(1) : '-'} / ${m.avgTtftSec !== null && m.avgTtftSec !== undefined ? `${m.avgTtftSec.toFixed(2)}s` : '-'}`;
+        appendTextCell(tr, speedText, 'right', true);
+        appendTextCell(tr, fmtUsd(m.costUsd), 'right');
+        mBody.appendChild(tr);
+      });
+    }
+  }
+
+  const sessions = Array.isArray(data.sessions) ? data.sessions : [];
+  const sBody = document.querySelector('#agy-mon-sessions-table tbody');
+  if (sBody) {
+    sBody.innerHTML = '';
+    if (sessions.length === 0) {
+      const tr = document.createElement('tr');
+      const td = document.createElement('td');
+      td.colSpan = 6;
+      td.style.padding = '12px 4px';
+      td.style.color = 'var(--muted)';
+      td.textContent = '当前时间范围内暂无会话记录';
+      tr.appendChild(td);
+      sBody.appendChild(tr);
+    } else {
+      sessions.forEach((sess) => {
+        const tr = document.createElement('tr');
+        let label = sess.title || sess.shortId || sess.cascadeId;
+        if (sess.wechatChatName) {
+          const prefix = sess.isWorkbench ? '[工作台] ' : sess.wechatChatType === 'group' ? '[群] ' : '[私] ';
+          label = `${prefix}${sess.wechatChatName}`;
+        }
+        appendTextCell(tr, label);
+        appendTextCell(tr, sess.primaryModel || '--', 'left', true);
+        appendTextCell(tr, String(sess.stepCount || 0), 'right');
+        appendTextCell(tr, fmtCompactTokens(sess.totalTokens), 'right');
+        appendTextCell(tr, sess.cacheHitPct !== null && sess.cacheHitPct !== undefined ? `${sess.cacheHitPct.toFixed(1)}%` : '-', 'right');
+        appendTextCell(tr, fmtUsd(sess.costUsd), 'right');
+        sBody.appendChild(tr);
+      });
+    }
+  }
+}
+
+window.refreshAgyMonitorPanel = async function (force = false, resizeAfter = false) {
+  try {
+    const res = await fetch(
+      `/api/metrics/agy-monitor?range=${encodeURIComponent(currentAgyMonRange)}${force ? '&force=1' : ''}`,
+      { cache: 'no-store' },
+    );
+    const data = await res.json();
+    if (!data.ok) throw new Error(data.error || '加载 AGY 遥测失败');
+    lastAgyMonData = data;
+    renderAgyMonitorPanel(data);
+    if (resizeAfter) {
+      requestAnimationFrame(() => {
+        try { statsCharts.agymonTrend?.resize(); } catch {}
+        try { statsCharts.agymonModels?.resize(); } catch {}
+      });
+    }
+  } catch (err) {
+    renderAgyMonitorPanel({
+      enabled: true,
+      available: false,
+      source: 'none',
+      range: currentAgyMonRange,
+      diagnostics: { error: err.message || String(err), recommendedExtraScanDirsJson: '[]' },
+    });
+  }
+};
+
+document.querySelectorAll('[data-agymon-range]').forEach((btn) => {
+  btn.addEventListener('click', () => {
+    const r = btn.getAttribute('data-agymon-range') || '7d';
+    currentAgyMonRange = r;
+    document.querySelectorAll('[data-agymon-range]').forEach((b) => {
+      b.classList.toggle('primary', b.getAttribute('data-agymon-range') === r);
+    });
+    void window.refreshAgyMonitorPanel(false, true);
+  });
+});
+
+document.getElementById('btn-agymon-refresh')?.addEventListener('click', () => {
+  void window.refreshAgyMonitorPanel(true, true);
+});
+
+document.getElementById('btn-um-test')?.addEventListener('click', async () => {
+  const out = document.getElementById('um-test-result');
+  if (out) {
+    out.style.display = 'block';
+    out.textContent = '正在探测 AGY 用量监控连接...';
+  }
+  try {
+    const res = await fetch('/api/metrics/agy-monitor/test', { method: 'POST', cache: 'no-store' });
+    const data = await res.json();
+    if (!data.ok) throw new Error(data.error || '探测失败');
+    if (out) {
+      out.style.display = 'block';
+      if (data.available) {
+        const srcText = data.source === 'standalone' ? 'Standalone HTTP' : 'CLI 离线扫描';
+        out.textContent = `连接成功 | 来源: ${srcText} | 耗时: ${data.latencyMs}ms | 近 7 天调用: ${data.calls} 次 / 会话: ${data.sessions} 个${data.fallbackNote ? ` (${data.fallbackNote})` : ''}`;
+      } else {
+        out.textContent = `未连接: ${data.error || '无可用数据源'}`;
+      }
+    }
+  } catch (err) {
+    if (out) {
+      out.style.display = 'block';
+      out.textContent = `探测出错: ${err.message || err}`;
+    }
+  }
+});
+
 window.refreshStatsTab = async function (resizeAfter = false) {
   try {
     const res = await fetch(`/api/metrics/timeseries?range=${encodeURIComponent(currentStatsRange)}`, { cache: 'no-store' });
@@ -6861,6 +7161,7 @@ window.refreshStatsTab = async function (resizeAfter = false) {
   } catch (err) {
     toast('加载统计失败: ' + (err.message || err));
   }
+  void window.refreshAgyMonitorPanel(false, resizeAfter);
 };
 
 document.querySelectorAll('[data-stats-range]').forEach((btn) => {
@@ -6888,8 +7189,9 @@ window.addEventListener('resize', () => {
 const metaSchemeEl = document.querySelector('meta[name="color-scheme"]');
 if (metaSchemeEl && typeof MutationObserver !== 'undefined') {
   new MutationObserver(() => {
-    if (lastStatsData && document.getElementById('tab-stats')?.classList.contains('active')) {
-      renderStatsCharts(lastStatsData);
+    if (document.getElementById('tab-stats')?.classList.contains('active')) {
+      if (lastStatsData) renderStatsCharts(lastStatsData);
+      if (lastAgyMonData) renderAgyMonitorPanel(lastAgyMonData);
     }
   }).observe(metaSchemeEl, { attributes: true, attributeFilter: ['content'] });
 }

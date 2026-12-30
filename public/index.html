@@ -4060,6 +4060,119 @@
           </div>
         </div>
       </div>
+
+      <div class="sheet" id="agy-mon-sheet" style="margin-top:16px;">
+        <div class="sheet-header" style="align-items:center;margin-bottom:14px;">
+          <div>
+            <h2 class="sheet-title">Antigravity 深度用量与速度遥测</h2>
+            <div class="subtext" id="agy-mon-subtitle">对接 antigravity-usage-monitor，汇总 AGY Token 构成、缓存命中、等值成本与 TPS / TTFT</div>
+          </div>
+          <div class="actions">
+            <div role="group" aria-label="AGY 遥测时间范围" style="display:inline-flex;gap:4px;">
+              <button type="button" class="compact" data-agymon-range="today">今日</button>
+              <button type="button" class="compact" data-agymon-range="24h">24 小时</button>
+              <button type="button" class="compact primary" data-agymon-range="7d">7 天</button>
+              <button type="button" class="compact" data-agymon-range="30d">30 天</button>
+              <button type="button" class="compact" data-agymon-range="all">全部</button>
+            </div>
+            <button type="button" class="compact" id="btn-agymon-refresh">刷新</button>
+            <button type="button" class="compact" data-switch-tab="settings" data-anchor-target="sec-sys-usage-monitor">对接设置 ↗</button>
+          </div>
+        </div>
+
+        <div id="agy-mon-empty" class="inset-band">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;">
+            <div>
+              <div style="font-weight:600;font-size:var(--text-sm);" id="agy-mon-empty-title">尚未启用 AGY 深度用量监控对接</div>
+              <div class="subtext" id="agy-mon-empty-desc" style="margin-top:4px;">前往「设置 → 安全与运维 → AGY 用量监控对接」开启，支持本机 Standalone 服务或无守护 cli-usage.mjs 离线扫描。</div>
+            </div>
+            <button type="button" class="compact primary" data-switch-tab="settings" data-anchor-target="sec-sys-usage-monitor">前往配置</button>
+          </div>
+          <details class="settings-disclosure" style="margin-top:10px;">
+            <summary class="settings-disclosure-summary">查看隔离沙箱环境变量建议 (USAGE_MONITOR_EXTRA_SCAN_DIRS)</summary>
+            <div class="settings-disclosure-body">
+              <div class="subtext" style="margin-bottom:6px;">若使用独立 standalone.mjs 服务，启动时建议注入以下环境变量以覆盖按会话隔离的私有 HOME：</div>
+              <pre id="agy-mon-scan-dirs" class="mono" style="margin:0;padding:8px 10px;border-radius:var(--radius-sm);background:var(--panel-2);border:1px solid var(--border);overflow-x:auto;font-size:12px;">[]</pre>
+            </div>
+          </details>
+        </div>
+
+        <div id="agy-mon-body" hidden>
+          <div id="agy-mon-fallback-note" class="inset-band" style="margin-bottom:12px;font-size:12px;" hidden></div>
+          <div id="agy-mon-kpi-strip" class="runtime-strip" style="grid-template-columns:repeat(auto-fit,minmax(140px,1fr));margin-bottom:16px;">
+            <div class="runtime-cell">
+              <div class="subtext">总 Token 消耗</div>
+              <div id="agymon-kpi-tokens" style="font-size:1.2rem;font-weight:700;font-variant-numeric:tabular-nums;">-</div>
+            </div>
+            <div class="runtime-cell">
+              <div class="subtext">缓存命中率</div>
+              <div id="agymon-kpi-cache" style="font-size:1.2rem;font-weight:700;font-variant-numeric:tabular-nums;">-</div>
+            </div>
+            <div class="runtime-cell">
+              <div class="subtext">等值 API 成本</div>
+              <div id="agymon-kpi-cost" style="font-size:1.2rem;font-weight:700;font-variant-numeric:tabular-nums;">-</div>
+            </div>
+            <div class="runtime-cell">
+              <div class="subtext">平均生成速度 (TPS)</div>
+              <div id="agymon-kpi-tps" style="font-size:1.2rem;font-weight:700;font-variant-numeric:tabular-nums;">-</div>
+            </div>
+            <div class="runtime-cell">
+              <div class="subtext">平均首字延迟 (TTFT)</div>
+              <div id="agymon-kpi-ttft" style="font-size:1.2rem;font-weight:700;font-variant-numeric:tabular-nums;">-</div>
+            </div>
+            <div class="runtime-cell">
+              <div class="subtext">AGY 调用 / 会话</div>
+              <div id="agymon-kpi-calls" style="font-size:1.2rem;font-weight:700;font-variant-numeric:tabular-nums;">0 / 0</div>
+            </div>
+          </div>
+
+          <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:16px;margin-bottom:16px;">
+            <div class="quota-box" style="padding:14px 16px;">
+              <div style="font-weight:600;font-size:var(--text-sm);margin-bottom:8px;">Token 消耗与等值成本趋势</div>
+              <div id="chart-agymon-trend" style="width:100%;height:260px;"></div>
+            </div>
+            <div class="quota-box" style="padding:14px 16px;">
+              <div style="font-weight:600;font-size:var(--text-sm);margin-bottom:8px;">模型 Token 构成（输入 / 缓存 / 思考 / 输出）</div>
+              <div id="chart-agymon-models" style="width:100%;height:260px;"></div>
+            </div>
+          </div>
+
+          <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(360px,1fr));gap:16px;">
+            <div class="quota-box" style="padding:14px 16px;overflow-x:auto;">
+              <div style="font-weight:600;font-size:var(--text-sm);margin-bottom:8px;">按模型汇总</div>
+              <table id="agy-mon-models-table" style="width:100%;border-collapse:collapse;font-size:12px;">
+                <thead>
+                  <tr style="text-align:left;border-bottom:1px solid var(--border);color:var(--muted);">
+                    <th style="padding:6px 4px;">模型</th>
+                    <th style="padding:6px 4px;text-align:right;">调用</th>
+                    <th style="padding:6px 4px;text-align:right;">总 Token</th>
+                    <th style="padding:6px 4px;text-align:right;">缓存命中</th>
+                    <th style="padding:6px 4px;text-align:right;">TPS / TTFT</th>
+                    <th style="padding:6px 4px;text-align:right;">等值成本</th>
+                  </tr>
+                </thead>
+                <tbody></tbody>
+              </table>
+            </div>
+            <div class="quota-box" style="padding:14px 16px;overflow-x:auto;">
+              <div style="font-weight:600;font-size:var(--text-sm);margin-bottom:8px;">按会话消耗排行（已关联微信会话名）</div>
+              <table id="agy-mon-sessions-table" style="width:100%;border-collapse:collapse;font-size:12px;">
+                <thead>
+                  <tr style="text-align:left;border-bottom:1px solid var(--border);color:var(--muted);">
+                    <th style="padding:6px 4px;">会话</th>
+                    <th style="padding:6px 4px;">主模型</th>
+                    <th style="padding:6px 4px;text-align:right;">步数</th>
+                    <th style="padding:6px 4px;text-align:right;">总 Token</th>
+                    <th style="padding:6px 4px;text-align:right;">缓存命中</th>
+                    <th style="padding:6px 4px;text-align:right;">等值成本</th>
+                  </tr>
+                </thead>
+                <tbody></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </div>
     </section>
 
     <!-- Tab 3: Logs -->
@@ -4245,6 +4358,7 @@
 
           <div class="anchor-group-label" data-nav-group="sec">安全与运维</div>
           <button type="button" class="anchor-link" data-nav-group="sec" data-anchor-target="sec-sys-links">外链安全检测</button>
+          <button type="button" class="anchor-link" data-nav-group="sec" data-anchor-target="sec-sys-usage-monitor">AGY 用量监控对接</button>
           <button type="button" class="anchor-link" data-nav-group="sec" data-anchor-target="sec-sys-auth">访问密码与 Passkey</button>
           <button type="button" class="anchor-link" data-nav-group="sec" data-anchor-target="sec-sys-restart">服务重启与维护</button>
           <button type="button" class="anchor-link" data-nav-group="sec" data-anchor-target="sec-sys-json">settings.json 源码</button>
@@ -5648,6 +5762,74 @@
                       <input id="auth-passkey-2fa" class="toggle-switch" type="checkbox" disabled />
                     </label>
                   </div>
+                </div>
+              </details>
+            </div>
+          </div>
+
+          <!-- 12b. AGY 用量监控对接 -->
+          <div id="sec-sys-usage-monitor" class="anchor-section" hidden>
+            <div class="card">
+              <div class="card-header">
+                <div>
+                  <h3 class="card-title">AGY 用量监控对接 (antigravity-usage-monitor)</h3>
+                  <div class="subtext">只读聚合 Token 构成、缓存命中率、等值 API 成本与 TPS / TTFT，仅允许访问本机回环 Standalone 地址或本地 CLI 离线扫描</div>
+                </div>
+                <div class="actions">
+                  <button type="button" class="compact" id="btn-um-test">测试连接</button>
+                </div>
+              </div>
+              <div id="um-test-result" class="inset-band" style="display:none;margin-bottom:14px;font-size:12px;"></div>
+              <div class="toggle-list">
+                <label class="toggle-row" for="um-enabled">
+                  <span class="toggle-copy">
+                    <span class="toggle-title">启用 AGY 深度用量监控对接</span>
+                    <span class="subtext">关闭时统计页不会发起任何外部请求或子进程扫描</span>
+                  </span>
+                  <input id="um-enabled" class="toggle-switch" type="checkbox" />
+                </label>
+                <label class="toggle-row" for="um-auto-sandbox-roots">
+                  <span class="toggle-copy">
+                    <span class="toggle-title">CLI 模式自动扫描隔离沙箱目录</span>
+                    <span class="subtext">向 cli-usage.mjs 注入 sandboxes/homes/* 与 fast/*/_home</span>
+                  </span>
+                  <input id="um-auto-sandbox-roots" class="toggle-switch" type="checkbox" />
+                </label>
+              </div>
+              <div class="field-grid">
+                <div class="field">
+                  <label class="field-label" for="um-mode">采集模式</label>
+                  <select id="um-mode">
+                    <option value="auto">auto（优先 Standalone，失败自动回退 CLI）</option>
+                    <option value="standalone">standalone（仅本机 HTTP 服务）</option>
+                    <option value="cli">cli（仅无守护 cli-usage.mjs 离线扫描）</option>
+                  </select>
+                </div>
+                <div class="field">
+                  <label class="field-label" for="um-standalone-url">本机 Standalone 地址（仅回环）</label>
+                  <input id="um-standalone-url" type="text" value="http://127.0.0.1:8787" placeholder="http://127.0.0.1:8787" />
+                </div>
+                <div class="field field-span-2">
+                  <label class="field-label" for="um-standalone-token">Standalone 访问令牌（可选，Bearer Token）</label>
+                  <input id="um-standalone-token" type="password" placeholder="如未启用 --token 可留空" />
+                </div>
+                <div class="field">
+                  <label class="field-label" for="um-cache-ttl">内存缓存秒数（3 到 300）</label>
+                  <input id="um-cache-ttl" type="number" min="3" max="300" value="15" />
+                </div>
+                <div class="field">
+                  <label class="field-label" for="um-timeout-ms">单次请求/扫描超时毫秒（2000 到 60000）</label>
+                  <input id="um-timeout-ms" type="number" min="2000" max="60000" value="12000" />
+                </div>
+              </div>
+              <details class="settings-disclosure" style="margin-top:12px;">
+                <summary class="settings-disclosure-summary">安全锁定项与部署说明</summary>
+                <div class="settings-disclosure-body">
+                  <div class="field">
+                    <label class="field-label" for="um-plugin-dir">插件目录（只读锁定，仅可在宿主机 settings.json 修改）</label>
+                    <input id="um-plugin-dir" type="text" readonly placeholder="留空时默认探测 ~/.gemini/config/plugins/usage-monitor" />
+                  </div>
+                  <div class="subtext" style="margin-top:8px;">为防 SSRF 与命令注入，Web API 禁止填写非回环地址或篡改脚本路径；令牌将加密写入 <code>data/.env.secrets</code> 的 <code>USAGE_MONITOR_TOKEN</code>。</div>
                 </div>
               </details>
             </div>

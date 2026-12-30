@@ -25,7 +25,8 @@
 - `node --test tests/audit_2026_12_26.regression.test.mjs`（8 项 MiniMax M4 审计修复回归测试：记忆分层与动态 TTL 及停用长期记忆降级、办公附件判定、Punycode 同形字、DNS fail-closed、外链大小写/尾点与裸 URL、可执行文件扩展/魔数与 AMR 放行、免审直通强制断网、登录 CSRF/Origin、改密校验旧密码、账户锁定 DoS 豁免、待审记忆审批作用域限制）
 - `node --test tests/memory.v2.test.mjs`（9 项记忆模块 V2 回归测试：旧版 `diary.md` 无损迁移、分层 Wiki 晋升与 Mem0 UPDATE/DELETE 待审 Diff、混合检索/1-Hop 关系/私聊单向穿透/降级/召回零写盘、Dreaming 快照巩固/指令拦截/一键回滚、`msgId` 水位去重与 HTTP Wiki/Dreaming 路由防穿越、Mem0 ADD→UPDATE 在线流程、per-scope 内存缓存与 mtime/版本失效/深拷贝隔离、prefetched 单次扫描与跨群按需只读单文件及条件跳过、停用长期记忆全链路降级与 `long_term` 按期失效）
 - `node --test tests/image_gen.test.mjs`（6 项图片生成 `.generate_image` 临时沙箱与 `wx.autoStartDaemon` 默认关闭回归测试：最小工具白名单与主聊天持续禁用 `generate_image`、`[gen_image]` 标记解析剥离、配额预扣/退还/无限/管理员豁免/清零、隔离挂载路径映射与忽略 `refs/`、超龄临时目录清理）
-- `node --test tests/mention.utils.test.mjs` / `tests/wx.file_upload.test.mjs`：@ 提及与文件上传相关测试（合计 55 项）
+- `node --test tests/usage_monitor.test.mjs`（5 项 `antigravity-usage-monitor` 对接回归测试：回环 URL 校验防 SSRF、`usageMonitor.pluginDir` 只读锁定与令牌脱敏提取、Standalone/CLI 载荷标准化与微信会话名/沙箱 Hash 归因映射、Standalone Token 透传与缓存/`auto` 回退 CLI 及 `USAGE_MONITOR_EXTRA_SCAN_DIRS` 注入、`/api/metrics/agy-monitor*` 鉴权路由验证）
+- `node --test tests/mention.utils.test.mjs` / `tests/wx.file_upload.test.mjs`：@ 提及与文件上传相关测试（合计 60 项）
 
 ## 2. 模块结构（`src/`）
 
@@ -69,7 +70,8 @@
 | `src/memoryDreamer.ts` | 离线 Dreaming 睡眠巩固引擎：先打快照、清理过期 `recent.md`、回看 `history/*.json` 核验纠错/去重/状态演进/晋升长期并重建精简 `index.md`；支持 AI Studio 或 AGY 引擎切换，命中指令注入风险的变更一律拦截转 `pending.json` |
 | `src/identityStore.ts` / `src/stateStore.ts` / `src/thresholdResolver.ts` / `src/linkSafety.ts` / `src/mentionUtils.ts` / `src/cacheCleaner.ts` / `src/wxUpdateChecker.ts` / `src/logger.ts` / `src/types.ts` | 成员改名追踪、会话状态与用量持久化（含按会话自然日图片生成配额预扣/退还/清零及 `imageGenCalls`）、成员级阈值覆写、出站 grounding 链接安全校验、@ 判定、过期缓存与孤立 `.generate_image` 临时沙箱清理、`thisnick/agent-wechat`（`wx-cli`）每 3 小时 GitHub Releases 更新检查（状态落盘 `data/wx-update-check.json`）、日志事件总线与全局类型定义 |
 | `src/imageGenClient.ts` | **图片生成协调器（`.generate_image` 独立临时沙箱）**：解析剥离 `[gen_image]{...}[/gen_image]` 标记、全局并发队列（默认 2）与单会话串行（1）、群聊管理员豁免、参考图复制与产物路径映射校验、经 `validateOutboundAttachment` 校验后调用 `wx.sendImage` 发送并记入历史（支持连续改图引用）、失败自动退还配额并温和文字降级、完成后立即销毁临时沙箱与私有 HOME |
-| `src/server.ts` | Express 5 Web 控制面与 SSE（`/api/events`，含 `state`、`log`、`workbench_trace` 事件）：严格 CSP（`script-src 'self'`，零内联脚本/事件）、记忆管理接口（含 `/api/memory/scopes` 返回审批状态与 `/api/memory/approval-toggle` 一键开/关）、全套 `/api/workbench/*`（含 `/api/workbench/system-prompt`、`/api/workbench/passkey/options`、`/api/workbench/runs`、`/api/workbench/runs/:runId`、`/api/workbench/errors/clear`、沙箱文件浏览/下载/续期/清空） |
+| `src/usageMonitorClient.ts` | **`antigravity-usage-monitor` 只读遥测聚合客户端**：支持 `auto`（优先本机回环 Standalone HTTP + 可选 Bearer Token，失败自动回退无守护 `cli-usage.mjs --json`）、`standalone`、`cli` 三模式；自动向 CLI 子进程注入隔离沙箱扫描目录（`USAGE_MONITOR_EXTRA_SCAN_DIRS` JSON 数组），内置短时缓存与并发去重，并将 `cascadeId` 与沙箱目录 Hash 归因映射回微信群/好友与工作台名称 |
+| `src/server.ts` | Express 5 Web 控制面与 SSE（`/api/events`，含 `state`、`log`、`workbench_trace` 事件）：严格 CSP（`script-src 'self'`，零内联脚本/事件）、统计与遥测接口（`/api/metrics/timeseries`、`/api/metrics/agy-monitor`、`/api/metrics/agy-monitor/test`）、记忆管理接口（含 `/api/memory/scopes` 返回审批状态与 `/api/memory/approval-toggle` 一键开/关）、全套 `/api/workbench/*`（含 `/api/workbench/system-prompt`、`/api/workbench/passkey/options`、`/api/workbench/runs`、`/api/workbench/runs/:runId`、`/api/workbench/errors/clear`、沙箱文件浏览/下载/续期/清空） |
 
 ### 2.5 前端与提示词
 - `public/index.html`、`public/app.js`、`public/theme-init.js`、`public/logo.jpg`：
@@ -77,6 +79,7 @@
   - **统一设置中心（`#tab-settings`）**：左侧带 `<search>` 即时搜索与 4 组目录导航（`模型与引擎`：`Antigravity CLI` / `Gemini Decision` / `AI Studio API` / `微信语音回复` / `DeepSeek Harness`；`对话与智能`；`微信与内容`；`安全与运维`），内部统一采用 `.toggle-list`（桌面端自适应 2 列独立开关卡片、宽度不足自动回落单栏 + 胶囊拨动开关）、`.field-grid`（2 列纯输入网格）、`.range-field`（概率滑块与数字/百分比双向同步）、`.codex-setting-row`（左侧标题 + 右侧高对比胶囊按钮 `[ 模型名  强度 ⌄ ]`，点击后经 Top Layer `popover="manual"` + 视口自适应定位弹出 `.codex-card`：`⚡` 最低 / `↺` 恢复默认 / 可点击 `模型名 ›` 进入列表并内嵌 `自定义模型 ID（可选）` 输入框 / 粗胶囊圆点滑块拖拽吸附 / 右侧 `∞` 最高按钮，双向同步原生 `<select>`）、`.settings-disclosure`（折叠收起 `安全锁定项`、高级微调参数与测试工具）；`微信语音回复` 已将原 `微信语音条回复` 与 `Gemini Live 实时模型` 整合为单张卡片，内置 `.voice-engine-picker` 卡片切换 `Gemini Live 实时语音` 与 `Gemini 3.8 TTS` 并动态展开对应参数区；取消各卡片重复的绿色保存按钮，改为底部粘性脏状态保存栏 `#settings-save-bar`（有未保存更改时出现 `放弃更改` / `保存并热重载`，并将 `voiceReply` 纳入统一保存；独立操作页标 `data-standalone-settings="true"`）。「会话与成员微调」合并为分段切换，`群聊单成员` 默认勾选 `仅显示已自定义` 并展示统计计数与紧凑行布局。
   - 工作台页面采用统一顶部标题栏 + 左右两栏布局（`<980px` 自动单栏）：左栏为「生效中授权窗口 & 运行中任务」（修复状态圆点换行问题，任务横条格式 `[状态] HH:MM:SS | 会话名 | 模型 (N 思维链 / M 命令)`，点击弹出原生 `<dialog id="wb-trace-dialog">` 查看实时轨迹）与「实时命令与外网安检审计流」；右栏为「待审批工作台授权队列」与「6 小时独立隔离沙箱文件管理」。「工作台设置」弹窗（`<dialog id="wb-settings-dialog">`，高度上限 `70dvh`）拆分为 3 个分段 Tab（`基础与触发`、`资源护栏与外网`、`私聊开关与推送`）并配备底部固定操作栏。
   - 「记忆与人设」页面精简为 `记忆 Wiki` 与 `人设提示词`（侧边栏提供 `记忆策略与阈值 ↗` 快捷跳转）；修复 `switch-mem-wiki-tab` 点击报 `ReferenceError: el is not defined` 的 bug，修正 `btn-mem-toggle` 启用态按钮样式，并新增 `formatDisplayName()` 处理空白填充字符昵称。
+  - 「统计」页面（`#tab-stats`）新增「Antigravity 深度用量与速度遥测」面板（`#agy-mon-sheet`），提供 `今日 / 24h / 7d / 30d / 全部` 切换、6 项 KPI（总 Token、缓存命中率、等值 API 成本、平均 TPS、平均 TTFT、调用/会话数）、Token 与成本双轴趋势图、模型 Token 构成堆叠图以及按模型/按微信会话消耗排行表；「设置 → 安全与运维」新增「AGY 用量监控对接」（`#sec-sys-usage-monitor`），支持模式/回环地址/脱敏令牌配置、只读 `pluginDir` 展示与连通性探测。
 - `prompts/`：`persona.md`（主班 `agy`，线上较新）、`persona-dsh.md`（替班 `dsh-tui`）、`workbench-system.md`（工作台 `agy` 专用系统提示词，Antigravity 风格工程与沙箱协作规范）。
 
 ---
@@ -96,7 +99,8 @@
 - **私聊并发语义**：私聊生成或判定期间收到新消息，严格追加到当前主会话队列（`queuedDirectBatch` / `directEvalInFlight`），默认不进入备用快反槽位；非工作台授权窗口内的私聊消息通过 `evaluateDirectBatchAndWorkbench` 在同一次 `gemini-decision` 调用中合并评估联网搜索、工作台需求与外网建议（消除原 `[工作台识别:...]` 与联网判定的双次串行请求，办公附件提示语与异常回退策略保持不变）；识别到需工作台且待审批时，通过 `report_workbench_detection` 上报宿主并主动通知私聊用户，跳过本轮普通回复；工作台异常不扣减授权轮数且后台弹出异常报告。
 - **模型后缀规则**：`agy` 模型 ID 最后一个 `-` 后即思考强度（如 `gemini-helium-low`、`gemini-4-neon-medium`），不得出现 `--model xxx-low --effort medium` 冲突。
 - **生图与启动控制（2026-12-30）**：
-  - **启动时不自动调起 `wx-cli`**：新增 `wx.autoStartDaemon`（默认 `false`，可在「设置 → 微信连接与基础服务」切换）；关闭时启动仅探测已有 `wx` 服务，绝不自动执行 `wx daemon start`/`wx serve`；未连上 `wx` 时不启动 `wx watch` 轮询报错，手动启动后点击刷新/重连即可自动接入监听。
+  - **启动时不自动调起 `wx-cli`**：新增 `wx.autoStartDaemon`（默认 `false`，可在「设置 → 微信连接与基础服务」切换）；关闭时 `wxClient.ensureServerRunning()` 与 `launcher.py` 均不自动执行 `wx daemon start`/`wx serve`；未连上 `wx` 时不启动 `wx watch` 轮询报错，手动启动后点击刷新/重连即可自动接入监听。
+  - **Windows 本地启动与 `AgyHotSession.start()` 容错**：`AgyHotSession.start()` 捕获 `buildAgySpawnCommand()` 的同步异常并转为 Promise rejection，防止预热快反槽位直接击穿主进程；代码层维持 `isolateProcess !== false` fail-closed（Linux 线上不受影响），本地 Windows `settings.json`（已被 `.gitignore` 忽略）显式配置 `agy.isolateProcess: false`、`agy.enforceStrictToolAllowlist: false` 与 `wx.autoStartDaemon: false`。
   - **`.generate_image` 独立临时沙箱生图**：普通聊天会话保持禁用 `generate_image`；通过 `gemini-decision-2` 单次合并 `need_image_gen` 判定（群聊仅 `@`/引用触发，私聊工作台优先）+ 主模型输出 `[gen_image]` 标记的两阶段流程触发。每次生图在 `sandboxes/.generate_image/<taskId>/` 与 `sandboxes/homes/imggen_*` 下拉起一次性隔离 `agy` 进程（仅放行 `generate_image`、`finish` 及有参考图时的只读 `view_file`/`read_file`/`list_dir`），驱动模型默认跟随当前主聊天模型。群聊默认上限 `5` 次/日、私聊默认 `0`（无限），均可在会话微调中自定义并由 `POST /api/chats/:chatId/image-gen/reset` 一键清零；群聊管理员（`security.adminIds`）豁免上限且不扣群次数。
 
 ---

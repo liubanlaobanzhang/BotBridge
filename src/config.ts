@@ -7,7 +7,31 @@ import {
   writeFileSecureAtomic,
   type ExternalSecrets,
 } from './securityUtils.js';
-import type { BackendKind, ImageGenSettings, Settings, WorkbenchSettings } from './types.js';
+import type { BackendKind, ImageGenSettings, Settings, UsageMonitorSettings, WorkbenchSettings } from './types.js';
+
+export function resolveEffectiveUsageMonitorSettings(settings: Settings): UsageMonitorSettings {
+  const um = settings.usageMonitor;
+  const mode = um?.mode === 'standalone' || um?.mode === 'cli' ? um.mode : 'auto';
+  const rawUrl = typeof um?.standaloneUrl === 'string' && um.standaloneUrl.trim()
+    ? um.standaloneUrl.trim()
+    : 'http://127.0.0.1:8787';
+  const timeoutMs = Number.isFinite(um?.timeoutMs)
+    ? Math.max(2000, Math.min(60000, Math.floor(Number(um!.timeoutMs))))
+    : 12000;
+  const cacheTtlSeconds = Number.isFinite(um?.cacheTtlSeconds)
+    ? Math.max(3, Math.min(300, Math.floor(Number(um!.cacheTtlSeconds))))
+    : 15;
+  return {
+    enabled: um?.enabled === true,
+    mode,
+    standaloneUrl: rawUrl,
+    standaloneToken: typeof um?.standaloneToken === 'string' ? um.standaloneToken.trim() : undefined,
+    pluginDir: typeof um?.pluginDir === 'string' && um.pluginDir.trim() ? um.pluginDir.trim() : undefined,
+    timeoutMs,
+    cacheTtlSeconds,
+    autoIncludeSandboxRoots: um?.autoIncludeSandboxRoots !== false,
+  };
+}
 
 export function resolveEffectiveImageGenSettings(settings: Settings): ImageGenSettings {
   const ig = settings.imageGen;
@@ -131,7 +155,13 @@ export class ConfigManager {
         ext.workbenchTelegramBotToken || this.settings.workbench?.notify?.telegramBotToken?.trim() || undefined,
       workbenchServerChanKey:
         ext.workbenchServerChanKey || this.settings.workbench?.notify?.serverChanKey?.trim() || undefined,
+      usageMonitorToken:
+        ext.usageMonitorToken || this.settings.usageMonitor?.standaloneToken?.trim() || undefined,
     };
+  }
+
+  getUsageMonitorSettings(): UsageMonitorSettings {
+    return resolveEffectiveUsageMonitorSettings(this.settings);
   }
 
   getWorkbenchSettings(): WorkbenchSettings {
